@@ -141,6 +141,111 @@ impl Nurbs {
     }
 }
 
+impl Nurbs {
+    fn weight_or_1(&self, i: usize) -> f64 {
+        self.weights.get(i).copied().unwrap_or(1.0)
+    }
+
+    /// Insert knot `u` once (Boehm's algorithm, in homogeneous coordinates so rational
+    /// curves are handled exactly). The curve's shape does not change.
+    pub fn insert_knot(&mut self, u: f64) {
+        let p = self.degree;
+        let s = self.knots.iter().filter(|&&x| x == u).count();
+        if s >= p {
+            return;
+        }
+        // Span in the *full* knot vector (`span()` clamps to the domain, which is wrong when
+        // inserting at the end of an unclamped curve's domain).
+        let Some(k) = self.knots.iter().rposition(|&x| x <= u).filter(|&k| k + 1 < self.knots.len()) else {
+            return;
+        };
+        let rational = !self.weights.is_empty();
+        let hw = |i: usize| -> (Vec2, f64) {
+            let w = self.weight_or_1(i);
+            (self.ctrl[i] * w, w)
+        };
+        let mut ctrl = Vec::with_capacity(self.ctrl.len() + 1);
+        let mut weights = Vec::with_capacity(self.ctrl.len() + 1);
+        for i in 0..=self.ctrl.len() {
+            let (pw, w) = if i + p <= k {
+                hw(i)
+            } else if i > k - s {
+                hw(i - 1)
+            } else {
+                let a = (u - self.knots[i]) / (self.knots[i + p] - self.knots[i]);
+                let (p1, w1) = hw(i);
+                let (p0, w0) = hw(i - 1);
+                (p1 * a + p0 * (1.0 - a), w1 * a + w0 * (1.0 - a))
+            };
+            ctrl.push(pw / w);
+            weights.push(w);
+        }
+        self.knots.insert(k + 1, u);
+        self.ctrl = ctrl;
+        self.weights = if rational { weights } else { vec![] };
+    }
+
+    fn multiplicity(&self, u: f64) -> usize {
+        self.knots.iter().filter(|&&x| x == u).count()
+    }
+
+    /// The part of the curve between parameters `u0 < u1`, as a clamped NURBS.
+    pub fn subcurve(&self, u0: f64, u1: f64) -> Option<Nurbs> {
+        let (d0, d1) = self.domain();
+        let (u0, u1) = (u0.clamp(d0, d1), u1.clamp(d0, d1));
+        if u1 - u0 <= 1e-12 * (d1 - d0) {
+            return None;
+        }
+        let p = self.degree;
+        let mut c = self.clone();
+        // Bring both parameters to multiplicity p (a clamped end already has p + 1).
+        for u in [u0, u1] {
+            while c.multiplicity(u) < p {
+                c.insert_knot(u);
+            }
+        }
+        let last_u0 = c.knots.iter().rposition(|&x| x == u0)?;
+        let j = last_u0 + 1 - p; // C(u0) = P[j − 1]
+        let m = c.knots.iter().position(|&x| x == u1)?; // C(u1) = P[m − 1]
+        if j == 0 || m < j {
+            return None;
+        }
+        let ctrl = c.ctrl[j - 1..m].to_vec();
+        let weights = if c.weights.is_empty() { vec![] } else { c.weights[j - 1..m].to_vec() };
+        let mut knots = vec![u0; p + 1];
+        knots.extend_from_slice(&c.knots[j + p..m]);
+        knots.extend(std::iter::repeat_n(u1, p + 1));
+        let out = Nurbs { degree: p, knots, ctrl, weights };
+        out.is_valid().then_some(out)
+    }
+
+    /// Append clamped `b` to clamped `self` (same degree, `self` ends where `b` starts).
+    pub fn join(&self, b: &Nurbs) -> Option<Nurbs> {
+        let p = self.degree;
+        if b.degree != p {
+            return None;
+        }
+        let (_, a1) = self.domain();
+        let (b0, _) = b.domain();
+        let shift = a1 - b0;
+        let mut knots = self.knots[..self.knots.len() - 1].to_vec();
+        knots.extend(b.knots[p + 1..].iter().map(|k| k + shift));
+        let mut ctrl = self.ctrl.clone();
+        ctrl.extend_from_slice(&b.ctrl[1..]);
+        let weights = if self.weights.is_empty() && b.weights.is_empty() {
+            vec![]
+        } else {
+            let mut w: Vec<f64> = (0..self.ctrl.len()).map(|i| self.weight_or_1(i)).collect();
+            // Scale b's weights so the shared point has one weight (projective invariance).
+            let k = w.last().copied().unwrap_or(1.0) / b.weight_or_1(0);
+            w.extend((1..b.ctrl.len()).map(|i| b.weight_or_1(i) * k));
+            w
+        };
+        let out = Nurbs { degree: p, knots, ctrl, weights };
+        out.is_valid().then_some(out)
+    }
+}
+
 /// Cox–de Boor basis functions N_{k-p..k, p}(u).
 pub fn basis_funs(knots: &[f64], p: usize, k: usize, u: f64) -> Vec<f64> {
     let mut n = vec![0.0; p + 1];
@@ -367,6 +472,50 @@ mod tests {
         };
         for i in 0..=10 {
             assert!((q.point(i as f64 / 10.0).len() - 1.0).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn knot_insertion_and_subcurves_preserve_shape() {
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let curves = vec![
+            interpolate(&[v2(0., 0.), v2(3., 8.), v2(9., -4.), v2(12., 2.), v2(15., 6.)]).unwrap(),
+            periodic(&[v2(0., 0.), v2(5., 0.), v2(5., 5.), v2(0., 5.)], 3).unwrap(),
+            Nurbs {
+                degree: 2,
+                knots: vec![0., 0., 0., 1., 1., 1.],
+                ctrl: vec![v2(1., 0.), v2(1., 1.), v2(0., 1.)],
+                weights: vec![1., w, 1.],
+            },
+        ];
+        for c in curves {
+            let (a, b) = c.domain();
+            let mut ins = c.clone();
+            ins.insert_knot(a + 0.37 * (b - a));
+            ins.insert_knot(a + 0.37 * (b - a));
+            let (s0, s1) = (a + 0.2 * (b - a), a + 0.8 * (b - a));
+            let sub = c.subcurve(s0, s1).unwrap();
+            for i in 0..=20 {
+                let u = a + (b - a) * i as f64 / 20.0;
+                assert!(ins.point(u).dist(c.point(u)) < 1e-9, "insertion changed the curve");
+                let v = s0 + (s1 - s0) * i as f64 / 20.0;
+                assert!(sub.point(v).dist(c.point(v)) < 1e-9, "subcurve differs at {v}");
+            }
+            // Split and re-join gives back the same geometry.
+            let m = a + 0.5 * (b - a);
+            let joined = c.subcurve(a, m).unwrap().join(&c.subcurve(m, b).unwrap()).unwrap();
+            for i in 0..=20 {
+                let u = a + (b - a) * i as f64 / 20.0;
+                assert!(
+                    joined.point(u).dist(c.point(u)) < 1e-9,
+                    "deg {} rational {} u {u}: {:?} vs {:?}\nknots {:?}",
+                    c.degree,
+                    !c.weights.is_empty(),
+                    joined.point(u),
+                    c.point(u),
+                    joined.knots
+                );
+            }
         }
     }
 

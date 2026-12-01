@@ -26,6 +26,8 @@ pub enum PromptKind {
     Angle,
     /// Canvas clicks/windows edit the selection; Enter finishes.
     Selection,
+    /// Pick one object on the canvas (TRIM, OFFSET, FILLET…). Enter usually exits.
+    Entity,
     /// Free text (file names, layer names). Space is a literal character here.
     Text,
 }
@@ -57,6 +59,9 @@ impl Prompt {
     }
     pub fn angle(message: impl Into<String>, base: Vec2) -> Prompt {
         Prompt::new(PromptKind::Angle, message).base(base)
+    }
+    pub fn entity(message: impl Into<String>) -> Prompt {
+        Prompt::new(PromptKind::Entity, message)
     }
     pub fn selection() -> Prompt {
         Prompt::new(PromptKind::Selection, "Select objects")
@@ -98,6 +103,11 @@ pub enum Input {
     Angle(f64),
     Keyword(&'static str),
     Text(String),
+    /// An object picked at an Entity prompt, with the pick point (sides matter for TRIM etc.).
+    Entity {
+        handle: crate::model::Handle,
+        at: Vec2,
+    },
     Enter,
 }
 
@@ -206,6 +216,29 @@ impl Processor {
         self.active.as_ref().map_or_else(Vec::new, |(_, c)| c.preview(cursor, doc))
     }
 
+    /// Start an already-built command (e.g. a grip edit the shell set up).
+    pub fn run_with(&mut self, name: &str, cmd: Box<dyn Command>, doc: &mut Document) {
+        if self.active.is_some() {
+            self.cancel(doc);
+        }
+        if cmd.transactional() {
+            doc.begin(name);
+        }
+        self.active = Some((name.to_string(), cmd));
+        let step = self.with_ctx(doc, |cmd, cx| cmd.start(cx));
+        self.advance(step, doc);
+    }
+
+    /// An object picked on the canvas while an Entity prompt is active.
+    pub fn submit_entity(&mut self, handle: crate::model::Handle, at: Vec2, doc: &mut Document) {
+        let Some(prompt) = self.prompt.clone() else { return };
+        if prompt.kind != PromptKind::Entity {
+            return;
+        }
+        self.log.push(prompt.display());
+        self.feed(Input::Entity { handle, at }, doc);
+    }
+
     /// Start a command by name or alias.
     pub fn run(&mut self, name: &str, doc: &mut Document) {
         let upper = name.trim().trim_start_matches(['_', '\'']).to_ascii_uppercase();
@@ -295,7 +328,7 @@ impl Processor {
                 Some(b) if p != b => Input::Angle((p - b).angle()),
                 _ => return,
             },
-            PromptKind::Selection | PromptKind::Text => return,
+            PromptKind::Selection | PromptKind::Text | PromptKind::Entity => return,
         };
         self.log.push(prompt.display());
         self.feed(input, doc);
@@ -329,9 +362,29 @@ impl Processor {
                 doc.selection.extend(all);
                 return Ok(None);
             }
+            if t.eq_ignore_ascii_case("L") || t.eq_ignore_ascii_case("LAST") {
+                // The most recently created object (handles are monotonic).
+                let d = doc.drawing();
+                let last = d.entities.iter().rev().find(|(_, e)| d.is_selectable(e)).map(|(h, _)| *h);
+                self.log.push(format!("{} found", last.is_some() as usize));
+                doc.selection.extend(last);
+                return Ok(None);
+            }
+            if t.eq_ignore_ascii_case("P") || t.eq_ignore_ascii_case("PREVIOUS") {
+                let prev: Vec<_> =
+                    doc.previous_selection.iter().copied().filter(|h| doc.drawing().entities.contains_key(h)).collect();
+                self.log.push(format!("{} found", prev.len()));
+                doc.selection.extend(prev);
+                return Ok(None);
+            }
             return match_keyword(t, &prompt.keywords)
                 .map(|k| Some(Input::Keyword(k)))
                 .ok_or("*Invalid selection*".into());
+        }
+        if prompt.kind == PromptKind::Entity {
+            return match_keyword(t, &prompt.keywords)
+                .map(|k| Some(Input::Keyword(k)))
+                .ok_or_else(|| "Select an object on the canvas, or an option.".into());
         }
         // Keywords win over coordinates so options like "2P" aren't read as a bad number.
         if let Some(k) = match_keyword(t, &prompt.keywords) {

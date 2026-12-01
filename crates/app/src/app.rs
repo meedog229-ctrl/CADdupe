@@ -7,6 +7,7 @@ use eframe::egui::{
 };
 use linework_core::command::{Processor, PromptKind, Request};
 use linework_core::model::{aci_rgb, Drawing, Handle, Layer, Shape, SnapKind, LW_DEFAULT};
+use linework_core::modify_cmds::GripCmd;
 use linework_core::snap::{resolve_cursor, PolarTrack, Resolved, SnapModes};
 use linework_core::{dxf, store, Aabb, Document, Vec2};
 use std::collections::HashMap;
@@ -16,6 +17,8 @@ const BG: Color32 = Color32::from_rgb(30, 34, 40);
 const SNAP_COLOR: Color32 = Color32::from_rgb(255, 196, 0);
 const APERTURE_PX: f32 = 10.0;
 const PICKBOX_PX: f32 = 5.0;
+const GRIP_PX: f32 = 7.0;
+const GRIP_OBJ_LIMIT: usize = 200;
 
 /// What to do once the user has answered "discard unsaved changes?".
 #[derive(Clone)]
@@ -402,6 +405,26 @@ impl LineWorkApp {
                     self.command("ZOOM");
                 }
             });
+            ui.menu_button("Modify", |ui| {
+                for (label, cmd) in [
+                    ("Move", "MOVE"),
+                    ("Copy", "COPY"),
+                    ("Rotate", "ROTATE"),
+                    ("Scale", "SCALE"),
+                    ("Mirror", "MIRROR"),
+                    ("Array", "ARRAY"),
+                    ("Offset", "OFFSET"),
+                    ("Trim", "TRIM"),
+                    ("Extend", "EXTEND"),
+                    ("Fillet", "FILLET"),
+                    ("Chamfer", "CHAMFER"),
+                    ("Erase", "ERASE"),
+                ] {
+                    if ui.button(label).clicked() {
+                        self.command(cmd);
+                    }
+                }
+            });
             ui.menu_button("Format", |ui| {
                 if ui.button("Layers…").clicked() {
                     self.show_layers = true;
@@ -429,7 +452,6 @@ impl LineWorkApp {
                 ("∿ Spline", "SPLINE", "SPLINE (SPL)"),
                 ("· Point", "POINT", "POINT (PO)"),
                 ("A Text", "TEXT", "TEXT (DT)"),
-                ("✖ Erase", "ERASE", "ERASE (E)"),
             ] {
                 if ui.button(label).on_hover_text(tip).clicked() {
                     self.command(cmd);
@@ -450,6 +472,26 @@ impl LineWorkApp {
             self.layer_combo(ui);
             if ui.button("Layers…").on_hover_text("Layer manager (LA)").clicked() {
                 self.show_layers = true;
+            }
+        });
+        ui.horizontal(|ui| {
+            for (label, cmd, tip) in [
+                ("✥ Move", "MOVE", "MOVE (M)"),
+                ("⧉ Copy", "COPY", "COPY (CO)"),
+                ("⟳ Rotate", "ROTATE", "ROTATE (RO)"),
+                ("⤢ Scale", "SCALE", "SCALE (SC)"),
+                ("⇋ Mirror", "MIRROR", "MIRROR (MI)"),
+                ("▦ Array", "ARRAY", "ARRAY (AR)"),
+                ("⫽ Offset", "OFFSET", "OFFSET (O)"),
+                ("✂ Trim", "TRIM", "TRIM (TR)"),
+                ("⇥ Extend", "EXTEND", "EXTEND (EX)"),
+                ("◜ Fillet", "FILLET", "FILLET (F)"),
+                ("◺ Chamfer", "CHAMFER", "CHAMFER (CHA)"),
+                ("✖ Erase", "ERASE", "ERASE (E)"),
+            ] {
+                if ui.button(label).on_hover_text(tip).clicked() {
+                    self.command(cmd);
+                }
             }
         });
     }
@@ -607,6 +649,20 @@ impl LineWorkApp {
             .as_ref()
             .is_some_and(|p| matches!(p.kind, PromptKind::Point | PromptKind::Distance | PromptKind::Angle));
         let selecting = prompt.as_ref().is_none_or(|p| p.kind == PromptKind::Selection);
+        let picking = prompt.as_ref().is_some_and(|p| p.kind == PromptKind::Entity);
+        // Grips show on selected objects while no command runs (capped like GRIPOBJLIMIT).
+        let grips: Vec<(Vec2, Handle, usize)> = if !self.proc.is_active() && self.doc.selection.len() <= GRIP_OBJ_LIMIT
+        {
+            let d = self.doc.drawing();
+            self.doc
+                .selection
+                .iter()
+                .filter_map(|h| d.entities.get(h).map(|e| (*h, e)))
+                .flat_map(|(h, e)| e.shape.grips().into_iter().enumerate().map(move |(i, p)| (p, h, i)))
+                .collect()
+        } else {
+            vec![]
+        };
         let hover = resp.hover_pos();
         self.cursor_world = hover.map(|h| self.view.to_world(h, rect)).or(self.cursor_world);
         let mut resolved: Option<Resolved> = None;
@@ -624,6 +680,14 @@ impl LineWorkApp {
             ));
         }
         let point = resolved.map(|r| r.point);
+        let hot_grip = hover.and_then(|h| {
+            grips
+                .iter()
+                .map(|g| (g.0, self.view.to_screen(g.0, rect).distance(h)))
+                .filter(|(_, d)| *d <= GRIP_PX)
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(p, _)| p)
+        });
         if hover.is_some() {
             self.cursor_point = point.or(self.cursor_world);
         }
@@ -633,6 +697,16 @@ impl LineWorkApp {
         if resp.clicked_by(PointerButton::Primary) {
             if let (true, Some(p)) = (wants_point, point) {
                 self.proc.submit_point(p, &mut self.doc);
+            } else if let (true, Some(w)) = (picking, self.cursor_world) {
+                match self.doc.pick(w, self.view.px(PICKBOX_PX)) {
+                    Some(h) => self.proc.submit_entity(h, w, &mut self.doc),
+                    None => self.log("No object found there."),
+                }
+            } else if let (Some(g), None) = (hot_grip, self.window_start) {
+                // Every selected object with a grip on this spot moves together (shared corners).
+                let tol = self.view.px(0.5);
+                let targets = grips.iter().filter(|x| x.0.dist(g) <= tol).map(|x| (x.1, x.2)).collect();
+                self.proc.run_with("GRIP", Box::new(GripCmd::new(targets, g)), &mut self.doc);
             } else if let (true, Some(w)) = (selecting, self.cursor_world) {
                 match self.window_start.take() {
                     Some(start) => self.finish_window(start, w, shift),
@@ -648,7 +722,7 @@ impl LineWorkApp {
                 }
             }
         }
-        if selecting && resp.drag_started_by(PointerButton::Primary) {
+        if selecting && hot_grip.is_none() && resp.drag_started_by(PointerButton::Primary) {
             self.window_start = resp.interact_pointer_pos().map(|p| self.view.to_world(p - resp.drag_delta(), rect));
         }
         if selecting && resp.drag_stopped_by(PointerButton::Primary) {
@@ -661,7 +735,7 @@ impl LineWorkApp {
         if self.doc.settings.grid {
             self.draw_grid(&painter, rect);
         }
-        let hovered = match (selecting, self.window_start, self.cursor_world, hover) {
+        let hovered = match (selecting || picking, self.window_start, self.cursor_world, hover) {
             (true, None, Some(w), Some(_)) => self.doc.pick(w, self.view.px(PICKBOX_PX)),
             _ => None,
         };
@@ -672,6 +746,14 @@ impl LineWorkApp {
             for s in self.proc.preview(p, &self.doc) {
                 draw_shape(&painter, &self.view, rect, &s, Stroke::new(1.0, color.gamma_multiply(0.85)), false);
             }
+        }
+        for (p, ..) in &grips {
+            let c = self.view.to_screen(*p, rect);
+            let color =
+                if Some(*p) == hot_grip { Color32::from_rgb(255, 80, 160) } else { Color32::from_rgb(30, 120, 255) };
+            let r = Rect::from_center_size(c, vec2(9.0, 9.0));
+            painter.rect_filled(r, CornerRadius::ZERO, color);
+            painter.rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.0, Color32::from_gray(20)), StrokeKind::Outside);
         }
         if let Some(track) = resolved.and_then(|r| r.polar) {
             draw_polar_track(&painter, &self.view, rect, &track);

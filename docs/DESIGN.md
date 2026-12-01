@@ -102,7 +102,7 @@ This is better conditioned than the raw quadratic, and a test checks it at 1e7 f
 - `Ell { c, major, ratio, t0, t1 }`;
 - `Spline(&Nurbs)`.
 
-Each prim supports `point(t)`, `deriv(t)`, `range()`, `bbox()`, `closest(p)`, `flatten(tol)`, `perpendicular_feet(from)` and `tangent_points(from)`, plus `intersect(a, b)` for any pair. Snaps, picking, crossing selection and rendering are written once against this API, and Phase 2's TRIM/EXTEND/OFFSET will use it too.
+Each prim supports `point(t)`, `deriv(t)`, `range()`, `bbox()`, `closest(p)`, `flatten(tol)`, `perpendicular_feet(from)` and `tangent_points(from)`, plus `intersect(a, b)` for any pair. Snaps, picking, crossing selection and rendering are written once against this API, and Phase 2's TRIM, EXTEND and OFFSET use it too.
 
 **Polyline bulges.** `bulge = tan(θ/4)`, where θ is the signed included angle.
 - The center lies on the chord's perpendicular bisector at `half_chord / tan(θ/2)` to the left for CCW arcs. The same formula gives the major-arc center when θ > π, because tan turns negative.
@@ -151,34 +151,71 @@ Direct distance entry follows the resolved cursor, so typing `25` moves along th
 
 **Rendering cache.** Each entity's flattened paths are cached by its edit stamp (`Document::version_of`, bumped in the single `apply` choke point) and a tolerance bucket `floor(log2(0.3 px in world units))`. Panning costs nothing; zooming re-flattens only when the zoom crosses a factor of two.
 
-## Algorithms for the next phases
+## Phase 2 algorithms (implemented)
+
+**Similarity transforms (`xform.rs`).** MOVE, ROTATE, SCALE and MIRROR are all `p ↦ M·p + t` with M a scaled rotation or reflection, so circles stay circles and arcs stay arcs. A negative determinant means the transform mirrors, which reverses curve direction:
+- arcs: map both endpoints and swap them;
+- bulges: negate;
+- ellipses: start and end become −end and −start;
+- splines: transform control points and fit points only (NURBS are affine invariant).
+
+Mirrored text stays readable. The text frame is mirrored, then flipped back in one of two ways: if the mirrored up-vector still points up, the reading direction is reversed (alignment Left↔Right); otherwise the text is turned over (Top↔Bottom).
+
+**Path parameters (`edit.rs`).** Each curve shape gets a single parameter range:
+- line: 0..1;
+- circle: angle 0..2π, closed;
+- arc: angle from its start, 0..sweep;
+- ellipse: its own parameter;
+- spline: its knot domain;
+- polyline: `segment + fraction` in drawing direction. For a bulge segment the fraction is of the included angle, so a sub-arc from fa to fb has bulge `tan((fb−fa)·θ/4)`.
+
+Each shape supports `param_of(point)`, `point_at(u)` and `sub_shape(u0, u1)`. On closed shapes `sub_shape` wraps through the seam: a circle becomes an arc, a closed polyline becomes an open one, and a closed spline becomes two subcurves joined into one.
+
+**Splitting splines.** Boehm knot insertion, done in homogeneous coordinates so rational curves stay exact. To cut out [u0, u1], insert both values until each has multiplicity p. Then `C(u0) = P[j−1]` where j is the last index of u0 minus p plus 1, and `C(u1) = P[m−1]` where m is the first index of u1. The control points in between, plus clamped knots, form the piece. Joining two clamped pieces concatenates their control points (sharing the junction point) and their knots (shifted, multiplicity p at the junction). Weights are rescaled so the shared point carries one weight.
 
 **TRIM.**
-1. Intersect the picked curve with every cutting edge and collect the parameters along the picked curve.
-2. Sort them and add the curve's ends.
-3. Remove the interval that contains the pick parameter, leaving 0, 1 or 2 pieces.
-- Closed curves are cyclic and need at least 2 cuts (a trimmed circle becomes an arc).
-- Polyline parameters are `segment + local t`.
+1. Intersect every prim of the picked object with every cutting edge (the generic `intersect`).
+2. Map each hit to a path parameter.
+3. Sort, and drop the object's own ends.
+- Open path: remove `(a, b)`, the nearest cuts either side of the pick. That leaves 0, 1 or 2 pieces.
+- Closed path: needs at least 2 cuts; the kept piece runs from the cut after the pick around to the cut before it.
 
-**EXTEND.**
-1. Use the end nearer the pick.
-2. Intersect the curve's natural extension (a ray for a line, more sweep for an arc) with the boundaries.
-3. Move that end to the nearest hit beyond it.
-- "Edge mode" treats boundaries as infinite, which the parameter-returning intersection API already supports.
+In quick mode every visible object near the target (an R-tree query on its bbox) is a cutting edge, and an object nothing crosses is erased. Each pick is recorded as an inner undo step: the prior state of every handle it touched.
+
+**EXTEND.** The natural continuation of the end nearer the pick is intersected with the boundaries, and the nearest hit in the direction of travel wins:
+- line: a ray from that end;
+- arc: the complementary arc;
+- elliptical arc: the complementary parameter range;
+- polyline end segment: a ray for a line; for a bulge arc, the rest of its circle in its turning direction, with a new bulge `tan((θ + Δ)/4)`.
 
 **OFFSET.**
-- Lines shift along the normal. The side is `sign(cross(dir, pick−a))`.
-- Arcs and circles use `r ± d`; a result with `r ≤ 0` is rejected.
+- Lines shift along their normal; circles and arcs change radius.
 - Polylines:
-  1. Offset each segment. A bulge keeps its value and the radius changes.
-  2. Rejoin neighbors by line–line intersection, with fillet arcs on convex gaps.
-  3. Drop segments whose direction flipped.
-  4. Split at self-intersections and discard pieces closer to the original than `|d| − ε`.
-- Ellipses and splines have no closed-form offset: sample and fit a spline within tolerance.
+  1. Offset each segment. On an arc, offsetting toward the center (the left side of a CCW bulge) shrinks the radius; a segment that collapses is dropped.
+  2. Rejoin neighbours at their carriers' intersection nearest the old joint: line–line, line–circle or circle–circle.
+  3. Recompute the bulge of any arc whose endpoint moved.
+  4. Drop straight segments that inverted, and repeat until stable.
+  5. Bridge any remaining gap with a straight segment.
+- Ellipses and splines: sample the exact offset `P(t) + d·n(t)` densely and interpolate a spline through the samples. Tests hold the result within 2e-3 of the true distance.
 
-**FILLET.** The fillet center is where the two curves, each offset by R toward the picked sides, intersect. Each tangent point is the center's projection onto its curve. Both curves are then trimmed or extended to those points.
+**FILLET and CHAMFER (lines).**
+1. Find X, the apparent intersection, and the unit directions from X toward each pick (the kept sides).
+2. With φ the angle between those directions, the tangent distance is `r / tan(φ/2)` and the center is at `X + bisector · r / sin(φ/2)`.
+3. Each line is retargeted to its tangent point, which trims or extends it. Radius 0 just makes a sharp corner.
 
-**CHAMFER.** Measure the two distances back from the intersection along each line.
+CHAMFER uses the two distances along the same directions. The Polyline option applies this to every corner between two straight segments: it replaces the vertex with two vertices, the first carrying bulge `±tan((π−φ)/4)` with its sign set by the turn direction. A corner is skipped if the cut would take more than half of an adjacent segment.
+
+**Grips.** Each shape lists its grips in a fixed order and handles `with_grip_moved(i, p)`:
+- line: ends and the midpoint (which moves the whole line);
+- circle: center (move) and quadrants (radius);
+- arc: ends and midpoint re-solve the arc through three points; the center moves it;
+- polyline: vertices;
+- ellipse: center, and axis ends (axes are swapped if the dragged axis becomes the shorter one);
+- spline: fit points (re-interpolated), or control points (periodic copies kept in sync).
+
+Clicking a grip moves every selected object that has a grip on that spot, so shared corners stay connected.
+
+## Algorithms for the next phases
 
 **HATCH boundary detection.**
 1. Split nearby curves at their mutual intersections into a planar half-edge graph.
@@ -197,10 +234,11 @@ Direct distance entry follows the resolved cursor, so typing `25` moves along th
    - Grid snap (F9).
    - DXF read and write for those entities (writer upgraded to R2000).
    - Deferred: object snap tracking (temporary alignment paths) and Tab to cycle overlapping snaps.
-2. **Phase 2 — Editing:**
+2. **Phase 2 — Editing (done):**
    - MOVE, COPY, ROTATE, SCALE, MIRROR, STRETCH, TRIM, EXTEND, OFFSET, FILLET, CHAMFER, ARRAY.
    - Grips and a properties palette.
    - `Affine2` transforms in the kernel.
+   - Deferred: STRETCH (crossing-window vertex move), a properties palette, MATCHPROP, FILLET/CHAMFER on arcs and curves, EXTEND in edge mode, OFFSET self-intersection cleanup for polylines, and grip modes other than stretch.
 3. **Phase 3 — Annotation and organization:**
    - MTEXT (TrueType via rustybuzz), HATCH, dimensions with DIMSTYLE, blocks and attributes.
    - Linetype patterns and lineweight display.
@@ -220,4 +258,6 @@ Direct distance entry follows the resolved cursor, so typing `25` moves along th
 - Text uses one built-in monospace font for every style; real font files come with MTEXT in Phase 3.
 - Typed angles for ELLIPSE arcs are measured from the X axis, not from the major axis.
 - DXF output is validated with ezdxf's auditor, not yet in other CAD programs.
-- No grips yet (Phase 2).
+- FILLET and CHAMFER work on lines and polyline corners only, not on arcs, circles or splines.
+- OFFSET of a polyline drops inverted straight segments but doesn't yet remove the loops some large inward offsets create.
+- OFFSET of ellipses and splines gives a fitted spline (very close, not exact). Trimming a spline drops its fit points; its grips then become control points.

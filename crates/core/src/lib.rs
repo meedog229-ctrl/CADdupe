@@ -11,13 +11,16 @@ pub mod curve;
 pub mod document;
 pub mod draw_cmds;
 pub mod dxf;
+pub mod edit;
 pub mod geom;
 pub mod model;
+pub mod modify_cmds;
 pub mod nurbs;
 pub mod shape;
 pub mod snap;
 pub mod spatial;
 pub mod store;
+pub mod xform;
 
 pub use document::Document;
 pub use geom::{v2, Aabb, Vec2};

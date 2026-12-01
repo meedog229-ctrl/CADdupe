@@ -6,23 +6,27 @@ Built only from public documentation (the DXF reference), open standards and tex
 
 ![Phase 1 entities: polyline with tangent arc, 3-point arc, ellipses, spline, circle, point and justified text](docs/img/phase1-entities.png)
 
-## Status: Phase 1 (drafting) complete
+## Status: Phase 2 (editing) complete
 
 | Area | What works |
 |---|---|
 | Canvas | Wheel zoom about the cursor, middle-drag pan, middle double-click = zoom extents, adaptive grid with colored axes. Tessellation is cached per entity and zoom level. |
 | Draw | `LINE`, `CIRCLE` (radius, Diameter, 2P, 3P), `ARC` (3-point, Start-Center-End/Angle, Center-Start-End/Angle, Start-End-Center/Angle/Radius), `PLINE` (lines and tangent arcs, Close, Undo), `ELLIPSE` (axis or Center; elliptical Arc), `SPLINE` (through fit points, or by control vertices via Method; Close), `POINT`, `TEXT` (13 justifications, multi-line, `%%d %%p %%c`) |
-| Edit and other commands | `ERASE`, `ZOOM` (Extents/Window), `U`/`UNDO`/`REDO`, `LAYER`, `CLAYER`, `SNAP`, `POLARANG`, `OSNAP`, `NEW`/`OPEN`/`SAVE`/`SAVEAS`/`DXFOUT`, `HELP` |
+| Modify | `MOVE`, `COPY` (multiple), `ROTATE` and `SCALE` (Copy, Reference), `MIRROR` (keep or erase the source; text stays readable), `ARRAY` (Rectangular, Polar), `OFFSET` (distance or Through; lines, arcs, circles, polylines with arcs, and ellipses/splines as fitted splines), `TRIM` and `EXTEND` (quick mode or chosen edges; work on every curve type; Undo inside the command), `FILLET` and `CHAMFER` (two lines, or every corner of a Polyline), `ERASE` |
+| Grips | Selected objects show grips (ends, midpoints, centers, quadrants, vertices, axis ends, fit/control points). Click a grip to stretch it; objects sharing that point move together. |
+| Other commands | `ZOOM` (Extents/Window), `U`/`UNDO`/`REDO`, `LAYER`, `CLAYER`, `SNAP`, `POLARANG`, `OSNAP`, `NEW`/`OPEN`/`SAVE`/`SAVEAS`/`DXFOUT`, `HELP` |
 | Input | `x,y` · `@dx,dy` · `d<angle` · `@d<angle` · direct distance (a bare number goes along the cursor/polar direction) · keywords by prefix or capital letters · one-shot snap overrides (`END`, `MID`, `TAN`…) · Enter/Space repeats the last command · ↑/↓ recall |
 | Object snaps (F3) | Endpoint, Midpoint, Center, Node, Quadrant, Intersection, Insertion, Perpendicular, Tangent, Nearest. They work on every curve type, splines and ellipses included. |
 | Drafting aids | Ortho (F8), polar tracking with a chosen increment (F10), grid snap (F9), grid display (F7), and a Drafting Settings dialog. Settings are saved with the drawing. |
-| Selection | Pick, window (drag left→right), crossing (drag right→left), Shift to remove, Esc to clear, Del to erase, rollover highlight |
+| Selection | Pick, window (drag left→right), crossing (drag right→left), Shift to remove, Esc to clear, Del to erase, rollover highlight. At Select objects prompts: `ALL`, `L` (last), `P` (previous). Commands accept a pre-made selection (pickfirst). |
 | Layers | Color, linetype name, lineweight, on/off, freeze, lock, plot; rename/new/delete; all undoable |
 | Files | Native `.lwk` (SQLite, atomic save, bit-exact). DXF import: ASCII R12 to current, UTF-8 or Windows-1252, mirrored-OCS entities converted. DXF export: R2000 with handles, tables and lineweights; ezdxf's auditor reports 0 errors. |
 
 | Tangent snap (typed `TAN` override) | Polar tracking at 45° |
 |---|---|
 | ![Tangent snap](docs/img/tangent-snap.png) | ![Polar tracking](docs/img/polar-tracking.png) |
+| **Grip stretch of a shared corner** | **TRIM, FILLET Polyline and OFFSET** |
+| ![Grip stretch](docs/img/grip-stretch.png) | ![Trim, fillet, offset](docs/img/trim-fillet-offset.png) |
 
 ## Build and run
 
@@ -54,7 +58,7 @@ cargo test --release -p linework-core perf_10k -- --ignored --nocapture
 ```
 crates/core   linework-core: no GUI dependencies, fully unit-tested
   geom.rs       f64 basics: vectors, boxes, line/line, line/circle, circle/circle
-  nurbs.rs      B-spline evaluation, adaptive flattening, open/closed interpolation
+  nurbs.rs      B-spline evaluation, flattening, interpolation, knot insertion, split/join
   curve.rs      Prim (segment, arc, elliptical arc, spline): closest point, bbox,
                 intersections, perpendicular/tangent points, bulge math
   shape.rs      entity shapes → prims; snap points; text box model
@@ -66,6 +70,9 @@ crates/core   linework-core: no GUI dependencies, fully unit-tested
   command.rs    prompts (point/distance/angle/selection/text) and the processor
   commands.rs   LINE, CIRCLE, ERASE, ZOOM, UNDO, settings and file commands
   draw_cmds.rs  ARC, PLINE, ELLIPSE, SPLINE, POINT, TEXT
+  xform.rs      similarity transforms (move/rotate/scale/mirror) and grip editing
+  edit.rs       path parameters, TRIM, EXTEND, OFFSET, FILLET, CHAMFER geometry
+  modify_cmds.rs  MOVE … CHAMFER commands and the grip-stretch command
   dxf.rs        DXF reader (R12–current) and R2000 writer
   store.rs      native SQLite format
 crates/app    linework: eframe/egui shell (view, canvas, tessellation cache, panels)

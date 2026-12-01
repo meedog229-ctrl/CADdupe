@@ -32,6 +32,12 @@ pub struct Document {
     pub last_point: Option<Vec2>,
     /// CIRCLERAD: default radius offered by CIRCLE (0 = none yet).
     pub circle_radius: f64,
+    /// What the last editing command operated on (`P` at a Select objects prompt).
+    pub previous_selection: Vec<Handle>,
+    /// OFFSETDIST, FILLETRAD, CHAMFERA/B.
+    pub offset_dist: f64,
+    pub fillet_radius: f64,
+    pub chamfer: (f64, f64),
     /// TEXTSIZE / last text rotation used by TEXT.
     pub text_height: f64,
     pub text_rotation: f64,
@@ -66,6 +72,10 @@ impl Document {
             selection: BTreeSet::new(),
             last_point: None,
             circle_radius: 0.0,
+            previous_selection: vec![],
+            offset_dist: 1.0,
+            fillet_radius: 0.0,
+            chamfer: (0.0, 0.0),
             text_height: 2.5,
             text_rotation: 0.0,
             settings: DraftSettings::default(),
@@ -205,6 +215,22 @@ impl Document {
         if self.drawing.entities.contains_key(&h) {
             self.record(h, Some(Object::Entity(e)));
         }
+    }
+
+    /// Set or remove an entity under a specific handle (used to undo steps inside a command).
+    pub fn set_entity(&mut self, h: Handle, e: Option<Entity>) {
+        if self.drawing.object(h).map(|o| matches!(o, Object::Entity(_))) != Some(false) {
+            self.record(h, e.map(Object::Entity));
+        }
+    }
+
+    /// Take the current selection for a command (and remember it as the previous selection).
+    pub fn take_selection(&mut self) -> Vec<Handle> {
+        let sel: Vec<Handle> = std::mem::take(&mut self.selection).into_iter().collect();
+        if !sel.is_empty() {
+            self.previous_selection = sel.clone();
+        }
+        sel
     }
 
     pub fn erase(&mut self, h: Handle) {
