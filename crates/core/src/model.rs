@@ -1,0 +1,306 @@
+//! Entity model and drawing database (pure data — no index, no undo).
+
+use crate::geom::{circle_distance, circle_touches_rect, segment_distance, segment_touches_rect, Aabb, Vec2};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Object handle. Unique within a drawing, never reused; written as hex in DXF.
+pub type Handle = u64;
+
+/// Entity/layer color. `Aci` is an AutoCAD-Color-Index-style palette index 1..=255
+/// (palette values derived in [`aci_rgb`], not copied from any vendor table).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Color {
+    ByLayer,
+    ByBlock,
+    Aci(u8),
+}
+
+impl Color {
+    /// DXF group-62 encoding.
+    pub fn to_dxf(self) -> i16 {
+        match self {
+            Color::ByBlock => 0,
+            Color::ByLayer => 256,
+            Color::Aci(i) => i as i16,
+        }
+    }
+    pub fn from_dxf(v: i16) -> Color {
+        match v.unsigned_abs() {
+            0 => Color::ByBlock,
+            i @ 1..=255 => Color::Aci(i as u8),
+            _ => Color::ByLayer,
+        }
+    }
+}
+
+/// Lineweight in hundredths of a millimetre; negative values are the DXF specials.
+pub const LW_BYLAYER: i16 = -1;
+pub const LW_BYBLOCK: i16 = -2;
+pub const LW_DEFAULT: i16 = -3;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Layer {
+    pub name: String,
+    /// Always a concrete index 1..=255.
+    pub color: u8,
+    pub linetype: String,
+    pub lineweight: i16,
+    pub on: bool,
+    pub frozen: bool,
+    pub locked: bool,
+    pub plot: bool,
+}
+
+impl Layer {
+    pub fn new(name: impl Into<String>) -> Layer {
+        Layer {
+            name: name.into(),
+            color: 7,
+            linetype: "Continuous".into(),
+            lineweight: LW_DEFAULT,
+            on: true,
+            frozen: false,
+            locked: false,
+            plot: true,
+        }
+    }
+    pub fn is_visible(&self) -> bool {
+        self.on && !self.frozen
+    }
+}
+
+/// Geometry of an entity. Strictly 2D.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum Shape {
+    Line { a: Vec2, b: Vec2 },
+    Circle { center: Vec2, radius: f64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SnapKind {
+    Endpoint,
+    Midpoint,
+    Center,
+}
+
+impl SnapKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            SnapKind::Endpoint => "Endpoint",
+            SnapKind::Midpoint => "Midpoint",
+            SnapKind::Center => "Center",
+        }
+    }
+}
+
+impl Shape {
+    pub fn bbox(&self) -> Aabb {
+        match *self {
+            Shape::Line { a, b } => Aabb::from_points(a, b),
+            Shape::Circle { center, radius } => Aabb::around(center, radius),
+        }
+    }
+
+    /// Distance from `p` to the curve itself (not its interior).
+    pub fn distance_to(&self, p: Vec2) -> f64 {
+        match *self {
+            Shape::Line { a, b } => segment_distance(a, b, p),
+            Shape::Circle { center, radius } => circle_distance(center, radius, p),
+        }
+    }
+
+    /// Does the curve cross or lie inside the rectangle? (crossing selection)
+    pub fn touches_rect(&self, r: &Aabb) -> bool {
+        r.contains(&self.bbox())
+            || match *self {
+                Shape::Line { a, b } => segment_touches_rect(a, b, r),
+                Shape::Circle { center, radius } => circle_touches_rect(center, radius, r),
+            }
+    }
+
+    /// Object-snap candidates that are always "on" the entity (END, MID).
+    /// Center snaps are handled separately because they trigger from the curve, not the point.
+    pub fn snap_points(&self, out: &mut Vec<(SnapKind, Vec2)>) {
+        match *self {
+            Shape::Line { a, b } => {
+                out.push((SnapKind::Endpoint, a));
+                out.push((SnapKind::Endpoint, b));
+                out.push((SnapKind::Midpoint, a.mid(b)));
+            }
+            Shape::Circle { .. } => {}
+        }
+    }
+
+    pub fn center(&self) -> Option<Vec2> {
+        match *self {
+            Shape::Circle { center, .. } => Some(center),
+            _ => None,
+        }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        match *self {
+            Shape::Line { a, b } => a.is_finite() && b.is_finite(),
+            Shape::Circle { center, radius } => center.is_finite() && radius.is_finite() && radius > 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Entity {
+    pub layer: Handle,
+    pub color: Color,
+    pub lineweight: i16,
+    pub shape: Shape,
+}
+
+/// Anything with a handle that undo can snapshot.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Object {
+    Entity(Entity),
+    Layer(Layer),
+}
+
+#[derive(Debug, Clone)]
+pub struct Drawing {
+    pub layers: BTreeMap<Handle, Layer>,
+    /// Model space entities in draw order (handles are monotonic, so handle order = creation order).
+    pub entities: BTreeMap<Handle, Entity>,
+    pub next_handle: Handle,
+    pub current_layer: Handle,
+}
+
+impl Default for Drawing {
+    fn default() -> Self {
+        Drawing::new()
+    }
+}
+
+impl Drawing {
+    pub fn new() -> Drawing {
+        let mut layers = BTreeMap::new();
+        // Handle 0x10 for layer "0"; lower handles are reserved for future table/dictionary objects.
+        layers.insert(0x10, Layer::new("0"));
+        Drawing { layers, entities: BTreeMap::new(), next_handle: 0x20, current_layer: 0x10 }
+    }
+
+    pub fn alloc_handle(&mut self) -> Handle {
+        let h = self.next_handle;
+        self.next_handle += 1;
+        h
+    }
+
+    /// CLAYER. Refuses frozen layers (you can't draw on something you can't see).
+    pub fn set_current_if_unfrozen(&mut self, h: Handle) -> bool {
+        match self.layers.get(&h) {
+            Some(l) if !l.frozen => {
+                self.current_layer = h;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn layer_by_name(&self, name: &str) -> Option<Handle> {
+        self.layers.iter().find(|(_, l)| l.name.eq_ignore_ascii_case(name)).map(|(h, _)| *h)
+    }
+
+    pub fn layer_zero(&self) -> Handle {
+        self.layer_by_name("0").expect("layer 0 always exists")
+    }
+
+    pub fn entity_layer(&self, e: &Entity) -> Option<&Layer> {
+        self.layers.get(&e.layer)
+    }
+
+    pub fn is_visible(&self, e: &Entity) -> bool {
+        self.entity_layer(e).is_none_or(Layer::is_visible)
+    }
+
+    /// Visible and not on a locked layer.
+    pub fn is_selectable(&self, e: &Entity) -> bool {
+        self.entity_layer(e).is_none_or(|l| l.is_visible() && !l.locked)
+    }
+
+    /// Resolve ByLayer/ByBlock to a concrete palette index (ByBlock in model space → 7).
+    pub fn effective_color(&self, e: &Entity) -> u8 {
+        match e.color {
+            Color::Aci(i) => i,
+            Color::ByBlock => 7,
+            Color::ByLayer => self.entity_layer(e).map_or(7, |l| l.color),
+        }
+    }
+
+    pub fn object(&self, h: Handle) -> Option<Object> {
+        self.entities
+            .get(&h)
+            .map(|e| Object::Entity(e.clone()))
+            .or_else(|| self.layers.get(&h).map(|l| Object::Layer(l.clone())))
+    }
+
+    /// Raw write used by the undo machinery. `None` removes.
+    pub(crate) fn put(&mut self, h: Handle, obj: Option<Object>) {
+        self.entities.remove(&h);
+        self.layers.remove(&h);
+        match obj {
+            Some(Object::Entity(e)) => {
+                self.entities.insert(h, e);
+            }
+            Some(Object::Layer(l)) => {
+                self.layers.insert(h, l);
+            }
+            None => {}
+        }
+        self.next_handle = self.next_handle.max(h + 1);
+    }
+
+    pub fn extents(&self) -> Option<Aabb> {
+        self.entities.values().filter(|e| self.is_visible(e)).map(|e| e.shape.bbox()).reduce(Aabb::union)
+    }
+}
+
+/// Palette index → sRGB. Indices 1–9 are the familiar primaries/greys; 10–249 sweep hue in
+/// 15° steps with five brightness levels, alternating full and half saturation; 250–255 are
+/// a grey ramp. Index 7 is "white" (renderers flip it to black on light backgrounds).
+pub fn aci_rgb(index: u8) -> [u8; 3] {
+    match index {
+        1 => [255, 0, 0],
+        2 => [255, 255, 0],
+        3 => [0, 255, 0],
+        4 => [0, 255, 255],
+        5 => [0, 0, 255],
+        6 => [255, 0, 255],
+        0 | 7 => [255, 255, 255],
+        8 => [128, 128, 128],
+        9 => [192, 192, 192],
+        10..=249 => {
+            let hue = ((index / 10) as f64 - 1.0) * 15.0;
+            let sub = index % 10;
+            let value = [1.0, 0.65, 0.5, 0.3, 0.15][(sub / 2) as usize];
+            let sat = if sub.is_multiple_of(2) { 1.0 } else { 0.5 };
+            hsv_to_rgb(hue, sat, value)
+        }
+        250..=255 => {
+            let g = (51.0 + (index - 250) as f64 * 40.8).round() as u8;
+            [g, g, g]
+        }
+    }
+}
+
+fn hsv_to_rgb(h: f64, s: f64, v: f64) -> [u8; 3] {
+    let c = v * s;
+    let hp = (h / 60.0) % 6.0;
+    let x = c * (1.0 - (hp % 2.0 - 1.0).abs());
+    let (r, g, b) = match hp as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = v - c;
+    [((r + m) * 255.0).round() as u8, ((g + m) * 255.0).round() as u8, ((b + m) * 255.0).round() as u8]
+}

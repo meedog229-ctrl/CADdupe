@@ -1,0 +1,418 @@
+//! MVP command implementations and the command registry.
+
+use crate::command::{Command, Ctx, Input, Prompt, Request, Step};
+use crate::document::Document;
+use crate::geom::{circle_from_3_points, v2, Aabb, Vec2};
+use crate::model::{Handle, Shape};
+use std::path::PathBuf;
+
+const ALIASES: &[(&str, &str)] = &[
+    ("L", "LINE"),
+    ("C", "CIRCLE"),
+    ("E", "ERASE"),
+    ("Z", "ZOOM"),
+    ("LA", "LAYER"),
+    ("DXFIN", "OPEN"),
+    ("QSAVE", "SAVE"),
+];
+
+const COMMANDS: &[(&str, &str)] = &[
+    ("LINE (L)", "Draw straight line segments"),
+    ("CIRCLE (C)", "Circle by center/radius, Diameter, 2P or 3P"),
+    ("ERASE (E)", "Delete selected objects"),
+    ("ZOOM (Z)", "Extents or Window"),
+    ("U / UNDO", "Undo the last command / several commands"),
+    ("REDO", "Redo"),
+    ("LAYER (LA)", "Open the layer manager"),
+    ("CLAYER", "Set the current layer by name"),
+    ("NEW, OPEN, SAVE, SAVEAS", "Native .lwk files (OPEN also reads .dxf)"),
+    ("DXFOUT", "Export a DXF copy"),
+];
+
+pub fn resolve_alias(upper: &str) -> &str {
+    ALIASES.iter().find(|(a, _)| *a == upper).map_or(upper, |(_, c)| c)
+}
+
+pub fn help_text() -> String {
+    let mut s = String::from("Commands:");
+    for (c, d) in COMMANDS {
+        s += &format!("\n  {c:<26} {d}");
+    }
+    s + "\nCoordinates: x,y  @dx,dy  @dist<angle  or a bare distance along the cursor direction."
+}
+
+pub fn create(name: &str) -> Option<Box<dyn Command>> {
+    Some(match name {
+        "LINE" => Box::new(LineCmd::default()),
+        "CIRCLE" => Box::new(CircleCmd::default()),
+        "ERASE" => Box::new(EraseCmd),
+        "ZOOM" => Box::new(ZoomCmd { first: None }),
+        "UNDO" => Box::new(UndoCmd),
+        "LAYER" => Box::new(Immediate(Request::ShowLayers)),
+        "NEW" => Box::new(Immediate(Request::New)),
+        "SAVE" => Box::new(Immediate(Request::Save)),
+        "OPEN" => Box::new(FileCmd { msg: "Enter name of drawing to open", make: Request::Open }),
+        "SAVEAS" => Box::new(FileCmd { msg: "Save drawing as", make: Request::SaveAs }),
+        "DXFOUT" => Box::new(FileCmd { msg: "Export DXF file name", make: Request::ExportDxf }),
+        "CLAYER" => Box::new(CLayerCmd),
+        _ => return None,
+    })
+}
+
+/// Display format for lengths in prompts (LUPREC-like, 4 decimals).
+pub fn fmt_len(v: f64) -> String {
+    format!("{v:.4}")
+}
+
+// ------------------------------------------------------------------- LINE
+
+#[derive(Default)]
+struct LineCmd {
+    points: Vec<Vec2>,
+    segments: Vec<Handle>,
+}
+
+impl LineCmd {
+    fn next_prompt(&self) -> Step {
+        let kw: &[&str] = if self.segments.len() >= 2 { &["Close", "Undo"] } else { &["Undo"] };
+        Step::Next(Prompt::point("Specify next point").keywords(kw).base(*self.points.last().unwrap()))
+    }
+}
+
+impl Command for LineCmd {
+    fn start(&mut self, _: &mut Ctx) -> Step {
+        Step::Next(Prompt::point("Specify first point"))
+    }
+
+    fn input(&mut self, input: Input, cx: &mut Ctx) -> Step {
+        match input {
+            Input::Point(p) if self.points.is_empty() => {
+                self.points.push(p);
+                self.next_prompt()
+            }
+            Input::Point(p) => {
+                let a = *self.points.last().unwrap();
+                if a == p {
+                    cx.message("Zero-length segment ignored.");
+                } else {
+                    self.segments.push(cx.doc.add_shape(Shape::Line { a, b: p }));
+                    self.points.push(p);
+                }
+                self.next_prompt()
+            }
+            Input::Keyword("Undo") => {
+                match self.segments.pop() {
+                    Some(h) => {
+                        cx.doc.erase(h);
+                        self.points.pop();
+                        cx.doc.last_point = self.points.last().copied();
+                    }
+                    None => cx.message("All segments already undone."),
+                }
+                if self.points.is_empty() {
+                    self.start(cx)
+                } else {
+                    self.next_prompt()
+                }
+            }
+            Input::Keyword("Close") => {
+                let (a, b) = (*self.points.last().unwrap(), self.points[0]);
+                cx.doc.add_shape(Shape::Line { a, b });
+                cx.doc.last_point = Some(b);
+                Step::Done
+            }
+            Input::Enter => Step::Done,
+            _ => self.next_prompt(),
+        }
+    }
+
+    fn preview(&self, cursor: Vec2, _: &Document) -> Vec<Shape> {
+        self.points.last().map(|&a| vec![Shape::Line { a, b: cursor }]).unwrap_or_default()
+    }
+}
+
+// ----------------------------------------------------------------- CIRCLE
+
+#[derive(Default, Clone, Copy)]
+enum CircleState {
+    #[default]
+    Center,
+    Radius(Vec2),
+    Diameter(Vec2),
+    TwoP1,
+    TwoP2(Vec2),
+    ThreeP1,
+    ThreeP2(Vec2),
+    ThreeP3(Vec2, Vec2),
+}
+
+#[derive(Default)]
+struct CircleCmd {
+    state: CircleState,
+}
+
+impl CircleCmd {
+    fn prompt(&self, doc: &Document) -> Step {
+        use CircleState::*;
+        let def = (doc.circle_radius > 0.0).then(|| fmt_len(doc.circle_radius));
+        let with_def = |p: Prompt, v: Option<String>| match v {
+            Some(v) => p.default_value(v),
+            None => p,
+        };
+        Step::Next(match self.state {
+            Center => Prompt::point("Specify center point for circle").keywords(&["3P", "2P"]),
+            Radius(c) => with_def(Prompt::distance("Specify radius of circle", c).keywords(&["Diameter"]), def),
+            Diameter(c) => with_def(
+                Prompt::distance("Specify diameter of circle", c),
+                def.map(|_| fmt_len(doc.circle_radius * 2.0)),
+            ),
+            TwoP1 => Prompt::point("Specify first end point of circle's diameter"),
+            TwoP2(a) => Prompt::point("Specify second end point of circle's diameter").base(a),
+            ThreeP1 => Prompt::point("Specify first point on circle"),
+            ThreeP2(a) => Prompt::point("Specify second point on circle").base(a),
+            ThreeP3(_, b) => Prompt::point("Specify third point on circle").base(b),
+        })
+    }
+
+    fn finish(&self, cx: &mut Ctx, center: Vec2, radius: f64) -> Step {
+        if !(radius > 0.0 && radius.is_finite()) {
+            cx.message("Value must be positive and nonzero.");
+            return self.prompt(cx.doc);
+        }
+        cx.doc.add_shape(Shape::Circle { center, radius });
+        cx.doc.circle_radius = radius;
+        Step::Done
+    }
+
+    fn circle_at(&self, cursor: Vec2) -> Option<(Vec2, f64)> {
+        use CircleState::*;
+        match self.state {
+            Radius(c) => Some((c, c.dist(cursor))),
+            Diameter(c) => Some((c, c.dist(cursor) / 2.0)),
+            TwoP2(a) => Some((a.mid(cursor), a.dist(cursor) / 2.0)),
+            ThreeP3(a, b) => circle_from_3_points(a, b, cursor),
+            _ => None,
+        }
+    }
+}
+
+impl Command for CircleCmd {
+    fn start(&mut self, cx: &mut Ctx) -> Step {
+        self.prompt(cx.doc)
+    }
+
+    fn input(&mut self, input: Input, cx: &mut Ctx) -> Step {
+        use CircleState::*;
+        let last_r = cx.doc.circle_radius;
+        match (self.state, input) {
+            (Center, Input::Point(c)) => self.state = Radius(c),
+            (Center, Input::Keyword("2P")) => self.state = TwoP1,
+            (Center, Input::Keyword("3P")) => self.state = ThreeP1,
+            (Radius(c), Input::Keyword("Diameter")) => self.state = Diameter(c),
+            (Radius(c), Input::Distance(r)) => return self.finish(cx, c, r),
+            (Radius(c), Input::Enter) if last_r > 0.0 => return self.finish(cx, c, last_r),
+            (Diameter(c), Input::Distance(d)) => return self.finish(cx, c, d / 2.0),
+            (Diameter(c), Input::Enter) if last_r > 0.0 => return self.finish(cx, c, last_r),
+            (TwoP1, Input::Point(a)) => self.state = TwoP2(a),
+            (TwoP2(a), Input::Point(b)) => return self.finish(cx, a.mid(b), a.dist(b) / 2.0),
+            (ThreeP1, Input::Point(a)) => self.state = ThreeP2(a),
+            (ThreeP2(a), Input::Point(b)) => self.state = ThreeP3(a, b),
+            (ThreeP3(a, b), Input::Point(c)) => match circle_from_3_points(a, b, c) {
+                Some((center, r)) => return self.finish(cx, center, r),
+                None => cx.message("Points are collinear."),
+            },
+            (_, Input::Enter) => return Step::Done,
+            _ => cx.message("Invalid input."),
+        }
+        self.prompt(cx.doc)
+    }
+
+    fn preview(&self, cursor: Vec2, _: &Document) -> Vec<Shape> {
+        let mut out = vec![];
+        match self.state {
+            CircleState::Radius(c) | CircleState::Diameter(c) | CircleState::TwoP2(c) => {
+                out.push(Shape::Line { a: c, b: cursor })
+            }
+            CircleState::ThreeP2(a) => out.push(Shape::Line { a, b: cursor }),
+            _ => {}
+        }
+        if let Some((center, radius)) = self.circle_at(cursor).filter(|(_, r)| *r > 0.0) {
+            out.push(Shape::Circle { center, radius });
+        }
+        out
+    }
+}
+
+// ------------------------------------------------------------------ ERASE
+
+struct EraseCmd;
+
+impl EraseCmd {
+    fn erase_selection(cx: &mut Ctx) -> Step {
+        let sel: Vec<_> = std::mem::take(&mut cx.doc.selection).into_iter().collect();
+        for h in &sel {
+            cx.doc.erase(*h);
+        }
+        if !sel.is_empty() {
+            cx.message(format!("{} object(s) erased", sel.len()));
+        }
+        Step::Done
+    }
+}
+
+impl Command for EraseCmd {
+    fn start(&mut self, cx: &mut Ctx) -> Step {
+        if cx.doc.selection.is_empty() {
+            Step::Next(Prompt::selection())
+        } else {
+            Self::erase_selection(cx) // pickfirst
+        }
+    }
+    fn input(&mut self, input: Input, cx: &mut Ctx) -> Step {
+        match input {
+            Input::Enter => Self::erase_selection(cx),
+            _ => Step::Next(Prompt::selection()),
+        }
+    }
+}
+
+// ------------------------------------------------------------------- ZOOM
+
+struct ZoomCmd {
+    first: Option<Vec2>,
+}
+
+impl Command for ZoomCmd {
+    fn start(&mut self, _: &mut Ctx) -> Step {
+        Step::Next(Prompt::point("Specify corner of window").keywords(&["Extents", "Window"]))
+    }
+    fn input(&mut self, input: Input, cx: &mut Ctx) -> Step {
+        match (self.first, input) {
+            (_, Input::Keyword("Extents")) => {
+                cx.requests.push(Request::ZoomExtents);
+                Step::Done
+            }
+            (_, Input::Keyword("Window")) => {
+                self.first = None;
+                Step::Next(Prompt::point("Specify first corner"))
+            }
+            (None, Input::Point(p)) => {
+                self.first = Some(p);
+                Step::Next(Prompt::point("Specify opposite corner").base(p))
+            }
+            (Some(a), Input::Point(b)) => {
+                cx.requests.push(Request::ZoomWindow(Aabb::from_points(a, b)));
+                Step::Done
+            }
+            _ => Step::Done,
+        }
+    }
+    fn preview(&self, cursor: Vec2, _: &Document) -> Vec<Shape> {
+        let Some(a) = self.first else { return vec![] };
+        let (b, c, d) = (v2(cursor.x, a.y), cursor, v2(a.x, cursor.y));
+        vec![Shape::Line { a, b }, Shape::Line { a: b, b: c }, Shape::Line { a: c, b: d }, Shape::Line { a: d, b: a }]
+    }
+}
+
+// ------------------------------------------------------------------- UNDO
+
+struct UndoCmd;
+
+impl Command for UndoCmd {
+    fn start(&mut self, _: &mut Ctx) -> Step {
+        Step::Next(Prompt::text("Enter the number of operations to undo").default_value("1"))
+    }
+    fn input(&mut self, input: Input, cx: &mut Ctx) -> Step {
+        let n = match input {
+            Input::Enter => 1,
+            Input::Text(t) => match t.parse::<usize>() {
+                Ok(n) if n > 0 => n,
+                _ => {
+                    cx.message("Requires a positive integer.");
+                    return self.start(cx);
+                }
+            },
+            _ => return Step::Done,
+        };
+        for _ in 0..n {
+            match cx.doc.undo() {
+                Some(l) => cx.message(format!("Undo: {l}")),
+                None => {
+                    cx.message("Everything has been undone");
+                    break;
+                }
+            }
+        }
+        Step::Done
+    }
+    fn transactional(&self) -> bool {
+        false
+    }
+}
+
+// ------------------------------------------------------------------ misc
+
+struct Immediate(Request);
+
+impl Command for Immediate {
+    fn start(&mut self, cx: &mut Ctx) -> Step {
+        cx.requests.push(self.0.clone());
+        Step::Done
+    }
+    fn input(&mut self, _: Input, _: &mut Ctx) -> Step {
+        Step::Done
+    }
+}
+
+struct FileCmd {
+    msg: &'static str,
+    make: fn(PathBuf) -> Request,
+}
+
+impl Command for FileCmd {
+    fn start(&mut self, cx: &mut Ctx) -> Step {
+        let p = Prompt::text(self.msg);
+        Step::Next(match &cx.doc.path {
+            Some(path) => p.default_value(path.display().to_string()),
+            None => p,
+        })
+    }
+    fn input(&mut self, input: Input, cx: &mut Ctx) -> Step {
+        let path = match input {
+            Input::Text(t) => PathBuf::from(t.trim_matches('"')),
+            Input::Enter => match cx.doc.path.clone() {
+                Some(p) => p,
+                None => return Step::Done,
+            },
+            _ => return Step::Done,
+        };
+        cx.requests.push((self.make)(path));
+        Step::Done
+    }
+    fn transactional(&self) -> bool {
+        false
+    }
+}
+
+struct CLayerCmd;
+
+impl Command for CLayerCmd {
+    fn start(&mut self, cx: &mut Ctx) -> Step {
+        let d = cx.doc.drawing();
+        let cur = d.layers.get(&d.current_layer).map(|l| l.name.clone()).unwrap_or_default();
+        Step::Next(Prompt::text("Enter new value for CLAYER").default_value(cur))
+    }
+    fn input(&mut self, input: Input, cx: &mut Ctx) -> Step {
+        if let Input::Text(name) = input {
+            match cx.doc.drawing().layer_by_name(&name) {
+                Some(h) if cx.doc.set_current_layer(h) => {}
+                Some(_) => cx.message("Cannot set a frozen layer current."),
+                None => cx.message(format!("Layer \"{name}\" not found.")),
+            }
+        }
+        Step::Done
+    }
+    fn transactional(&self) -> bool {
+        false
+    }
+}

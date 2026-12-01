@@ -1,0 +1,338 @@
+//! A live document: drawing + spatial index + selection + transactional undo/redo.
+//!
+//! Every mutation goes through [`Document::record`], which applies a before/after snapshot
+//! to the drawing and keeps the R-tree in sync. A command runs inside one transaction;
+//! committing coalesces changes per handle so "add then erase" inside LINE's Undo nets out.
+
+use crate::geom::{Aabb, Vec2};
+use crate::model::{Color, Drawing, Entity, Handle, Layer, Object, Shape, LW_BYLAYER};
+use crate::spatial::SpatialIndex;
+use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
+
+#[derive(Debug, Clone)]
+pub struct Change {
+    pub handle: Handle,
+    pub before: Option<Object>,
+    pub after: Option<Object>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Transaction {
+    pub label: String,
+    pub changes: Vec<Change>,
+}
+
+pub struct Document {
+    drawing: Drawing,
+    index: SpatialIndex,
+    pub selection: BTreeSet<Handle>,
+    /// LASTPOINT: base for `@` relative input.
+    pub last_point: Option<Vec2>,
+    /// CIRCLERAD: default radius offered by CIRCLE (0 = none yet).
+    pub circle_radius: f64,
+    /// File this document was opened from / saved to.
+    pub path: Option<PathBuf>,
+    open_tx: Option<Transaction>,
+    undo: Vec<Transaction>,
+    redo: Vec<Transaction>,
+    /// Bumped on every committed change, undo or redo; compare with `saved_revision`.
+    revision: u64,
+    saved_revision: u64,
+}
+
+impl Default for Document {
+    fn default() -> Self {
+        Document::new(Drawing::new())
+    }
+}
+
+impl Document {
+    pub fn new(drawing: Drawing) -> Document {
+        let mut index = SpatialIndex::default();
+        index.rebuild(&drawing);
+        Document {
+            drawing,
+            index,
+            selection: BTreeSet::new(),
+            last_point: None,
+            circle_radius: 0.0,
+            path: None,
+            open_tx: None,
+            undo: vec![],
+            redo: vec![],
+            revision: 0,
+            saved_revision: 0,
+        }
+    }
+
+    pub fn drawing(&self) -> &Drawing {
+        &self.drawing
+    }
+    pub fn index(&self) -> &SpatialIndex {
+        &self.index
+    }
+    pub fn is_dirty(&self) -> bool {
+        self.revision != self.saved_revision
+    }
+    pub fn mark_saved(&mut self) {
+        self.saved_revision = self.revision;
+    }
+
+    // ------------------------------------------------------------ transactions
+
+    pub fn begin(&mut self, label: &str) {
+        if self.open_tx.is_none() {
+            self.open_tx = Some(Transaction { label: label.into(), changes: vec![] });
+        }
+    }
+
+    pub fn in_transaction(&self) -> bool {
+        self.open_tx.is_some()
+    }
+
+    pub fn commit(&mut self) {
+        let Some(tx) = self.open_tx.take() else { return };
+        let tx = coalesce(tx);
+        if !tx.changes.is_empty() {
+            self.undo.push(tx);
+            self.redo.clear();
+            self.revision += 1;
+        }
+    }
+
+    /// Discard everything the open transaction did (Esc during a command).
+    pub fn rollback(&mut self) {
+        if let Some(tx) = self.open_tx.take() {
+            for c in tx.changes.into_iter().rev() {
+                self.apply(c.handle, c.before);
+            }
+        }
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    /// Undo the last committed transaction; returns its label.
+    pub fn undo(&mut self) -> Option<String> {
+        debug_assert!(self.open_tx.is_none(), "undo while a command is running");
+        let tx = self.undo.pop()?;
+        for c in tx.changes.iter().rev() {
+            self.apply(c.handle, c.before.clone());
+        }
+        let label = tx.label.clone();
+        self.redo.push(tx);
+        self.revision += 1;
+        Some(label)
+    }
+
+    pub fn redo(&mut self) -> Option<String> {
+        let tx = self.redo.pop()?;
+        for c in &tx.changes {
+            self.apply(c.handle, c.after.clone());
+        }
+        let label = tx.label.clone();
+        self.undo.push(tx);
+        self.revision += 1;
+        Some(label)
+    }
+
+    fn apply(&mut self, h: Handle, obj: Option<Object>) {
+        self.index.remove(h);
+        if let Some(Object::Entity(e)) = &obj {
+            self.index.insert(h, e.shape.bbox());
+        }
+        if obj.is_none() {
+            self.selection.remove(&h);
+        }
+        self.drawing.put(h, obj);
+    }
+
+    /// The single choke point for edits. Outside a transaction it becomes its own undo step.
+    fn record(&mut self, handle: Handle, after: Option<Object>) {
+        let before = self.drawing.object(handle);
+        self.apply(handle, after.clone());
+        let auto = self.open_tx.is_none();
+        if auto {
+            self.begin("edit");
+        }
+        self.open_tx.as_mut().unwrap().changes.push(Change { handle, before, after });
+        if auto {
+            self.commit();
+        }
+    }
+
+    // ------------------------------------------------------------ edit API
+
+    /// Add an entity on the current layer with ByLayer color/lineweight.
+    pub fn add_shape(&mut self, shape: Shape) -> Handle {
+        let e = Entity { layer: self.drawing.current_layer, color: Color::ByLayer, lineweight: LW_BYLAYER, shape };
+        self.add_entity(e)
+    }
+
+    pub fn add_entity(&mut self, e: Entity) -> Handle {
+        let h = self.drawing.alloc_handle();
+        self.record(h, Some(Object::Entity(e)));
+        h
+    }
+
+    pub fn replace_entity(&mut self, h: Handle, e: Entity) {
+        if self.drawing.entities.contains_key(&h) {
+            self.record(h, Some(Object::Entity(e)));
+        }
+    }
+
+    pub fn erase(&mut self, h: Handle) {
+        if self.drawing.entities.contains_key(&h) {
+            self.record(h, None);
+        }
+    }
+
+    pub fn add_layer(&mut self, layer: Layer) -> Handle {
+        let h = self.drawing.alloc_handle();
+        self.record(h, Some(Object::Layer(layer)));
+        h
+    }
+
+    pub fn set_layer(&mut self, h: Handle, layer: Layer) {
+        if self.drawing.layers.get(&h).is_some_and(|old| *old != layer) {
+            self.record(h, Some(Object::Layer(layer)));
+        }
+    }
+
+    /// Delete a layer. Refuses layer 0, the current layer, and layers that still hold objects.
+    pub fn delete_layer(&mut self, h: Handle) -> Result<(), &'static str> {
+        let d = &self.drawing;
+        match d.layers.get(&h) {
+            None => Err("No such layer"),
+            Some(l) if l.name == "0" => Err("Layer 0 cannot be deleted"),
+            Some(_) if d.current_layer == h => Err("The current layer cannot be deleted"),
+            Some(_) if d.entities.values().any(|e| e.layer == h) => Err("Layer still contains objects"),
+            Some(_) => {
+                self.record(h, None);
+                Ok(())
+            }
+        }
+    }
+
+    /// CLAYER. Refuses frozen layers (you can't draw on something you can't see).
+    pub fn set_current_layer(&mut self, h: Handle) -> bool {
+        self.drawing.set_current_if_unfrozen(h)
+    }
+
+    // ------------------------------------------------------------ queries
+
+    /// Hit-test: nearest selectable entity whose curve is within `tol` world units of `p`.
+    pub fn pick(&self, p: Vec2, tol: f64) -> Option<Handle> {
+        self.index
+            .query(Aabb::around(p, tol))
+            .filter_map(|h| self.drawing.entities.get(&h).map(|e| (h, e)))
+            .filter(|(_, e)| self.drawing.is_selectable(e))
+            .map(|(h, e)| (h, e.shape.distance_to(p)))
+            .filter(|&(_, d)| d <= tol)
+            // Ties (e.g. shared endpoints) go to the most recently drawn entity, which is on top.
+            .min_by(|a, b| a.1.total_cmp(&b.1).then(b.0.cmp(&a.0)))
+            .map(|(h, _)| h)
+    }
+
+    /// Window selection (`crossing == false`): entity fully inside.
+    /// Crossing selection: entity inside or touching the rectangle.
+    pub fn select_rect(&self, r: Aabb, crossing: bool) -> Vec<Handle> {
+        self.index
+            .query(r)
+            .filter(|h| {
+                self.drawing.entities.get(h).is_some_and(|e| {
+                    self.drawing.is_selectable(e)
+                        && if crossing { e.shape.touches_rect(&r) } else { r.contains(&e.shape.bbox()) }
+                })
+            })
+            .collect()
+    }
+}
+
+/// Collapse multiple changes to the same handle into one (first `before`, last `after`),
+/// dropping no-ops like "created then erased".
+fn coalesce(tx: Transaction) -> Transaction {
+    let mut order: Vec<Handle> = vec![];
+    let mut merged: HashMap<Handle, Change> = HashMap::new();
+    for c in tx.changes {
+        match merged.get_mut(&c.handle) {
+            Some(m) => m.after = c.after,
+            None => {
+                order.push(c.handle);
+                merged.insert(c.handle, c);
+            }
+        }
+    }
+    let changes = order.into_iter().filter_map(|h| merged.remove(&h)).filter(|c| c.before != c.after).collect();
+    Transaction { label: tx.label, changes }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geom::v2;
+
+    fn line(x0: f64, y0: f64, x1: f64, y1: f64) -> Shape {
+        Shape::Line { a: v2(x0, y0), b: v2(x1, y1) }
+    }
+
+    #[test]
+    fn undo_redo_and_coalesce() {
+        let mut d = Document::default();
+        d.begin("LINE");
+        let a = d.add_shape(line(0., 0., 10., 0.));
+        let b = d.add_shape(line(10., 0., 10., 10.));
+        d.erase(b); // LINE's "Undo" keyword
+        d.commit();
+        assert_eq!(d.drawing().entities.len(), 1);
+        assert!(d.is_dirty());
+        assert_eq!(d.undo.last().unwrap().changes.len(), 1, "created+erased must coalesce away");
+
+        assert_eq!(d.undo().as_deref(), Some("LINE"));
+        assert!(d.drawing().entities.is_empty());
+        assert_eq!(d.index().len(), 0);
+        d.redo();
+        assert!(d.drawing().entities.contains_key(&a));
+        assert_eq!(d.pick(v2(5., 0.1), 0.5), Some(a));
+    }
+
+    #[test]
+    fn rollback_restores_state() {
+        let mut d = Document::default();
+        let keep = d.add_shape(line(0., 0., 1., 0.));
+        d.begin("ERASE");
+        d.erase(keep);
+        d.add_shape(line(5., 5., 6., 6.));
+        d.rollback();
+        assert_eq!(d.drawing().entities.keys().copied().collect::<Vec<_>>(), vec![keep]);
+        assert_eq!(d.index().len(), 1);
+    }
+
+    #[test]
+    fn pick_and_rect_selection_respect_layers() {
+        let mut d = Document::default();
+        let h = d.add_shape(line(0., 0., 10., 0.));
+        let c = d.add_shape(Shape::Circle { center: v2(20., 0.), radius: 5. });
+        assert_eq!(d.pick(v2(5., 0.4), 0.5), Some(h));
+        assert_eq!(d.pick(v2(5., 0.6), 0.5), None);
+        assert_eq!(d.pick(v2(20., 0.), 0.5), None, "circle interior is not the curve");
+        assert_eq!(d.pick(v2(25.2, 0.), 0.5), Some(c));
+
+        let win = Aabb::from_points(v2(-1., -6.), v2(22., 6.));
+        assert_eq!(d.select_rect(win, false), vec![h]);
+        let mut cross = d.select_rect(win, true);
+        cross.sort();
+        assert_eq!(cross, vec![h, c]);
+
+        let l0 = d.drawing().layer_zero();
+        let mut layer = d.drawing().layers[&l0].clone();
+        layer.locked = true;
+        d.set_layer(l0, layer);
+        assert_eq!(d.pick(v2(5., 0.), 0.5), None);
+    }
+}

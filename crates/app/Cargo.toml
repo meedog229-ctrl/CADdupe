@@ -1,0 +1,15 @@
+[package]
+name = "linework"
+description = "LineWork 2D CAD desktop application"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["native-dialogs"]
+native-dialogs = ["dep:rfd"]
+
+[dependencies]
+linework-core = { path = "../core" }
+eframe = "0.38"
+rfd = { version = "0.18", optional = true }
