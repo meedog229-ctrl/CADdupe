@@ -4,19 +4,25 @@ A clean-room, open-source 2D CAD application written in Rust. It is command-line
 
 Built only from public documentation (the DXF reference), open standards and textbook geometry. It contains no third-party CAD code, assets, fonts, hatch patterns or linetype files.
 
-![Midpoint snap while drawing a line](docs/img/snap-midpoint.png)
+![Phase 1 entities: polyline with tangent arc, 3-point arc, ellipses, spline, circle, point and justified text](docs/img/phase1-entities.png)
 
-## Status: Phase 0 (MVP)
+## Status: Phase 1 (drafting) complete
 
 | Area | What works |
 |---|---|
-| Canvas | Wheel zoom about the cursor, middle-drag pan, middle double-click = zoom extents, adaptive grid with colored axes |
-| Commands | `LINE` (Undo/Close), `CIRCLE` (center-radius, Diameter, 2P, 3P), `ERASE`, `ZOOM` (Extents/Window), `U`/`UNDO`/`REDO`, `LAYER`, `CLAYER`, `NEW`/`OPEN`/`SAVE`/`SAVEAS`/`DXFOUT`, `HELP` |
-| Input | `x,y` · `@dx,dy` · `d<angle` · `@d<angle` · direct distance (a bare number goes along the cursor direction) · keywords by prefix or capital letters · Enter/Space repeats the last command · ↑/↓ recall |
-| Precision aids | Endpoint / Midpoint / Center object snaps (F3), Ortho (F8), Grid (F7) |
+| Canvas | Wheel zoom about the cursor, middle-drag pan, middle double-click = zoom extents, adaptive grid with colored axes. Tessellation is cached per entity and zoom level. |
+| Draw | `LINE`, `CIRCLE` (radius, Diameter, 2P, 3P), `ARC` (3-point, Start-Center-End/Angle, Center-Start-End/Angle, Start-End-Center/Angle/Radius), `PLINE` (lines and tangent arcs, Close, Undo), `ELLIPSE` (axis or Center; elliptical Arc), `SPLINE` (through fit points, or by control vertices via Method; Close), `POINT`, `TEXT` (13 justifications, multi-line, `%%d %%p %%c`) |
+| Edit and other commands | `ERASE`, `ZOOM` (Extents/Window), `U`/`UNDO`/`REDO`, `LAYER`, `CLAYER`, `SNAP`, `POLARANG`, `OSNAP`, `NEW`/`OPEN`/`SAVE`/`SAVEAS`/`DXFOUT`, `HELP` |
+| Input | `x,y` · `@dx,dy` · `d<angle` · `@d<angle` · direct distance (a bare number goes along the cursor/polar direction) · keywords by prefix or capital letters · one-shot snap overrides (`END`, `MID`, `TAN`…) · Enter/Space repeats the last command · ↑/↓ recall |
+| Object snaps (F3) | Endpoint, Midpoint, Center, Node, Quadrant, Intersection, Insertion, Perpendicular, Tangent, Nearest. They work on every curve type, splines and ellipses included. |
+| Drafting aids | Ortho (F8), polar tracking with a chosen increment (F10), grid snap (F9), grid display (F7), and a Drafting Settings dialog. Settings are saved with the drawing. |
 | Selection | Pick, window (drag left→right), crossing (drag right→left), Shift to remove, Esc to clear, Del to erase, rollover highlight |
 | Layers | Color, linetype name, lineweight, on/off, freeze, lock, plot; rename/new/delete; all undoable |
-| Files | Native `.lwk` (SQLite, atomic save) · DXF import (R12 to current, ASCII) · DXF export (R12) |
+| Files | Native `.lwk` (SQLite, atomic save, bit-exact). DXF import: ASCII R12 to current, UTF-8 or Windows-1252, mirrored-OCS entities converted. DXF export: R2000 with handles, tables and lineweights; ezdxf's auditor reports 0 errors. |
+
+| Tangent snap (typed `TAN` override) | Polar tracking at 45° |
+|---|---|
+| ![Tangent snap](docs/img/tangent-snap.png) | ![Polar tracking](docs/img/polar-tracking.png) |
 
 ## Build and run
 
@@ -34,21 +40,35 @@ cargo test --workspace
 
 On Linux the runtime needs the usual windowing libraries, e.g. `libxkbcommon-x11-0` and a Vulkan or GL driver. To build without native file dialogs, use `--no-default-features`; File menu items then fall back to typed paths on the command line.
 
+Benchmark: release build, 9,300 mixed entities (splines, ellipses, polylines with arcs, text):
+- flattening everything takes 36 ms, which happens once per zoom level thanks to the cache;
+- the DXF reads in 21 ms;
+- one object snap with all ten modes takes about 0.15 ms.
+
+```bash
+cargo test --release -p linework-core perf_10k -- --ignored --nocapture
+```
+
 ## Layout
 
 ```
 crates/core   linework-core: no GUI dependencies, fully unit-tested
-  geom.rs       f64 kernel: vectors, boxes, distances, intersections
+  geom.rs       f64 basics: vectors, boxes, line/line, line/circle, circle/circle
+  nurbs.rs      B-spline evaluation, adaptive flattening, open/closed interpolation
+  curve.rs      Prim (segment, arc, elliptical arc, spline): closest point, bbox,
+                intersections, perpendicular/tangent points, bulge math
+  shape.rs      entity shapes → prims; snap points; text box model
   model.rs      entities, layers, drawing database, color palette
   spatial.rs    R*-tree over entity bounding boxes
-  document.rs   live document: transactions, undo/redo, pick, window/crossing
-  snap.rs       object snaps, ortho, point resolution
+  document.rs   live document: transactions, undo/redo, pick, window/crossing, edit stamps
+  snap.rs       object snaps, ortho, polar tracking, grid snap, drafting settings
   coords.rs     coordinate grammar
-  command.rs    prompts and the command processor
-  commands.rs   LINE, CIRCLE, ERASE, ZOOM, UNDO, file commands
-  dxf.rs        DXF reader/writer
+  command.rs    prompts (point/distance/angle/selection/text) and the processor
+  commands.rs   LINE, CIRCLE, ERASE, ZOOM, UNDO, settings and file commands
+  draw_cmds.rs  ARC, PLINE, ELLIPSE, SPLINE, POINT, TEXT
+  dxf.rs        DXF reader (R12–current) and R2000 writer
   store.rs      native SQLite format
-crates/app    linework: eframe/egui shell (view transform, canvas, panels)
+crates/app    linework: eframe/egui shell (view, canvas, tessellation cache, panels)
 docs/DESIGN.md  architecture, algorithms and roadmap
 ```
 

@@ -2,12 +2,12 @@
 
 use crate::view::View;
 use eframe::egui::{
-    self, pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, Event, FontId, Key, Modifiers, PointerButton, Pos2,
-    Rect, Sense, Shape as EShape, Stroke, StrokeKind,
+    self, epaint::TextShape, pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, Event, FontId, Key, Modifiers,
+    PointerButton, Pos2, Rect, Sense, Shape as EShape, Stroke, StrokeKind,
 };
 use linework_core::command::{Processor, PromptKind, Request};
 use linework_core::model::{aci_rgb, Drawing, Handle, Layer, Shape, SnapKind, LW_DEFAULT};
-use linework_core::snap::{resolve_cursor, SnapHit, SnapSettings};
+use linework_core::snap::{resolve_cursor, PolarTrack, Resolved, SnapModes};
 use linework_core::{dxf, store, Aabb, Document, Vec2};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -29,9 +29,11 @@ pub struct LineWorkApp {
     doc: Document,
     proc: Processor,
     view: View,
-    snaps: SnapSettings,
-    ortho: bool,
-    grid: bool,
+    show_settings: bool,
+    /// Flattened curves per entity, valid for one tolerance bucket and one entity version.
+    tess: TessCache,
+    /// Resolved cursor (after snaps/ortho/polar) — direct distance entry aims at it.
+    cursor_point: Option<Vec2>,
 
     cmd_text: String,
     typed_history: Vec<String>,
@@ -55,9 +57,9 @@ impl LineWorkApp {
             doc: Document::default(),
             proc: Processor::default(),
             view: View::default(),
-            snaps: SnapSettings::default(),
-            ortho: false,
-            grid: true,
+            show_settings: false,
+            tess: TessCache::default(),
+            cursor_point: None,
             cmd_text: String::new(),
             typed_history: vec![],
             history_cursor: None,
@@ -84,6 +86,7 @@ impl LineWorkApp {
     // ----------------------------------------------------------------- files
 
     fn open_file(&mut self, path: &Path) {
+        let mut pending_settings = None;
         let is_dxf = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dxf"));
         let result = if is_dxf {
             std::fs::read(path).map_err(|e| e.to_string()).and_then(|bytes| {
@@ -96,11 +99,17 @@ impl LineWorkApp {
                 })
             })
         } else {
-            store::load(path).map_err(|e| e.to_string())
+            store::load(path).map_err(|e| e.to_string()).map(|(d, settings)| {
+                pending_settings = settings;
+                d
+            })
         };
         match result {
             Ok(d) => {
                 self.replace_document(d);
+                if let Some(s) = pending_settings {
+                    self.doc.settings = s;
+                }
                 self.doc.path = Some(path.to_path_buf());
                 self.log(format!("Opened {}", path.display()));
                 self.zoom_extents();
@@ -111,18 +120,21 @@ impl LineWorkApp {
 
     fn replace_document(&mut self, d: Drawing) {
         self.proc.cancel(&mut self.doc);
+        let settings = self.doc.settings; // drafting aids carry over to drawings that don't store them
         self.doc = Document::new(d);
+        self.doc.settings = settings;
+        self.tess = TessCache::default();
         self.layer_names.clear();
         self.window_start = None;
     }
 
-    /// Save in the format implied by the extension (.dxf → DXF R12, otherwise native).
+    /// Save in the format implied by the extension (.dxf → DXF R2000, otherwise native).
     fn save_to(&mut self, path: &Path, make_current: bool) -> bool {
         let is_dxf = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dxf"));
         let result = if is_dxf {
             std::fs::write(path, dxf::write_dxf(self.doc.drawing())).map_err(|e| e.to_string())
         } else {
-            store::save(self.doc.drawing(), path).map_err(|e| e.to_string())
+            store::save(self.doc.drawing(), &self.doc.settings, path).map_err(|e| e.to_string())
         };
         match result {
             Ok(()) => {
@@ -131,9 +143,6 @@ impl LineWorkApp {
                     self.doc.mark_saved();
                 }
                 self.log(format!("Saved {}", path.display()));
-                if is_dxf {
-                    self.log("  note: DXF R12 does not store lineweights; use .lwk to keep everything.");
-                }
                 true
             }
             Err(e) => {
@@ -157,6 +166,7 @@ impl LineWorkApp {
                 Request::ZoomExtents => self.zoom_extents(),
                 Request::ZoomWindow(r) => self.view.fit(r, self.canvas_rect),
                 Request::ShowLayers => self.show_layers = true,
+                Request::ShowDraftSettings => self.show_settings = true,
                 Request::New => self.guard(PendingAction::New, ctx),
                 Request::Open(p) => self.guard(PendingAction::Open(p), ctx),
                 Request::Save => match self.doc.path.clone() {
@@ -238,7 +248,7 @@ impl LineWorkApp {
 
     #[cfg(feature = "native-dialogs")]
     fn export_dialog(&mut self) {
-        if let Some(p) = rfd::FileDialog::new().add_filter("DXF R12", &["dxf"]).save_file() {
+        if let Some(p) = rfd::FileDialog::new().add_filter("DXF R2000", &["dxf"]).save_file() {
             self.proc.requests.push(Request::ExportDxf(p));
         }
     }
@@ -270,14 +280,21 @@ impl LineWorkApp {
             if i.consume_key(Modifiers::COMMAND, Key::O) {
                 run.push("OPEN_DIALOG");
             }
+            let s = &mut self.doc.settings;
             if i.consume_key(Modifiers::NONE, Key::F3) {
-                self.snaps.enabled = !self.snaps.enabled;
+                s.osnap = !s.osnap;
             }
             if i.consume_key(Modifiers::NONE, Key::F7) {
-                self.grid = !self.grid;
+                s.grid = !s.grid;
             }
             if i.consume_key(Modifiers::NONE, Key::F8) {
-                self.ortho = !self.ortho;
+                s.set_ortho(!s.ortho);
+            }
+            if i.consume_key(Modifiers::NONE, Key::F9) {
+                s.grid_snap = !s.grid_snap;
+            }
+            if i.consume_key(Modifiers::NONE, Key::F10) {
+                s.set_polar(!s.polar);
             }
             if !other_focus && i.consume_key(Modifiers::NONE, Key::Escape) {
                 run.push("ESC");
@@ -315,7 +332,7 @@ impl LineWorkApp {
         }
         self.history_cursor = None;
         self.window_start = None;
-        self.proc.submit_text(&text, &mut self.doc, self.cursor_world, self.ortho);
+        self.proc.submit_text(&text, &mut self.doc, self.cursor_point);
     }
 
     // ------------------------------------------------------------ panels
@@ -363,8 +380,18 @@ impl LineWorkApp {
                 if ui.button("Line").clicked() {
                     self.command("LINE");
                 }
-                if ui.button("Circle").clicked() {
-                    self.command("CIRCLE");
+                for (label, cmd) in [
+                    ("Circle", "CIRCLE"),
+                    ("Arc", "ARC"),
+                    ("Polyline", "PLINE"),
+                    ("Ellipse", "ELLIPSE"),
+                    ("Spline", "SPLINE"),
+                    ("Point", "POINT"),
+                    ("Text", "TEXT"),
+                ] {
+                    if ui.button(label).clicked() {
+                        self.command(cmd);
+                    }
                 }
             });
             ui.menu_button("View", |ui| {
@@ -378,6 +405,9 @@ impl LineWorkApp {
             ui.menu_button("Format", |ui| {
                 if ui.button("Layers…").clicked() {
                     self.show_layers = true;
+                }
+                if ui.button("Drafting Settings…").clicked() {
+                    self.show_settings = true;
                 }
             });
             ui.menu_button("Help", |ui| {
@@ -393,6 +423,12 @@ impl LineWorkApp {
             for (label, cmd, tip) in [
                 ("╱ Line", "LINE", "LINE (L)"),
                 ("◯ Circle", "CIRCLE", "CIRCLE (C)"),
+                ("◠ Arc", "ARC", "ARC (A)"),
+                ("⌇ Pline", "PLINE", "PLINE (PL)"),
+                ("⬭ Ellipse", "ELLIPSE", "ELLIPSE (EL)"),
+                ("∿ Spline", "SPLINE", "SPLINE (SPL)"),
+                ("· Point", "POINT", "POINT (PO)"),
+                ("A Text", "TEXT", "TEXT (DT)"),
                 ("✖ Erase", "ERASE", "ERASE (E)"),
             ] {
                 if ui.button(label).on_hover_text(tip).clicked() {
@@ -513,16 +549,21 @@ impl LineWorkApp {
             let coords = self.cursor_world.map_or("—".into(), |p| format!("{:.4}, {:.4}", p.x, p.y));
             ui.add_sized([210.0, 18.0], egui::Label::new(egui::RichText::new(coords).monospace()));
             ui.separator();
-            toggle(ui, &mut self.grid, "GRID", "Grid display (F7)");
-            toggle(ui, &mut self.ortho, "ORTHO", "Ortho mode (F8)");
-            toggle(ui, &mut self.snaps.enabled, "OSNAP", "Object snap (F3)");
-            ui.menu_button("▾", |ui| {
-                ui.checkbox(&mut self.snaps.endpoint, "Endpoint");
-                ui.checkbox(&mut self.snaps.midpoint, "Midpoint");
-                ui.checkbox(&mut self.snaps.center, "Center");
-            })
-            .response
-            .on_hover_text("Object snap modes");
+            let s = &mut self.doc.settings;
+            toggle(ui, &mut s.grid, "GRID", "Grid display (F7)");
+            toggle(ui, &mut s.grid_snap, "SNAP", "Grid snap (F9) — spacing in Drafting Settings or SNAP");
+            let mut ortho = s.ortho;
+            if toggle(ui, &mut ortho, "ORTHO", "Ortho mode (F8)") {
+                s.set_ortho(ortho);
+            }
+            let mut polar = s.polar;
+            if toggle(ui, &mut polar, "POLAR", "Polar tracking (F10)") {
+                s.set_polar(polar);
+            }
+            toggle(ui, &mut s.osnap, "OSNAP", "Object snap (F3)");
+            ui.menu_button("▾", |ui| snap_mode_checkboxes(ui, &mut s.modes))
+                .response
+                .on_hover_text("Object snap modes");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let d = self.doc.drawing();
                 ui.label(format!("{} objects", d.entities.len()));
@@ -562,24 +603,29 @@ impl LineWorkApp {
 
         // --- cursor resolution
         let prompt = self.proc.prompt().cloned();
-        let wants_point = prompt.as_ref().is_some_and(|p| matches!(p.kind, PromptKind::Point | PromptKind::Distance));
+        let wants_point = prompt
+            .as_ref()
+            .is_some_and(|p| matches!(p.kind, PromptKind::Point | PromptKind::Distance | PromptKind::Angle));
         let selecting = prompt.as_ref().is_none_or(|p| p.kind == PromptKind::Selection);
         let hover = resp.hover_pos();
         self.cursor_world = hover.map(|h| self.view.to_world(h, rect)).or(self.cursor_world);
-        let mut snap: Option<SnapHit> = None;
-        let mut point = None;
+        let mut resolved: Option<Resolved> = None;
         if let (Some(h), true) = (hover, wants_point) {
             let raw = self.view.to_world(h, rect);
-            let (p, s) = resolve_cursor(
+            let over = self.proc.snap_override().map(SnapModes::only);
+            let settings = self.doc.settings;
+            resolved = Some(resolve_cursor(
                 &self.doc,
                 raw,
                 prompt.as_ref().and_then(|p| p.base),
                 self.view.px(APERTURE_PX),
-                &self.snaps,
-                self.ortho,
-            );
-            point = Some(p);
-            snap = s;
+                &settings,
+                over,
+            ));
+        }
+        let point = resolved.map(|r| r.point);
+        if hover.is_some() {
+            self.cursor_point = point.or(self.cursor_world);
         }
 
         // --- clicks
@@ -612,7 +658,7 @@ impl LineWorkApp {
         }
 
         // --- draw
-        if self.grid {
+        if self.doc.settings.grid {
             self.draw_grid(&painter, rect);
         }
         let hovered = match (selecting, self.window_start, self.cursor_world, hover) {
@@ -627,6 +673,9 @@ impl LineWorkApp {
                 draw_shape(&painter, &self.view, rect, &s, Stroke::new(1.0, color.gamma_multiply(0.85)), false);
             }
         }
+        if let Some(track) = resolved.and_then(|r| r.polar) {
+            draw_polar_track(&painter, &self.view, rect, &track);
+        }
         if let (Some(start), Some(end)) = (self.window_start, self.cursor_world) {
             draw_selection_window(&painter, self.view.to_screen(start, rect), self.view.to_screen(end, rect));
         }
@@ -634,7 +683,7 @@ impl LineWorkApp {
             ui.ctx().set_cursor_icon(CursorIcon::None);
             let at = point.map_or(h, |p| self.view.to_screen(p, rect));
             draw_crosshair(&painter, h, !wants_point);
-            if let Some(s) = snap {
+            if let Some(s) = resolved.and_then(|r| r.snap) {
                 draw_snap_marker(&painter, at, s.kind);
             }
         }
@@ -654,9 +703,14 @@ impl LineWorkApp {
 
     fn draw_grid(&self, painter: &egui::Painter, rect: Rect) {
         // Pick a power-of-ten spacing that is at least 10 px on screen; every 10th line is major.
+        let s = &self.doc.settings;
         let mut step = 10f64.powf((self.view.px(10.0)).log10().ceil());
         if step * self.view.scale < 10.0 {
             step *= 10.0;
+        }
+        // With grid snap on, show the snap grid itself whenever it is legible.
+        if s.grid_snap && s.snap_spacing * self.view.scale >= 6.0 {
+            step = s.snap_spacing;
         }
         let vis = self.view.visible(rect);
         let minor = Color32::from_rgb(38, 44, 52);
@@ -690,7 +744,7 @@ impl LineWorkApp {
         }
     }
 
-    fn draw_entities(&self, painter: &egui::Painter, rect: Rect, hovered: Option<Handle>) {
+    fn draw_entities(&mut self, painter: &egui::Painter, rect: Rect, hovered: Option<Handle>) {
         let d = self.doc.drawing();
         let vis = self.view.visible(rect);
         let mut handles: Vec<Handle> = self.doc.index().query(vis).collect();
@@ -703,7 +757,13 @@ impl LineWorkApp {
             let color = rgb(aci_rgb(d.effective_color(e)));
             let selected = self.doc.selection.contains(&h);
             let width = if hovered == Some(h) { 2.5 } else { 1.0 };
-            draw_shape(painter, &self.view, rect, &e.shape, Stroke::new(width, color), selected);
+            let stroke = Stroke::new(width, color);
+            if matches!(e.shape, Shape::Text { .. } | Shape::Point { .. }) {
+                draw_shape(painter, &self.view, rect, &e.shape, stroke, selected);
+            } else {
+                let paths = self.tess.get(h, self.doc.version_of(h), &e.shape, &self.view);
+                draw_paths(painter, &self.view, rect, paths, stroke, selected);
+            }
         }
     }
 
@@ -810,6 +870,50 @@ impl LineWorkApp {
         }
     }
 
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_settings;
+        egui::Window::new("Drafting Settings").open(&mut open).resizable(false).show(ctx, |ui| {
+            let s = &mut self.doc.settings;
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.checkbox(&mut s.osnap, egui::RichText::new("Object snap on (F3)").strong());
+                    ui.add_space(4.0);
+                    snap_mode_checkboxes(ui, &mut s.modes);
+                    ui.label(
+                        egui::RichText::new("Tip: type END, MID, TAN… at a point prompt\nfor a one-shot override.")
+                            .small(),
+                    );
+                });
+                ui.separator();
+                ui.vertical(|ui| {
+                    let mut polar = s.polar;
+                    if ui.checkbox(&mut polar, egui::RichText::new("Polar tracking on (F10)").strong()).changed() {
+                        s.set_polar(polar);
+                    }
+                    egui::ComboBox::from_label("Increment angle")
+                        .selected_text(format!("{}°", s.polar_increment))
+                        .show_ui(ui, |ui| {
+                            for a in [90.0, 60.0, 45.0, 30.0, 22.5, 18.0, 15.0, 10.0, 5.0] {
+                                ui.selectable_value(&mut s.polar_increment, a, format!("{a}°"));
+                            }
+                        });
+                    ui.add_space(8.0);
+                    ui.checkbox(&mut s.grid_snap, egui::RichText::new("Grid snap on (F9)").strong());
+                    ui.horizontal(|ui| {
+                        ui.label("Snap spacing");
+                        ui.add(egui::DragValue::new(&mut s.snap_spacing).range(1e-6..=1e9).speed(0.1));
+                    });
+                    ui.checkbox(&mut s.grid, "Display grid (F7)");
+                    let mut ortho = s.ortho;
+                    if ui.checkbox(&mut ortho, "Ortho (F8)").changed() {
+                        s.set_ortho(ortho);
+                    }
+                });
+            });
+        });
+        self.show_settings = open;
+    }
+
     fn confirm_dialog(&mut self, ctx: &egui::Context) {
         let Some(action) = self.confirm.clone() else { return };
         let mut choice = None;
@@ -888,6 +992,7 @@ impl eframe::App for LineWorkApp {
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| self.canvas(ui));
 
         self.layer_window(&ctx);
+        self.settings_window(&ctx);
         self.confirm_dialog(&ctx);
         self.handle_requests(&ctx);
         self.update_title(&ctx);
@@ -933,44 +1038,142 @@ fn lineweight_label(w: i16) -> String {
     }
 }
 
-fn toggle(ui: &mut egui::Ui, on: &mut bool, label: &str, tip: &str) {
+fn toggle(ui: &mut egui::Ui, on: &mut bool, label: &str, tip: &str) -> bool {
     if ui
         .add(egui::Button::selectable(*on, egui::RichText::new(label).monospace().small()))
         .on_hover_text(tip)
         .clicked()
     {
         *on = !*on;
+        return true;
+    }
+    false
+}
+
+fn snap_mode_checkboxes(ui: &mut egui::Ui, modes: &mut SnapModes) {
+    for k in SnapKind::ALL {
+        let mut on = modes.has(k);
+        if ui.checkbox(&mut on, format!("{}  ({})", k.label(), k.abbrev())).changed() {
+            modes.set(k, on);
+        }
+    }
+    ui.horizontal(|ui| {
+        if ui.small_button("Select all").clicked() {
+            *modes = SnapModes(u16::MAX);
+        }
+        if ui.small_button("Clear all").clicked() {
+            *modes = SnapModes::NONE;
+        }
+    });
+}
+
+/// Cache of flattened geometry. Tolerances are quantised to powers of two of ~0.3 px, so
+/// zooming re-flattens only when the zoom level crosses a factor of two.
+#[derive(Default)]
+struct TessCache {
+    bucket: i32,
+    map: HashMap<Handle, (u64, Vec<Vec<Vec2>>)>,
+}
+
+impl TessCache {
+    fn get(&mut self, h: Handle, version: u64, shape: &Shape, view: &View) -> &Vec<Vec<Vec2>> {
+        let bucket = view.px(0.3).log2().floor() as i32;
+        if bucket != self.bucket {
+            self.map.clear();
+            self.bucket = bucket;
+        }
+        let entry = self.map.entry(h).or_insert_with(|| (u64::MAX, vec![]));
+        if entry.0 != version {
+            *entry = (version, shape.flatten(2f64.powi(bucket)));
+        }
+        &entry.1
     }
 }
 
-fn draw_shape(painter: &egui::Painter, view: &View, rect: Rect, s: &Shape, stroke: Stroke, dashed: bool) {
-    match *s {
-        Shape::Line { a, b } => {
-            let pts = [view.to_screen(a, rect), view.to_screen(b, rect)];
-            if dashed {
-                painter.extend(EShape::dashed_line(&pts, stroke, 6.0, 4.0));
-            } else {
-                painter.line_segment(pts, stroke);
-            }
+fn draw_paths(painter: &egui::Painter, view: &View, rect: Rect, paths: &[Vec<Vec2>], stroke: Stroke, dashed: bool) {
+    for path in paths {
+        let pts: Vec<Pos2> = path.iter().map(|p| view.to_screen(*p, rect)).collect();
+        if pts.len() < 2 {
+            continue;
         }
-        Shape::Circle { center, radius } => {
-            let c = view.to_screen(center, rect);
-            let r = (radius * view.scale) as f32;
-            if dashed {
-                // Tessellate with ~4 px chords so the dash pattern follows the curve.
-                let n = ((std::f32::consts::TAU * r / 4.0).ceil() as usize).clamp(16, 4096);
-                let pts: Vec<Pos2> = (0..=n)
-                    .map(|i| {
-                        let t = i as f32 / n as f32 * std::f32::consts::TAU;
-                        c + vec2(t.cos(), t.sin()) * r
-                    })
-                    .collect();
-                painter.extend(EShape::dashed_line(&pts, stroke, 6.0, 4.0));
-            } else {
-                painter.circle_stroke(c, r, stroke);
-            }
+        if dashed {
+            painter.extend(EShape::dashed_line(&pts, stroke, 6.0, 4.0));
+        } else {
+            painter.add(EShape::line(pts, stroke));
         }
     }
+}
+
+/// Draw any shape: curves are flattened at ~0.3 px chord error; text and points are special.
+fn draw_shape(painter: &egui::Painter, view: &View, rect: Rect, s: &Shape, stroke: Stroke, dashed: bool) {
+    match s {
+        Shape::Point { p } => {
+            let c = view.to_screen(*p, rect);
+            painter.circle_filled(c, 1.5 * stroke.width.max(1.0), stroke.color);
+            if dashed {
+                painter.rect_stroke(
+                    Rect::from_center_size(c, vec2(8.0, 8.0)),
+                    CornerRadius::ZERO,
+                    stroke,
+                    StrokeKind::Middle,
+                );
+            }
+        }
+        Shape::Text { .. } => draw_text(painter, view, rect, s, stroke, dashed),
+        _ => draw_paths(painter, view, rect, &s.flatten(view.px(0.3)), stroke, dashed),
+    }
+}
+
+/// Text is laid out in a monospace font sized so its width matches the model's text box
+/// exactly, so what you see is what picking and snapping use.
+fn draw_text(painter: &egui::Painter, view: &View, rect: Rect, s: &Shape, stroke: Stroke, selected: bool) {
+    let (Some(frame), Shape::Text { value, .. }) = (s.text_frame(), s) else { return };
+    let c = frame.corners().map(|p| view.to_screen(p, rect));
+    let screen_h = frame.height * view.scale;
+    if selected || screen_h < 2.0 {
+        // Too small to read ("greeking"), or selected: show the box.
+        let mut ring = c.to_vec();
+        ring.push(c[0]);
+        if selected {
+            painter.extend(EShape::dashed_line(&ring, stroke, 4.0, 3.0));
+        } else {
+            painter.add(EShape::line(ring, Stroke::new(1.0, stroke.color.gamma_multiply(0.5))));
+        }
+        if screen_h < 2.0 {
+            return;
+        }
+    }
+    let probe = painter.layout_no_wrap(value.clone(), FontId::monospace(100.0), stroke.color);
+    if probe.size().x <= 0.0 {
+        return;
+    }
+    let size = (100.0 * frame.width * view.scale / probe.size().x as f64) as f32;
+    if !(1.0..=2000.0).contains(&size) {
+        return;
+    }
+    let galley = painter.layout_no_wrap(value.clone(), FontId::monospace(size), stroke.color);
+    let center = view.to_screen(frame.origin + frame.dir * (frame.width / 2.0) + frame.up * (frame.height / 2.0), rect);
+    let angle = -(frame.dir.angle() as f32); // world CCW → screen clockwise
+                                             // The galley box includes descenders; nudge so the cap height is centred in the frame.
+    let pos = center - galley.size() / 2.0 + vec2(0.0, galley.size().y * 0.06);
+    painter.add(TextShape::new(pos, galley, stroke.color).with_angle_and_anchor(angle, Align2::CENTER_CENTER));
+}
+
+fn draw_polar_track(painter: &egui::Painter, view: &View, rect: Rect, t: &PolarTrack) {
+    let a = view.to_screen(t.base, rect);
+    let dir = linework_core::coords::polar_deg(1.0, t.angle_deg);
+    let far = view.to_screen(t.base + dir * view.px(rect.size().length() * 2.0), rect);
+    let stroke = Stroke::new(1.0, Color32::from_rgb(110, 200, 120));
+    painter.extend(EShape::dashed_line(&[a, far], stroke, 3.0, 4.0));
+    let at = view.to_screen(t.base + dir * t.distance, rect) + vec2(16.0, -26.0);
+    let label = format!("Polar: {:.4} < {}°", t.distance, t.angle_deg);
+    let galley = painter.layout_no_wrap(label, FontId::proportional(12.0), Color32::BLACK);
+    painter.rect_filled(
+        Rect::from_min_size(at, galley.size()).expand(3.0),
+        CornerRadius::same(2),
+        Color32::from_rgb(170, 230, 170),
+    );
+    painter.galley(at, galley, Color32::BLACK);
 }
 
 fn draw_crosshair(painter: &egui::Painter, at: Pos2, pickbox: bool) {
@@ -987,21 +1190,60 @@ fn draw_crosshair(painter: &egui::Painter, at: Pos2, pickbox: bool) {
 fn draw_snap_marker(painter: &egui::Painter, at: Pos2, kind: SnapKind) {
     let s = Stroke::new(2.0, SNAP_COLOR);
     let r = 6.0;
+    let sq = Rect::from_center_size(at, vec2(2.0 * r, 2.0 * r));
+    let x = |painter: &egui::Painter| {
+        painter.line_segment([at + vec2(-r, -r), at + vec2(r, r)], s);
+        painter.line_segment([at + vec2(-r, r), at + vec2(r, -r)], s);
+    };
     match kind {
         SnapKind::Endpoint => {
-            painter.rect_stroke(
-                Rect::from_center_size(at, vec2(2.0 * r, 2.0 * r)),
-                CornerRadius::ZERO,
-                s,
-                StrokeKind::Middle,
-            );
+            painter.rect_stroke(sq, CornerRadius::ZERO, s, StrokeKind::Middle);
         }
         SnapKind::Midpoint => {
-            let pts = vec![at + vec2(0.0, -r), at + vec2(r, r * 0.8), at + vec2(-r, r * 0.8)];
-            painter.add(EShape::closed_line(pts, s));
+            painter
+                .add(EShape::closed_line(vec![at + vec2(0.0, -r), at + vec2(r, r * 0.8), at + vec2(-r, r * 0.8)], s));
         }
         SnapKind::Center => {
             painter.circle_stroke(at, r, s);
+        }
+        SnapKind::Node => {
+            painter.circle_stroke(at, r, s);
+            x(painter);
+        }
+        SnapKind::Quadrant => {
+            painter.add(EShape::closed_line(
+                vec![at + vec2(0.0, -r), at + vec2(r, 0.0), at + vec2(0.0, r), at + vec2(-r, 0.0)],
+                s,
+            ));
+        }
+        SnapKind::Intersection => x(painter),
+        SnapKind::Insertion => {
+            painter.add(EShape::closed_line(
+                vec![
+                    at + vec2(-r, -r),
+                    at + vec2(0.0, -r),
+                    at + vec2(0.0, 0.0),
+                    at + vec2(r, 0.0),
+                    at + vec2(r, r),
+                    at + vec2(-r, r),
+                ],
+                s,
+            ));
+        }
+        SnapKind::Perpendicular => {
+            painter.add(EShape::line(vec![at + vec2(-r, -r), at + vec2(-r, r), at + vec2(r, r)], s));
+            painter.add(EShape::line(vec![at + vec2(-r, 0.0), at + vec2(0.0, 0.0), at + vec2(0.0, r)], s));
+        }
+        SnapKind::Tangent => {
+            painter.circle_stroke(at + vec2(0.0, 2.0), r * 0.75, s);
+            let top = 2.0 - r * 0.75;
+            painter.line_segment([at + vec2(-r, top), at + vec2(r, top)], s);
+        }
+        SnapKind::Nearest => {
+            painter.add(EShape::closed_line(
+                vec![at + vec2(-r, -r), at + vec2(r, -r), at + vec2(-r, r), at + vec2(r, r)],
+                s,
+            ));
         }
     }
     let label_pos = at + vec2(14.0, 14.0);

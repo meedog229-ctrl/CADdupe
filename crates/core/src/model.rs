@@ -1,6 +1,6 @@
 //! Entity model and drawing database (pure data — no index, no undo).
 
-use crate::geom::{circle_distance, circle_touches_rect, segment_distance, segment_touches_rect, Aabb, Vec2};
+use crate::geom::Aabb;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -70,83 +70,7 @@ impl Layer {
     }
 }
 
-/// Geometry of an entity. Strictly 2D.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type")]
-pub enum Shape {
-    Line { a: Vec2, b: Vec2 },
-    Circle { center: Vec2, radius: f64 },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum SnapKind {
-    Endpoint,
-    Midpoint,
-    Center,
-}
-
-impl SnapKind {
-    pub fn label(self) -> &'static str {
-        match self {
-            SnapKind::Endpoint => "Endpoint",
-            SnapKind::Midpoint => "Midpoint",
-            SnapKind::Center => "Center",
-        }
-    }
-}
-
-impl Shape {
-    pub fn bbox(&self) -> Aabb {
-        match *self {
-            Shape::Line { a, b } => Aabb::from_points(a, b),
-            Shape::Circle { center, radius } => Aabb::around(center, radius),
-        }
-    }
-
-    /// Distance from `p` to the curve itself (not its interior).
-    pub fn distance_to(&self, p: Vec2) -> f64 {
-        match *self {
-            Shape::Line { a, b } => segment_distance(a, b, p),
-            Shape::Circle { center, radius } => circle_distance(center, radius, p),
-        }
-    }
-
-    /// Does the curve cross or lie inside the rectangle? (crossing selection)
-    pub fn touches_rect(&self, r: &Aabb) -> bool {
-        r.contains(&self.bbox())
-            || match *self {
-                Shape::Line { a, b } => segment_touches_rect(a, b, r),
-                Shape::Circle { center, radius } => circle_touches_rect(center, radius, r),
-            }
-    }
-
-    /// Object-snap candidates that are always "on" the entity (END, MID).
-    /// Center snaps are handled separately because they trigger from the curve, not the point.
-    pub fn snap_points(&self, out: &mut Vec<(SnapKind, Vec2)>) {
-        match *self {
-            Shape::Line { a, b } => {
-                out.push((SnapKind::Endpoint, a));
-                out.push((SnapKind::Endpoint, b));
-                out.push((SnapKind::Midpoint, a.mid(b)));
-            }
-            Shape::Circle { .. } => {}
-        }
-    }
-
-    pub fn center(&self) -> Option<Vec2> {
-        match *self {
-            Shape::Circle { center, .. } => Some(center),
-            _ => None,
-        }
-    }
-
-    pub fn is_valid(&self) -> bool {
-        match *self {
-            Shape::Line { a, b } => a.is_finite() && b.is_finite(),
-            Shape::Circle { center, radius } => center.is_finite() && radius.is_finite() && radius > 0.0,
-        }
-    }
-}
+pub use crate::shape::{HAlign, PolyVertex, Shape, SnapKind, TextFrame, VAlign};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Entity {

@@ -1,0 +1,144 @@
+//! Test fixtures shared by the I/O round-trip tests.
+
+use crate::document::Document;
+use crate::geom::v2;
+use crate::model::{Color, Drawing, HAlign, Layer, PolyVertex, Shape, VAlign};
+use crate::nurbs;
+use std::f64::consts::{PI, TAU};
+
+/// A drawing with every shape type, awkward numbers, and non-default layer properties.
+pub fn sample_drawing() -> Drawing {
+    let mut doc = Document::default();
+    let mut walls = Layer::new("Walls");
+    walls.color = 1;
+    walls.locked = true;
+    walls.lineweight = 35;
+    let w = doc.add_layer(walls);
+    let mut hidden = Layer::new("Hidden stuff");
+    hidden.on = false;
+    hidden.plot = false;
+    hidden.linetype = "DASHED".into();
+    let hid = doc.add_layer(hidden);
+
+    let shapes = vec![
+        Shape::Line { a: v2(0.1, 0.2), b: v2(1e6 + 0.123456789, -3.0) },
+        Shape::Circle { center: v2(5., 5.), radius: 2.5 },
+        Shape::Arc { center: v2(-3., 1.), radius: 1. / 3., start: 0.25, end: 5.5 },
+        Shape::Polyline {
+            vertices: vec![
+                PolyVertex { p: v2(0., 0.), bulge: 0.0 },
+                PolyVertex { p: v2(10., 0.), bulge: 0.41421356237 },
+                PolyVertex { p: v2(10., 10.), bulge: -1.0 },
+                PolyVertex { p: v2(0., 10.), bulge: 0.0 },
+            ],
+            closed: true,
+            width: 0.5,
+        },
+        Shape::Ellipse { center: v2(20., 0.), major: v2(3., 4.), ratio: 0.4, start: 0.0, end: TAU },
+        Shape::Ellipse { center: v2(20., 0.), major: v2(-2., 0.), ratio: 0.75, start: 1.0, end: 4.0 },
+        Shape::Spline {
+            curve: nurbs::interpolate(&[v2(0., 0.), v2(3., 7.), v2(9., -2.), v2(12., 4.)]).unwrap(),
+            fit: vec![v2(0., 0.), v2(3., 7.), v2(9., -2.), v2(12., 4.)],
+        },
+        Shape::Spline {
+            curve: nurbs::periodic(&[v2(0., 0.), v2(5., 0.), v2(5., 5.), v2(0., 5.)], 3).unwrap(),
+            fit: vec![],
+        },
+        Shape::Point { p: v2(-7., -7.) },
+        Shape::Text {
+            pos: v2(1., 2.),
+            height: 2.5,
+            rotation: PI / 6.0,
+            value: "Ø 12 ±0.1° — café".into(),
+            style: "Standard".into(),
+            width_factor: 0.8,
+            halign: HAlign::Right,
+            valign: VAlign::Top,
+        },
+        Shape::Text {
+            pos: v2(1., -2.),
+            height: 1.0,
+            rotation: 0.0,
+            value: "plain left baseline".into(),
+            style: "Notes".into(),
+            width_factor: 1.0,
+            halign: HAlign::Left,
+            valign: VAlign::Baseline,
+        },
+    ];
+    for (i, s) in shapes.into_iter().enumerate() {
+        let h = doc.add_shape(s);
+        let mut e = doc.drawing().entities[&h].clone();
+        match i % 3 {
+            1 => e.color = Color::Aci(3),
+            2 => {
+                e.layer = hid;
+                e.lineweight = 50;
+            }
+            _ => {}
+        }
+        doc.replace_entity(h, e);
+    }
+    doc.set_current_layer(w);
+    doc.drawing().clone()
+}
+
+/// `cargo test --release -p linework-core perf_10k -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn perf_10k() {
+    use crate::snap::{find_snap, SnapModes};
+    use std::time::Instant;
+    let base = sample_drawing();
+    let mut doc = Document::default();
+    // 10k entities: the 11 sample shapes tiled over a 30×30 grid.
+    for gx in 0..30 {
+        for gy in 0..31 {
+            for e in base.entities.values().filter(|e| e.shape.bbox().size().x < 1000.0) {
+                let off = v2(gx as f64 * 40.0, gy as f64 * 40.0);
+                let mut s = e.shape.clone();
+                translate(&mut s, off);
+                doc.add_shape(s);
+            }
+        }
+    }
+    let n = doc.drawing().entities.len();
+    let t = Instant::now();
+    let mut pts = 0;
+    for e in doc.drawing().entities.values() {
+        pts += e.shape.flatten(0.01).iter().map(Vec::len).sum::<usize>();
+    }
+    println!("{n} entities: flatten all at 0.01 tolerance in {:?} ({pts} points)", t.elapsed());
+    let t = Instant::now();
+    let mut hits = 0;
+    for i in 0..1000 {
+        let c = v2((i % 37) as f64 * 31.7, (i / 37) as f64 * 43.1);
+        hits += find_snap(&doc, c, 2.0, SnapModes(u16::MAX), Some(v2(0., 0.))).is_some() as usize;
+    }
+    if let Ok(path) = std::env::var("LWK_DUMP10K") {
+        let text = crate::dxf::write_dxf(doc.drawing());
+        std::fs::write(&path, &text).unwrap();
+        let t = Instant::now();
+        let (back, _) = crate::dxf::read_dxf(text.as_bytes()).unwrap();
+        println!("DXF {} KB: read {} entities in {:?}", text.len() / 1024, back.entities.len(), t.elapsed());
+    }
+    println!("1000 find_snap calls (all modes, incl. PER/TAN/INT): {:?} ({hits} hits)", t.elapsed());
+}
+
+#[cfg(test)]
+fn translate(s: &mut Shape, d: crate::geom::Vec2) {
+    match s {
+        Shape::Line { a, b } => {
+            *a += d;
+            *b += d;
+        }
+        Shape::Circle { center, .. } | Shape::Arc { center, .. } | Shape::Ellipse { center, .. } => *center += d,
+        Shape::Polyline { vertices, .. } => vertices.iter_mut().for_each(|v| v.p += d),
+        Shape::Spline { curve, fit } => {
+            curve.ctrl.iter_mut().for_each(|p| *p += d);
+            fit.iter_mut().for_each(|p| *p += d);
+        }
+        Shape::Point { p } => *p += d,
+        Shape::Text { pos, .. } => *pos += d,
+    }
+}

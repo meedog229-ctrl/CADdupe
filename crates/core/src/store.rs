@@ -9,6 +9,7 @@
 //! crash mid-save never corrupts the previous version.
 
 use crate::model::{Color, Drawing, Entity, Handle, Layer, Shape};
+use crate::snap::DraftSettings;
 use rusqlite::{params, Connection, OpenFlags};
 use std::path::Path;
 
@@ -52,7 +53,8 @@ CREATE TABLE entities(
     geom       TEXT NOT NULL);     -- JSON
 ";
 
-pub fn save(d: &Drawing, path: &Path) -> Result<(), StoreError> {
+/// Save the drawing and its drafting settings.
+pub fn save(d: &Drawing, settings: &DraftSettings, path: &Path) -> Result<(), StoreError> {
     let tmp = path.with_extension(format!("{EXTENSION}-saving"));
     let _ = std::fs::remove_file(&tmp);
     {
@@ -66,6 +68,8 @@ pub fn save(d: &Drawing, path: &Path) -> Result<(), StoreError> {
             let mut meta = tx.prepare("INSERT INTO meta VALUES (?1, ?2)")?;
             meta.execute(params!["next_handle", d.next_handle.to_string()])?;
             meta.execute(params!["current_layer", d.current_layer.to_string()])?;
+            let settings = serde_json::to_string(settings).map_err(|x| StoreError::Corrupt(x.to_string()))?;
+            meta.execute(params!["draft_settings", settings])?;
             meta.execute(params!["writer", concat!("LineWork ", env!("CARGO_PKG_VERSION"))])?;
 
             let mut ls = tx.prepare("INSERT INTO layers VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)")?;
@@ -84,10 +88,7 @@ pub fn save(d: &Drawing, path: &Path) -> Result<(), StoreError> {
             }
             let mut es = tx.prepare("INSERT INTO entities VALUES (?1,?2,?3,?4,?5,?6)")?;
             for (h, e) in &d.entities {
-                let kind = match e.shape {
-                    Shape::Line { .. } => "LINE",
-                    Shape::Circle { .. } => "CIRCLE",
-                };
+                let kind = e.shape.kind_name();
                 let geom = serde_json::to_string(&e.shape).map_err(|x| StoreError::Corrupt(x.to_string()))?;
                 es.execute(params![*h as i64, kind, e.layer as i64, e.color.to_dxf(), e.lineweight, geom])?;
             }
@@ -98,7 +99,8 @@ pub fn save(d: &Drawing, path: &Path) -> Result<(), StoreError> {
     Ok(())
 }
 
-pub fn load(path: &Path) -> Result<Drawing, StoreError> {
+/// Load a drawing; settings are `None` for files written before they were stored.
+pub fn load(path: &Path) -> Result<(Drawing, Option<DraftSettings>), StoreError> {
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let app: i32 = db.pragma_query_value(None, "application_id", |r| r.get(0)).map_err(|_| StoreError::NotOurs)?;
     if app != APP_ID {
@@ -162,7 +164,11 @@ pub fn load(path: &Path) -> Result<Drawing, StoreError> {
     d.next_handle = meta("next_handle")?.max(max_used + 1);
     let cur = meta("current_layer")?;
     d.current_layer = if d.layers.contains_key(&cur) { cur } else { d.layer_zero() };
-    Ok(d)
+    let settings = db
+        .query_row("SELECT value FROM meta WHERE key='draft_settings'", [], |r| r.get::<_, String>(0))
+        .ok()
+        .and_then(|v| serde_json::from_str(&v).ok());
+    Ok((d, settings))
 }
 
 #[cfg(test)]
@@ -190,12 +196,20 @@ mod tests {
         e.shape = Shape::Circle { center: v2(-3., 4.), radius: 0.5 };
         doc.add_entity(e);
 
-        save(doc.drawing(), &path).unwrap();
-        save(doc.drawing(), &path).unwrap(); // overwrite works
-        let back = load(&path).unwrap();
+        save(doc.drawing(), &doc.settings, &path).unwrap();
+        save(doc.drawing(), &doc.settings, &path).unwrap(); // overwrite works
+        let (back, settings) = load(&path).unwrap();
+        assert_eq!(settings, Some(doc.settings));
         assert_eq!(back.entities, doc.drawing().entities);
         assert_eq!(back.layers, doc.drawing().layers);
         assert_eq!(back.next_handle, doc.drawing().next_handle);
+
+        // Every shape type survives the native format bit-for-bit.
+        let all = crate::testutil::sample_drawing();
+        save(&all, &DraftSettings::default(), &path).unwrap();
+        let (back, _) = load(&path).unwrap();
+        assert_eq!(back.entities, all.entities);
+        assert_eq!(back.layers, all.layers);
 
         std::fs::write(dir.join("junk.lwk"), b"not a database at all, definitely not").unwrap();
         assert!(load(&dir.join("junk.lwk")).is_err());

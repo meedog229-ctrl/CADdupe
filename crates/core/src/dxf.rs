@@ -2,19 +2,26 @@
 //!
 //! A DXF file is a flat stream of (group code, value) line pairs. Code 0 starts a new
 //! object, so we first split the stream into *records* (a code-0 type plus its pairs),
-//! then walk the records with a tiny state machine that tracks SECTION and TABLE.
+//! then walk the records with a small state machine that tracks SECTION/TABLE and the
+//! classic POLYLINE … VERTEX … SEQEND sequence.
 //!
-//! Reader: accepts ASCII DXF from R12 through current releases. Imports layers (name,
-//! color, on/off, freeze, lock, linetype name, lineweight, plot) and model-space LINE and
-//! CIRCLE. Everything else is counted in [`DxfReport::skipped`] so the UI can say so.
+//! **Reader** — ASCII DXF from R12 through current releases. Layers plus model-space LINE,
+//! CIRCLE, ARC, LWPOLYLINE, 2D POLYLINE, ELLIPSE, SPLINE, POINT and TEXT. Entities whose
+//! extrusion is −Z (mirrored in their object coordinate system) are converted to world
+//! coordinates; tilted ones are skipped. Everything unsupported is counted in
+//! [`DxfReport::skipped`]. Text is UTF-8 (R2007+) or Windows-1252 (older files).
 //!
-//! Writer: emits R12 (AC1009) — the simplest structure every DXF consumer accepts. R12 has
-//! no lineweights; they are kept in the native format. An R2000+ writer (handles,
-//! BLOCK_RECORD, OBJECTS) comes with blocks in a later phase.
+//! **Writer** — R2000 (AC1015): handles, owner pointers, subclass markers, the standard symbol
+//! tables, model/paper-space block records and a root dictionary. R2000 is the oldest version
+//! with ELLIPSE, SPLINE, LWPOLYLINE and lineweights, and nearly every DXF consumer reads it.
 
+use crate::curve::normalize_angle;
+use crate::draw_cmds::decode_percent_codes;
 use crate::geom::{v2, Vec2};
-use crate::model::{Color, Drawing, Entity, Layer, Shape, LW_BYLAYER, LW_DEFAULT};
+use crate::model::{Color, Drawing, Entity, HAlign, Handle, Layer, PolyVertex, Shape, VAlign, LW_BYLAYER, LW_DEFAULT};
+use crate::nurbs::{self, Nurbs};
 use std::collections::{BTreeMap, BTreeSet};
+use std::f64::consts::{PI, TAU};
 use std::fmt::Write as _;
 
 #[derive(Debug, thiserror::Error)]
@@ -51,6 +58,9 @@ impl DxfReport {
         }
         s
     }
+    fn skip(&mut self, what: &str) {
+        *self.skipped.entry(what.to_string()).or_default() += 1;
+    }
 }
 
 struct Pair<'a> {
@@ -64,22 +74,20 @@ struct Record<'a> {
     pairs: Vec<Pair<'a>>,
 }
 
+fn parse_f64(p: &Pair) -> Result<f64, DxfError> {
+    p.value.parse::<f64>().ok().filter(|v| v.is_finite()).ok_or_else(|| DxfError::BadValue {
+        line: p.line,
+        code: p.code,
+        value: p.value.into(),
+    })
+}
+
 impl<'a> Record<'a> {
     fn str(&self, code: i32) -> Option<&'a str> {
         self.pairs.iter().find(|p| p.code == code).map(|p| p.value)
     }
     fn f64(&self, code: i32) -> Result<Option<f64>, DxfError> {
-        self.pairs
-            .iter()
-            .find(|p| p.code == code)
-            .map(|p| {
-                p.value.parse::<f64>().ok().filter(|v| v.is_finite()).ok_or_else(|| DxfError::BadValue {
-                    line: p.line,
-                    code,
-                    value: p.value.into(),
-                })
-            })
-            .transpose()
+        self.pairs.iter().find(|p| p.code == code).map(parse_f64).transpose()
     }
     fn int(&self, code: i32) -> Result<Option<i64>, DxfError> {
         // Some writers emit integers as "1.0"; accept that.
@@ -87,6 +95,23 @@ impl<'a> Record<'a> {
     }
     fn point(&self, xcode: i32) -> Result<Vec2, DxfError> {
         Ok(v2(self.f64(xcode)?.unwrap_or(0.0), self.f64(xcode + 10)?.unwrap_or(0.0)))
+    }
+    fn all_f64(&self, code: i32) -> Result<Vec<f64>, DxfError> {
+        self.pairs.iter().filter(|p| p.code == code).map(parse_f64).collect()
+    }
+    /// Repeated points: each `xcode` starts a new point, `xcode + 10` sets its y.
+    fn points(&self, xcode: i32) -> Result<Vec<Vec2>, DxfError> {
+        let mut out: Vec<Vec2> = vec![];
+        for p in &self.pairs {
+            if p.code == xcode {
+                out.push(v2(parse_f64(p)?, 0.0));
+            } else if p.code == xcode + 10 {
+                if let Some(last) = out.last_mut() {
+                    last.y = parse_f64(p)?;
+                }
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -115,19 +140,84 @@ fn tokenize(text: &str) -> Result<Vec<Record<'_>>, DxfError> {
     Ok(records)
 }
 
-/// Parse DXF bytes (lossy UTF-8: pre-2007 files may use a legacy code page).
+/// Windows-1252, the code page of nearly all pre-2007 DXF files written on Western systems.
+fn decode_cp1252(bytes: &[u8]) -> String {
+    const HIGH: [char; 32] = [
+        '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž', '\u{8f}', '\u{90}', '‘',
+        '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}', 'ž', 'Ÿ',
+    ];
+    bytes.iter().map(|&b| if (0x80..0xA0).contains(&b) { HIGH[(b - 0x80) as usize] } else { b as char }).collect()
+}
+
+/// Decode `\U+XXXX` escapes and `%%` control codes in TEXT values.
+fn decode_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find("\\U+") {
+        out.push_str(&rest[..i]);
+        let hex = rest.get(i + 3..i + 7).unwrap_or("");
+        match u32::from_str_radix(hex, 16).ok().and_then(char::from_u32).filter(|_| hex.len() == 4) {
+            Some(c) => {
+                out.push(c);
+                rest = &rest[i + 7..];
+            }
+            None => {
+                out.push_str("\\U+");
+                rest = &rest[i + 3..];
+            }
+        }
+    }
+    out.push_str(rest);
+    decode_percent_codes(&out)
+}
+
+/// Encode text for an R2000 (code page 1252) file: special symbols as `%%` codes, other
+/// non-ASCII characters as `\U+XXXX`.
+fn encode_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '%' if s.contains("%%") => out.push_str("%%%"),
+            '°' => out.push_str("%%d"),
+            '±' => out.push_str("%%p"),
+            '⌀' => out.push_str("%%c"),
+            c if c.is_ascii() && !c.is_ascii_control() => out.push(c),
+            c if (c as u32) <= 0xFFFF => {
+                let _ = write!(out, "\\U+{:04X}", c as u32);
+            }
+            _ => out.push('?'),
+        }
+    }
+    out
+}
+
+/// A classic POLYLINE being assembled from its VERTEX records.
+struct PendingPoly {
+    entity: Entity,
+    closed: bool,
+    mirrored: bool,
+    spline_fit: bool,
+    discard: bool,
+    verts: Vec<PolyVertex>,
+}
+
+/// Parse DXF bytes.
 pub fn read_dxf(bytes: &[u8]) -> Result<(Drawing, DxfReport), DxfError> {
     // Binary DXF starts with a 22-byte sentinel ending in "\r\n\x1a\0".
     if bytes.len() >= 22 && &bytes[18..22] == b"\r\n\x1a\0" {
         return Err(DxfError::Binary);
     }
-    let text = String::from_utf8_lossy(bytes);
+    let text = match std::str::from_utf8(bytes) {
+        Ok(s) => std::borrow::Cow::Borrowed(s),
+        Err(_) => std::borrow::Cow::Owned(decode_cp1252(bytes)),
+    };
     let records = tokenize(&text)?;
 
     let mut d = Drawing::new();
     let mut rep = DxfReport::default();
     let mut section = "";
     let mut current_layer_name: Option<String> = None;
+    let mut poly: Option<PendingPoly> = None;
 
     for r in &records {
         match r.kind {
@@ -157,16 +247,77 @@ pub fn read_dxf(bytes: &[u8]) -> Result<(Drawing, DxfReport), DxfError> {
         match section {
             "TABLES" if r.kind == "LAYER" => read_layer(r, &mut d)?,
             "ENTITIES" => {
+                // Classic polyline sequence.
+                if let Some(pp) = poly.as_mut() {
+                    match r.kind {
+                        "VERTEX" => {
+                            let flags = r.int(70)?.unwrap_or(0);
+                            // 16 = spline frame control point; with spline fitting only the fitted
+                            // vertices (8) are the curve.
+                            if flags & 16 == 0 && (!pp.spline_fit || flags & 8 != 0) {
+                                let mut p = r.point(10)?;
+                                let mut bulge = r.f64(42)?.unwrap_or(0.0);
+                                if pp.mirrored {
+                                    p.x = -p.x;
+                                    bulge = -bulge;
+                                }
+                                pp.verts.push(PolyVertex { p, bulge });
+                            }
+                            continue;
+                        }
+                        "SEQEND" => {
+                            let pp = poly.take().unwrap();
+                            if pp.discard {
+                                continue;
+                            }
+                            let mut e = pp.entity;
+                            e.shape = Shape::Polyline { vertices: pp.verts, closed: pp.closed, width: 0.0 };
+                            push_entity(&mut d, &mut rep, e);
+                            continue;
+                        }
+                        _ => {
+                            rep.warnings.push("POLYLINE without SEQEND".into());
+                            poly = None;
+                        }
+                    }
+                }
+                if r.kind == "POLYLINE" {
+                    let flags = r.int(70)?.unwrap_or(0);
+                    if flags & (8 | 16 | 64) != 0 {
+                        // 3D polylines and meshes: consume their vertices, emit nothing.
+                        rep.skip("3D polyline or mesh");
+                        poly = Some(PendingPoly {
+                            entity: common(r, &mut d, Shape::Point { p: Vec2::ZERO })?,
+                            closed: false,
+                            mirrored: false,
+                            spline_fit: false,
+                            discard: true,
+                            verts: vec![],
+                        });
+                        continue;
+                    }
+                    if r.int(67)? == Some(1) {
+                        rep.skip("paper-space object");
+                        continue;
+                    }
+                    poly = Some(PendingPoly {
+                        entity: common(r, &mut d, Shape::Point { p: Vec2::ZERO })?,
+                        closed: flags & 1 != 0,
+                        mirrored: r.f64(230)?.unwrap_or(1.0) < 0.0,
+                        spline_fit: flags & 4 != 0,
+                        discard: false,
+                        verts: vec![],
+                    });
+                    continue;
+                }
                 if let Some(e) = read_entity(r, &mut d, &mut rep)? {
-                    let h = d.alloc_handle();
-                    d.entities.insert(h, e);
-                    rep.entities_read += 1;
+                    push_entity(&mut d, &mut rep, e);
                 }
             }
             "BLOCKS" if r.kind == "BLOCK" => {
                 let name = r.str(2).unwrap_or("");
                 if !name.starts_with('*') {
-                    *rep.skipped.entry("block definition".into()).or_default() += 1;
+                    rep.skip("block definition");
                 }
             }
             _ => {}
@@ -176,6 +327,16 @@ pub fn read_dxf(bytes: &[u8]) -> Result<(Drawing, DxfReport), DxfError> {
         d.set_current_if_unfrozen(h);
     }
     Ok((d, rep))
+}
+
+fn push_entity(d: &mut Drawing, rep: &mut DxfReport, e: Entity) {
+    if !e.shape.is_valid() {
+        rep.warnings.push(format!("Skipped a degenerate {}", e.shape.kind_name()));
+        return;
+    }
+    let h = d.alloc_handle();
+    d.entities.insert(h, e);
+    rep.entities_read += 1;
 }
 
 fn read_layer(r: &Record, d: &mut Drawing) -> Result<(), DxfError> {
@@ -210,44 +371,12 @@ fn read_layer(r: &Record, d: &mut Drawing) -> Result<(), DxfError> {
     Ok(())
 }
 
-fn read_entity(r: &Record, d: &mut Drawing, rep: &mut DxfReport) -> Result<Option<Entity>, DxfError> {
-    if r.int(67)? == Some(1) {
-        *rep.skipped.entry("paper-space object".into()).or_default() += 1;
-        return Ok(None);
-    }
-    // Extrusion (OCS normal). We are strictly 2D: accept +Z, mirror -Z, skip tilted.
-    let nz = r.f64(230)?.unwrap_or(1.0);
-    let nxy = v2(r.f64(210)?.unwrap_or(0.0), r.f64(220)?.unwrap_or(0.0));
-    let tilted = nxy.len() > 1e-9 || nz.abs() < 1e-9;
-
-    let shape = match r.kind {
-        "LINE" => Shape::Line { a: r.point(10)?, b: r.point(11)? },
-        "CIRCLE" => {
-            if tilted {
-                rep.warnings.push("Skipped a CIRCLE that is not parallel to the XY plane".into());
-                return Ok(None);
-            }
-            let mut center = r.point(10)?;
-            if nz < 0.0 {
-                // Arbitrary-axis algorithm with N = (0,0,-1) gives OCS X = -WCS X.
-                center.x = -center.x;
-            }
-            Shape::Circle { center, radius: r.f64(40)?.unwrap_or(0.0) }
-        }
-        other => {
-            *rep.skipped.entry(other.to_string()).or_default() += 1;
-            return Ok(None);
-        }
-    };
-    if !shape.is_valid() {
-        rep.warnings.push(format!("Skipped a degenerate {}", r.kind));
-        return Ok(None);
-    }
+/// Layer (created on demand — DXF allows undeclared layers), color and lineweight.
+fn common(r: &Record, d: &mut Drawing, shape: Shape) -> Result<Entity, DxfError> {
     let layer_name = r.str(8).filter(|n| !n.is_empty()).unwrap_or("0");
     let layer = match d.layer_by_name(layer_name) {
         Some(h) => h,
         None => {
-            // DXF allows entities on layers missing from the table; create them.
             let h = d.alloc_handle();
             d.layers.insert(h, Layer::new(layer_name));
             h
@@ -255,7 +384,172 @@ fn read_entity(r: &Record, d: &mut Drawing, rep: &mut DxfReport) -> Result<Optio
     };
     let color = r.int(62)?.map_or(Color::ByLayer, |c| Color::from_dxf(c as i16));
     let lineweight = r.int(370)?.map_or(LW_BYLAYER, |v| v as i16);
-    Ok(Some(Entity { layer, color, lineweight, shape }))
+    Ok(Entity { layer, color, lineweight, shape })
+}
+
+fn read_entity(r: &Record, d: &mut Drawing, rep: &mut DxfReport) -> Result<Option<Entity>, DxfError> {
+    if r.int(67)? == Some(1) {
+        rep.skip("paper-space object");
+        return Ok(None);
+    }
+    // Extrusion (OCS normal). Strictly 2D: accept +Z, convert −Z (a mirror in X), skip tilted.
+    let nz = r.f64(230)?.unwrap_or(1.0);
+    let nxy = v2(r.f64(210)?.unwrap_or(0.0), r.f64(220)?.unwrap_or(0.0));
+    let tilted = nxy.len() > 1e-9 || nz.abs() < 1e-9;
+    let mirrored = nz < 0.0;
+    let ocs_types = ["CIRCLE", "ARC", "LWPOLYLINE", "TEXT"];
+    if tilted && ocs_types.contains(&r.kind) {
+        rep.warnings.push(format!("Skipped a {} that is not parallel to the XY plane", r.kind));
+        return Ok(None);
+    }
+    // For OCS entities with N = (0,0,−1), the arbitrary-axis algorithm gives OCS X = −WCS X.
+    let m = |mut p: Vec2| {
+        if mirrored {
+            p.x = -p.x;
+        }
+        p
+    };
+
+    let shape = match r.kind {
+        "LINE" => Shape::Line { a: r.point(10)?, b: r.point(11)? },
+        "POINT" => Shape::Point { p: r.point(10)? },
+        "CIRCLE" => Shape::Circle { center: m(r.point(10)?), radius: r.f64(40)?.unwrap_or(0.0) },
+        "ARC" => {
+            let (a0, a1) = (r.f64(50)?.unwrap_or(0.0).to_radians(), r.f64(51)?.unwrap_or(0.0).to_radians());
+            // Mirroring maps angle θ → π − θ and reverses direction.
+            let (start, end) = if mirrored { (PI - a1, PI - a0) } else { (a0, a1) };
+            Shape::Arc {
+                center: m(r.point(10)?),
+                radius: r.f64(40)?.unwrap_or(0.0),
+                start: normalize_angle(start),
+                end: normalize_angle(end),
+            }
+        }
+        "LWPOLYLINE" => {
+            let mut verts: Vec<PolyVertex> = vec![];
+            for p in &r.pairs {
+                match p.code {
+                    10 => verts.push(PolyVertex { p: v2(parse_f64(p)?, 0.0), bulge: 0.0 }),
+                    20 => {
+                        if let Some(v) = verts.last_mut() {
+                            v.p.y = parse_f64(p)?;
+                        }
+                    }
+                    42 => {
+                        if let Some(v) = verts.last_mut() {
+                            v.bulge = parse_f64(p)?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if mirrored {
+                for v in &mut verts {
+                    v.p.x = -v.p.x;
+                    v.bulge = -v.bulge;
+                }
+            }
+            Shape::Polyline {
+                vertices: verts,
+                closed: r.int(70)?.unwrap_or(0) & 1 != 0,
+                width: r.f64(43)?.unwrap_or(0.0),
+            }
+        }
+        "ELLIPSE" => {
+            // Center and major axis are in WCS; only the parameter direction follows the normal.
+            let (t0, t1) = (r.f64(41)?.unwrap_or(0.0), r.f64(42)?.unwrap_or(TAU));
+            let full = (t1 - t0 - TAU).abs() < 1e-9 || (t1 - t0).abs() < 1e-12;
+            let (start, end) = match (full, mirrored) {
+                (true, _) => (0.0, TAU),
+                (false, false) => (normalize_angle(t0), normalize_angle(t1)),
+                (false, true) => (normalize_angle(-t1), normalize_angle(-t0)),
+            };
+            if tilted {
+                rep.warnings.push("Skipped an ELLIPSE that is not parallel to the XY plane".into());
+                return Ok(None);
+            }
+            Shape::Ellipse { center: r.point(10)?, major: r.point(11)?, ratio: r.f64(40)?.unwrap_or(1.0), start, end }
+        }
+        "SPLINE" => match read_spline(r)? {
+            Some(s) => s,
+            None => {
+                rep.warnings.push("Skipped a SPLINE with inconsistent knots/control points".into());
+                return Ok(None);
+            }
+        },
+        "TEXT" => {
+            let h72 = r.int(72)?.unwrap_or(0);
+            let v73 = r.int(73)?.unwrap_or(0);
+            let (halign, valign) = match (h72, v73) {
+                (4, _) => (HAlign::Center, VAlign::Middle),
+                (3 | 5, _) => {
+                    rep.warnings.push("Aligned/Fit text imported as left-aligned".into());
+                    (HAlign::Left, VAlign::Baseline)
+                }
+                (h, v) => (
+                    match h {
+                        1 => HAlign::Center,
+                        2 => HAlign::Right,
+                        _ => HAlign::Left,
+                    },
+                    match v {
+                        1 => VAlign::Bottom,
+                        2 => VAlign::Middle,
+                        3 => VAlign::Top,
+                        _ => VAlign::Baseline,
+                    },
+                ),
+            };
+            let justified = (halign, valign) != (HAlign::Left, VAlign::Baseline);
+            let pos = if justified && r.str(11).is_some() { r.point(11)? } else { r.point(10)? };
+            let mut rotation = r.f64(50)?.unwrap_or(0.0).to_radians();
+            let pos = m(pos);
+            if mirrored {
+                rotation = PI - rotation;
+            }
+            Shape::Text {
+                pos,
+                height: r.f64(40)?.unwrap_or(1.0),
+                rotation: normalize_angle(rotation),
+                value: decode_text(r.str(1).unwrap_or("")),
+                style: r.str(7).unwrap_or("Standard").to_string(),
+                width_factor: r.f64(41)?.unwrap_or(1.0),
+                halign,
+                valign,
+            }
+        }
+        other => {
+            rep.skip(other);
+            return Ok(None);
+        }
+    };
+    Ok(Some(common(r, d, shape)?))
+}
+
+fn read_spline(r: &Record) -> Result<Option<Shape>, DxfError> {
+    let degree = r.int(71)?.unwrap_or(3).max(1) as usize;
+    let knots = r.all_f64(40)?;
+    let weights = r.all_f64(41)?;
+    let ctrl = r.points(10)?;
+    let fit = r.points(11)?;
+    let closed = r.int(70)?.unwrap_or(0) & 1 != 0;
+    if !ctrl.is_empty() {
+        let weights = if weights.len() == ctrl.len() && weights.iter().any(|w| *w != 1.0) { weights } else { vec![] };
+        let curve = Nurbs { degree, knots, ctrl: ctrl.clone(), weights };
+        if curve.is_valid() {
+            return Ok(Some(Shape::Spline { curve, fit }));
+        }
+        // Some writers store closed periodic splines without wrapping the control points.
+        if closed {
+            if let Some(curve) = nurbs::periodic(&ctrl, degree) {
+                return Ok(Some(Shape::Spline { curve, fit }));
+            }
+        }
+        return Ok(None);
+    }
+    // Fit points only: interpolate them ourselves.
+    let curve = if closed { nurbs::interpolate_closed(&fit) } else { nurbs::interpolate(&fit) };
+    Ok(curve.map(|curve| Shape::Spline { curve, fit }))
 }
 
 // ------------------------------------------------------------------- writer
@@ -270,11 +564,14 @@ fn real(v: f64) -> String {
     }
 }
 
-struct W(String);
+struct W {
+    out: String,
+    next: Handle,
+}
 
 impl W {
     fn pair(&mut self, code: i32, value: impl std::fmt::Display) {
-        let _ = write!(self.0, "{code:>3}\n{value}\n");
+        let _ = write!(self.out, "{code:>3}\n{value}\n");
     }
     fn real(&mut self, code: i32, v: f64) {
         self.pair(code, real(v));
@@ -284,143 +581,496 @@ impl W {
         self.real(code + 10, p.y);
         self.real(code + 20, 0.0);
     }
+    fn handle(&mut self) -> Handle {
+        let h = self.next;
+        self.next += 1;
+        h
+    }
+    fn hex(&mut self, code: i32, h: Handle) {
+        self.pair(code, format!("{h:X}"));
+    }
+    /// `0 TABLE` header; returns the table's handle.
+    fn table(&mut self, name: &str, count: usize) -> Handle {
+        let h = self.handle();
+        self.pair(0, "TABLE");
+        self.pair(2, name);
+        self.hex(5, h);
+        self.pair(330, 0);
+        self.pair(100, "AcDbSymbolTable");
+        self.pair(70, count);
+        h
+    }
+    /// Common prefix of a symbol table record.
+    fn record(&mut self, kind: &str, h: Handle, owner: Handle, subclass: &str) {
+        self.pair(0, kind);
+        self.hex(if kind == "DIMSTYLE" { 105 } else { 5 }, h);
+        self.hex(330, owner);
+        self.pair(100, "AcDbSymbolTableRecord");
+        self.pair(100, subclass);
+    }
 }
 
 pub fn write_dxf(d: &Drawing) -> String {
-    let mut w = W(String::new());
+    // Fixed objects get handles above every drawing handle, so nothing can collide.
+    let mut w = W { out: String::new(), next: d.next_handle.max(0x100) };
     let layer_name = |h| d.layers.get(&h).map_or("0", |l: &Layer| l.name.as_str());
+    let ext = d.extents();
 
+    // Reserve the handles other sections point at.
+    let ms_record = w.handle();
+    let ps_record = w.handle();
+    let root_dict = w.handle();
+    let group_dict = w.handle();
+
+    let mut ltypes: BTreeSet<String> = BTreeSet::new();
+    for l in d.layers.values() {
+        if !["BYLAYER", "BYBLOCK", "CONTINUOUS"].contains(&l.linetype.to_ascii_uppercase().as_str()) {
+            ltypes.insert(l.linetype.clone());
+        }
+    }
+    let mut styles: BTreeSet<String> = BTreeSet::from(["Standard".to_string()]);
+    for e in d.entities.values() {
+        if let Shape::Text { style, .. } = &e.shape {
+            if !styles.iter().any(|s| s.eq_ignore_ascii_case(style)) {
+                styles.insert(style.clone());
+            }
+        }
+    }
+
+    // ---- HEADER
     w.pair(0, "SECTION");
     w.pair(2, "HEADER");
     w.pair(9, "$ACADVER");
-    w.pair(1, "AC1009");
-    w.pair(9, "$CLAYER");
-    w.pair(8, layer_name(d.current_layer));
-    if let Some(ext) = d.extents() {
+    w.pair(1, "AC1015");
+    w.pair(9, "$DWGCODEPAGE");
+    w.pair(3, "ANSI_1252");
+    w.pair(9, "$INSBASE");
+    w.point(10, Vec2::ZERO);
+    if let Some(ext) = ext {
         w.pair(9, "$EXTMIN");
         w.point(10, ext.min);
         w.pair(9, "$EXTMAX");
         w.point(10, ext.max);
     }
+    w.pair(9, "$CLAYER");
+    w.pair(8, layer_name(d.current_layer));
+    w.pair(9, "$HANDSEED");
+    let seed_pos = w.out.len();
+    w.pair(5, "FFFFFFFF"); // patched at the end, once every handle is allocated
     w.pair(0, "ENDSEC");
 
     w.pair(0, "SECTION");
+    w.pair(2, "CLASSES");
+    w.pair(0, "ENDSEC");
+
+    // ---- TABLES
+    w.pair(0, "SECTION");
     w.pair(2, "TABLES");
-    // Every linetype a layer references must exist in the LTYPE table. Patterns aren't
-    // modelled yet, so non-continuous types are written as named placeholders.
-    let mut ltypes: BTreeSet<String> = BTreeSet::from(["CONTINUOUS".to_string()]);
-    ltypes.extend(d.layers.values().map(|l| l.linetype.to_ascii_uppercase()));
-    w.pair(0, "TABLE");
-    w.pair(2, "LTYPE");
-    w.pair(70, ltypes.len());
-    for lt in &ltypes {
-        w.pair(0, "LTYPE");
-        w.pair(2, lt);
+
+    let t = w.table("VPORT", 1);
+    let h = w.handle();
+    w.record("VPORT", h, t, "AcDbViewportTableRecord");
+    w.pair(2, "*Active");
+    w.pair(70, 0);
+    let (center, height) = ext.map_or((Vec2::ZERO, 100.0), |e| (e.center(), (e.size().y * 1.1).max(e.size().x * 0.7)));
+    w.real(10, 0.0);
+    w.real(20, 0.0);
+    w.real(11, 1.0);
+    w.real(21, 1.0);
+    w.real(12, center.x);
+    w.real(22, center.y);
+    w.real(40, height.max(1e-6));
+    w.real(41, 1.6);
+    w.pair(0, "ENDTAB");
+
+    let t = w.table("LTYPE", 3 + ltypes.len());
+    for (name, desc) in [("ByBlock", ""), ("ByLayer", ""), ("Continuous", "Solid line")]
+        .into_iter()
+        .chain(ltypes.iter().map(|s| (s.as_str(), "")))
+    {
+        let h = w.handle();
+        w.record("LTYPE", h, t, "AcDbLinetypeTableRecord");
+        w.pair(2, name);
         w.pair(70, 0);
-        w.pair(3, if lt == "CONTINUOUS" { "Solid line" } else { "" });
+        w.pair(3, desc);
         w.pair(72, 65);
         w.pair(73, 0);
         w.real(40, 0.0);
     }
     w.pair(0, "ENDTAB");
-    w.pair(0, "TABLE");
-    w.pair(2, "LAYER");
-    w.pair(70, d.layers.len());
-    for l in d.layers.values() {
-        w.pair(0, "LAYER");
+
+    let t = w.table("LAYER", d.layers.len());
+    for (&h, l) in &d.layers {
+        w.record("LAYER", h, t, "AcDbLayerTableRecord");
         w.pair(2, &l.name);
         w.pair(70, (l.frozen as i32) | ((l.locked as i32) << 2));
         w.pair(62, if l.on { l.color as i32 } else { -(l.color as i32) });
-        w.pair(6, l.linetype.to_ascii_uppercase());
+        w.pair(6, &l.linetype);
+        w.pair(290, l.plot as i32);
+        w.pair(370, l.lineweight);
+    }
+    w.pair(0, "ENDTAB");
+
+    let t = w.table("STYLE", styles.len());
+    for s in &styles {
+        let h = w.handle();
+        w.record("STYLE", h, t, "AcDbTextStyleTableRecord");
+        w.pair(2, s);
+        w.pair(70, 0);
+        w.real(40, 0.0);
+        w.real(41, 1.0);
+        w.real(50, 0.0);
+        w.pair(71, 0);
+        w.real(42, 2.5);
+        w.pair(3, "DejaVuSans.ttf");
+        w.pair(4, "");
+    }
+    w.pair(0, "ENDTAB");
+
+    for name in ["VIEW", "UCS"] {
+        w.table(name, 0);
+        w.pair(0, "ENDTAB");
+    }
+
+    let t = w.table("APPID", 1);
+    let h = w.handle();
+    w.record("APPID", h, t, "AcDbRegAppTableRecord");
+    w.pair(2, "ACAD");
+    w.pair(70, 0);
+    w.pair(0, "ENDTAB");
+
+    let t = w.table("DIMSTYLE", 1);
+    w.pair(100, "AcDbDimStyleTable");
+    let h = w.handle();
+    w.record("DIMSTYLE", h, t, "AcDbDimStyleTableRecord");
+    w.pair(2, "Standard");
+    w.pair(70, 0);
+    w.pair(0, "ENDTAB");
+
+    let t = w.table("BLOCK_RECORD", 2);
+    for (h, name) in [(ms_record, "*Model_Space"), (ps_record, "*Paper_Space")] {
+        w.record("BLOCK_RECORD", h, t, "AcDbBlockTableRecord");
+        w.pair(2, name);
     }
     w.pair(0, "ENDTAB");
     w.pair(0, "ENDSEC");
 
+    // ---- BLOCKS
+    w.pair(0, "SECTION");
+    w.pair(2, "BLOCKS");
+    for (rec, name, paper) in [(ms_record, "*Model_Space", false), (ps_record, "*Paper_Space", true)] {
+        let h = w.handle();
+        w.pair(0, "BLOCK");
+        w.hex(5, h);
+        w.hex(330, rec);
+        w.pair(100, "AcDbEntity");
+        if paper {
+            w.pair(67, 1);
+        }
+        w.pair(8, "0");
+        w.pair(100, "AcDbBlockBegin");
+        w.pair(2, name);
+        w.pair(70, 0);
+        w.point(10, Vec2::ZERO);
+        w.pair(3, name);
+        w.pair(1, "");
+        let h = w.handle();
+        w.pair(0, "ENDBLK");
+        w.hex(5, h);
+        w.hex(330, rec);
+        w.pair(100, "AcDbEntity");
+        if paper {
+            w.pair(67, 1);
+        }
+        w.pair(8, "0");
+        w.pair(100, "AcDbBlockEnd");
+    }
+    w.pair(0, "ENDSEC");
+
+    // ---- ENTITIES
     w.pair(0, "SECTION");
     w.pair(2, "ENTITIES");
-    for e in d.entities.values() {
-        let kind = match e.shape {
-            Shape::Line { .. } => "LINE",
-            Shape::Circle { .. } => "CIRCLE",
-        };
-        w.pair(0, kind);
-        w.pair(8, layer_name(e.layer));
-        if e.color != Color::ByLayer {
-            w.pair(62, e.color.to_dxf());
+    for (&h, e) in &d.entities {
+        write_entity(&mut w, h, ms_record, layer_name(e.layer), e);
+    }
+    w.pair(0, "ENDSEC");
+
+    // ---- OBJECTS
+    w.pair(0, "SECTION");
+    w.pair(2, "OBJECTS");
+    w.pair(0, "DICTIONARY");
+    w.hex(5, root_dict);
+    w.pair(330, 0);
+    w.pair(100, "AcDbDictionary");
+    w.pair(281, 1);
+    w.pair(3, "ACAD_GROUP");
+    w.hex(350, group_dict);
+    w.pair(0, "DICTIONARY");
+    w.hex(5, group_dict);
+    w.hex(330, root_dict);
+    w.pair(100, "AcDbDictionary");
+    w.pair(281, 1);
+    w.pair(0, "ENDSEC");
+    w.pair(0, "EOF");
+
+    let seed = format!("  5\n{:X}\n", w.next);
+    w.out.replace_range(seed_pos..seed_pos + "  5\nFFFFFFFF\n".len(), &seed);
+    w.out
+}
+
+fn write_entity(w: &mut W, h: Handle, owner: Handle, layer: &str, e: &Entity) {
+    let s = &e.shape;
+    w.pair(0, s.kind_name());
+    w.hex(5, h);
+    w.hex(330, owner);
+    w.pair(100, "AcDbEntity");
+    w.pair(8, layer);
+    if e.color != Color::ByLayer {
+        w.pair(62, e.color.to_dxf());
+    }
+    if e.lineweight != LW_BYLAYER {
+        w.pair(370, e.lineweight);
+    }
+    match s {
+        Shape::Line { a, b } => {
+            w.pair(100, "AcDbLine");
+            w.point(10, *a);
+            w.point(11, *b);
         }
-        match e.shape {
-            Shape::Line { a, b } => {
-                w.point(10, a);
-                w.point(11, b);
+        Shape::Circle { center, radius } => {
+            w.pair(100, "AcDbCircle");
+            w.point(10, *center);
+            w.real(40, *radius);
+        }
+        Shape::Arc { center, radius, start, end } => {
+            w.pair(100, "AcDbCircle");
+            w.point(10, *center);
+            w.real(40, *radius);
+            w.pair(100, "AcDbArc");
+            w.real(50, start.to_degrees());
+            w.real(51, end.to_degrees());
+        }
+        Shape::Polyline { vertices, closed, width } => {
+            w.pair(100, "AcDbPolyline");
+            w.pair(90, vertices.len());
+            w.pair(70, *closed as i32);
+            w.real(43, *width);
+            for v in vertices {
+                w.real(10, v.p.x);
+                w.real(20, v.p.y);
+                if v.bulge != 0.0 {
+                    w.real(42, v.bulge);
+                }
             }
-            Shape::Circle { center, radius } => {
-                w.point(10, center);
-                w.real(40, radius);
+        }
+        Shape::Ellipse { center, major, ratio, start, end } => {
+            w.pair(100, "AcDbEllipse");
+            w.point(10, *center);
+            w.point(11, *major);
+            w.real(210, 0.0);
+            w.real(220, 0.0);
+            w.real(230, 1.0);
+            w.real(40, *ratio);
+            let full = (end - start - TAU).abs() < 1e-12;
+            w.real(41, if full { 0.0 } else { *start });
+            w.real(42, if full { TAU } else { *end });
+        }
+        Shape::Spline { curve, fit } => {
+            w.pair(100, "AcDbSpline");
+            w.real(210, 0.0);
+            w.real(220, 0.0);
+            w.real(230, 1.0);
+            // 8 = planar, 4 = rational. Closed curves are written as plain NURBS with
+            // coincident ends, which every reader evaluates identically.
+            w.pair(70, 8 | if curve.weights.is_empty() { 0 } else { 4 });
+            w.pair(71, curve.degree);
+            w.pair(72, curve.knots.len());
+            w.pair(73, curve.ctrl.len());
+            w.pair(74, fit.len());
+            w.real(42, 1e-10);
+            w.real(43, 1e-10);
+            if !fit.is_empty() {
+                w.real(44, 1e-10);
+            }
+            for k in &curve.knots {
+                w.real(40, *k);
+            }
+            for wt in &curve.weights {
+                w.real(41, *wt);
+            }
+            for p in &curve.ctrl {
+                w.point(10, *p);
+            }
+            for p in fit {
+                w.point(11, *p);
+            }
+        }
+        Shape::Point { p } => {
+            w.pair(100, "AcDbPoint");
+            w.point(10, *p);
+        }
+        Shape::Text { pos, height, rotation, value, style, width_factor, halign, valign } => {
+            let frame = s.text_frame().unwrap();
+            w.pair(100, "AcDbText");
+            w.point(10, frame.origin);
+            w.real(40, *height);
+            w.pair(1, encode_text(value));
+            if *rotation != 0.0 {
+                w.real(50, rotation.to_degrees());
+            }
+            if *width_factor != 1.0 {
+                w.real(41, *width_factor);
+            }
+            w.pair(7, style);
+            let h72 = match halign {
+                HAlign::Left => 0,
+                HAlign::Center => 1,
+                HAlign::Right => 2,
+            };
+            let v73 = match valign {
+                VAlign::Baseline => 0,
+                VAlign::Bottom => 1,
+                VAlign::Middle => 2,
+                VAlign::Top => 3,
+            };
+            if h72 != 0 {
+                w.pair(72, h72);
+            }
+            if (h72, v73) != (0, 0) {
+                w.point(11, *pos);
+            }
+            w.pair(100, "AcDbText");
+            if v73 != 0 {
+                w.pair(73, v73);
             }
         }
     }
-    w.pair(0, "ENDSEC");
-    w.pair(0, "EOF");
-    w.0
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::document::Document;
+    use crate::testutil::sample_drawing;
 
-    fn sample() -> Drawing {
-        let mut doc = Document::default();
-        let mut walls = Layer::new("Walls");
-        walls.color = 1;
-        walls.locked = true;
-        let w = doc.add_layer(walls);
-        let mut hidden = Layer::new("Hidden stuff");
-        hidden.on = false;
-        hidden.linetype = "Dashed".into();
-        doc.add_layer(hidden);
-        doc.add_shape(Shape::Line { a: v2(0.1, 0.2), b: v2(1e6 + 0.123456789, -3.0) });
-        doc.set_current_layer(w);
-        doc.add_shape(Shape::Circle { center: v2(5., 5.), radius: 2.5 });
-        let mut e = doc.drawing().entities.values().next().unwrap().clone();
-        e.color = Color::Aci(3);
-        e.shape = Shape::Line { a: v2(-1., -1.), b: v2(1. / 3., 2. / 3.) };
-        doc.add_entity(e);
-        doc.drawing().clone()
+    #[test]
+    fn round_trip_every_shape_exactly() {
+        let d = sample_drawing();
+        let text = write_dxf(&d);
+        let (back, rep) = read_dxf(text.as_bytes()).unwrap();
+        assert!(rep.skipped.is_empty() && rep.warnings.is_empty(), "{rep:?}");
+        assert_eq!(rep.version.as_deref(), Some("AC1015"));
+        assert_eq!(rep.entities_read, d.entities.len());
+        let ents = |d: &Drawing| {
+            d.entities
+                .values()
+                .map(|e| (e.shape.clone(), e.color, e.lineweight, d.layers[&e.layer].name.clone()))
+                .collect::<Vec<_>>()
+        };
+        let (a, b) = (ents(&d), ents(&back));
+        for (x, y) in a.iter().zip(&b) {
+            assert_eq!(x, y);
+        }
+        for (h, l) in &d.layers {
+            let bh = back.layer_by_name(&l.name).unwrap();
+            assert_eq!(&back.layers[&bh], l, "layer {h:X}");
+        }
+        assert_eq!(back.layers[&back.current_layer].name, d.layers[&d.current_layer].name);
+        // $HANDSEED is above every handle in the file.
+        let seed = text.split("$HANDSEED\n  5\n").nth(1).unwrap().lines().next().unwrap();
+        assert!(u64::from_str_radix(seed, 16).unwrap() > d.next_handle);
+    }
+
+    /// `LWK_DUMP=path cargo test -p linework-core dump_sample -- --ignored` writes the fixture
+    /// as DXF for checking in external tools.
+    #[test]
+    #[ignore]
+    fn dump_sample() {
+        let path = std::env::var("LWK_DUMP").expect("set LWK_DUMP");
+        std::fs::write(path, write_dxf(&sample_drawing())).unwrap();
+    }
+
+    /// `LWK_READ=path cargo test -p linework-core read_external -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn read_external() {
+        let path = std::env::var("LWK_READ").expect("set LWK_READ");
+        let (d, rep) = read_dxf(&std::fs::read(path).unwrap()).unwrap();
+        println!("{}\nwarnings: {:?}", rep.summary(), rep.warnings);
+        for e in d.entities.values() {
+            println!("{} on {} bbox {:?}", e.shape.kind_name(), d.layers[&e.layer].name, e.shape.bbox());
+        }
     }
 
     #[test]
-    fn round_trip_is_exact() {
-        let d = sample();
-        let text = write_dxf(&d);
-        let (back, rep) = read_dxf(text.as_bytes()).unwrap();
-        assert_eq!(rep.entities_read, 3);
-        assert!(rep.skipped.is_empty());
-        assert_eq!(rep.version.as_deref(), Some("AC1009"));
-        let shapes = |d: &Drawing| d.entities.values().map(|e| (e.shape.clone(), e.color)).collect::<Vec<_>>();
-        assert_eq!(shapes(&d), shapes(&back), "coordinates must survive bit-for-bit");
-        let walls = &back.layers[&back.layer_by_name("walls").unwrap()];
-        assert!(walls.locked && walls.color == 1);
-        let hidden = &back.layers[&back.layer_by_name("Hidden stuff").unwrap()];
-        assert!(!hidden.on);
-        assert_eq!(back.layers[&back.current_layer].name, "Walls");
-        let circle = back.entities.values().find(|e| matches!(e.shape, Shape::Circle { .. })).unwrap();
-        assert_eq!(back.layers[&circle.layer].name, "Walls");
+    fn handles_are_unique() {
+        let text = write_dxf(&sample_drawing());
+        let lines: Vec<&str> = text.lines().collect();
+        let mut seen = BTreeSet::new();
+        for w in lines.chunks(2) {
+            if w[0].trim() == "5" || w[0].trim() == "105" {
+                assert!(seen.insert(w[1]), "duplicate handle {}", w[1]);
+            }
+        }
     }
 
     #[test]
     fn reads_foreign_dxf_features() {
         // CRLF, extra whitespace, R2000-style handles/subclass markers, unknown entities,
         // a missing layer, an OCS-mirrored circle and a paper-space object.
-        let text = "  0\r\nSECTION\r\n  2\r\nENTITIES\r\n  0\r\nLINE\r\n  5\r\n2A\r\n100\r\nAcDbEntity\r\n  8\r\nNEWLAYER\r\n100\r\nAcDbLine\r\n 10\r\n1\r\n 20\r\n2\r\n 30\r\n0\r\n 11\r\n3\r\n 21\r\n4\r\n 31\r\n0\r\n  0\r\nARC\r\n 10\r\n0\r\n 20\r\n0\r\n 40\r\n1\r\n  0\r\nCIRCLE\r\n  8\r\n0\r\n 10\r\n5\r\n 20\r\n6\r\n 40\r\n2\r\n230\r\n-1\r\n  0\r\nLINE\r\n 67\r\n1\r\n 10\r\n0\r\n 20\r\n0\r\n 11\r\n1\r\n 21\r\n1\r\n  0\r\nENDSEC\r\n  0\r\nEOF\r\n";
+        let text = "  0\r\nSECTION\r\n  2\r\nENTITIES\r\n  0\r\nLINE\r\n  5\r\n2A\r\n100\r\nAcDbEntity\r\n  8\r\nNEWLAYER\r\n100\r\nAcDbLine\r\n 10\r\n1\r\n 20\r\n2\r\n 30\r\n0\r\n 11\r\n3\r\n 21\r\n4\r\n 31\r\n0\r\n  0\r\nMTEXT\r\n 10\r\n0\r\n 20\r\n0\r\n  0\r\nCIRCLE\r\n  8\r\n0\r\n 10\r\n5\r\n 20\r\n6\r\n 40\r\n2\r\n230\r\n-1\r\n  0\r\nLINE\r\n 67\r\n1\r\n 10\r\n0\r\n 20\r\n0\r\n 11\r\n1\r\n 21\r\n1\r\n  0\r\nENDSEC\r\n  0\r\nEOF\r\n";
         let (d, rep) = read_dxf(text.as_bytes()).unwrap();
         assert_eq!(rep.entities_read, 2);
-        assert_eq!(rep.skipped.get("ARC"), Some(&1));
+        assert_eq!(rep.skipped.get("MTEXT"), Some(&1));
         assert_eq!(rep.skipped.get("paper-space object"), Some(&1));
         assert!(d.layer_by_name("NEWLAYER").is_some());
-        let c = d.entities.values().find_map(|e| e.shape.center()).unwrap();
-        assert_eq!(c, v2(-5., 6.));
-        assert!(rep.summary().contains("ARC ×1"));
+        assert!(d.entities.values().any(|e| matches!(e.shape, Shape::Circle { center, .. } if center == v2(-5., 6.))));
+        assert!(rep.summary().contains("MTEXT ×1"));
+    }
+
+    #[test]
+    fn mirrored_arc_and_classic_polyline() {
+        let text = "0\nSECTION\n2\nENTITIES\n\
+            0\nARC\n10\n0\n20\n0\n40\n1\n50\n0\n51\n90\n230\n-1\n\
+            0\nPOLYLINE\n66\n1\n70\n1\n\
+            0\nVERTEX\n10\n0\n20\n0\n42\n1\n0\nVERTEX\n10\n2\n20\n0\n0\nVERTEX\n10\n2\n20\n2\n0\nSEQEND\n\
+            0\nENDSEC\n0\nEOF\n";
+        let (d, rep) = read_dxf(text.as_bytes()).unwrap();
+        assert_eq!(rep.entities_read, 2, "{rep:?}");
+        let shapes: Vec<_> = d.entities.values().map(|e| e.shape.clone()).collect();
+        // OCS arc 0°→90° with N = −Z is the WCS arc from 90° to 180° (upper-left quadrant).
+        let pr = shapes[0].prims()[0];
+        assert!(pr.start_point().dist(v2(0., 1.)) < 1e-12 && pr.end_point().dist(v2(-1., 0.)) < 1e-12);
+        let Shape::Polyline { vertices, closed, .. } = &shapes[1] else { panic!() };
+        assert!(*closed && vertices.len() == 3 && vertices[0].bulge == 1.0);
+    }
+
+    #[test]
+    fn spline_from_fit_points_only_and_text_codes() {
+        let text = "0\nSECTION\n2\nENTITIES\n\
+            0\nSPLINE\n70\n8\n71\n3\n72\n0\n73\n0\n74\n3\n11\n0\n21\n0\n11\n5\n21\n5\n11\n10\n21\n0\n\
+            0\nTEXT\n10\n1\n20\n2\n40\n2.5\n1\n45%%d \\U+00E9t\\U+00E9\n72\n4\n11\n3\n21\n4\n\
+            0\nENDSEC\n0\nEOF\n";
+        let (d, rep) = read_dxf(text.as_bytes()).unwrap();
+        assert_eq!(rep.entities_read, 2, "{rep:?}");
+        let mut it = d.entities.values();
+        let Shape::Spline { curve, .. } = &it.next().unwrap().shape else { panic!() };
+        assert!(curve.point(curve.domain().1).dist(v2(10., 0.)) < 1e-9);
+        let Shape::Text { value, pos, halign, valign, .. } = &it.next().unwrap().shape else { panic!() };
+        assert_eq!(value, "45° été");
+        assert_eq!(*pos, v2(3., 4.));
+        assert_eq!((*halign, *valign), (HAlign::Center, VAlign::Middle));
+        assert_eq!(encode_text("45° été"), "45%%d \\U+00E9t\\U+00E9");
+    }
+
+    #[test]
+    fn legacy_code_page() {
+        let mut bytes = b"0\nSECTION\n2\nENTITIES\n0\nTEXT\n10\n0\n20\n0\n40\n1\n1\nCaf".to_vec();
+        bytes.push(0xE9); // é in Windows-1252
+        bytes.extend_from_slice(b" \x80\n0\nENDSEC\n0\nEOF\n");
+        let (d, _) = read_dxf(&bytes).unwrap();
+        let Shape::Text { value, .. } = &d.entities.values().next().unwrap().shape else { panic!() };
+        assert_eq!(value, "Café €");
     }
 
     #[test]
@@ -432,5 +1082,6 @@ mod tests {
         let mut bin = b"AutoCAD Binary DXF".to_vec();
         bin.extend_from_slice(b"\r\n\x1a\0rest");
         assert!(matches!(read_dxf(&bin), Err(DxfError::Binary)));
+        let _ = Document::default();
     }
 }

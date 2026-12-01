@@ -6,6 +6,7 @@
 
 use crate::geom::{Aabb, Vec2};
 use crate::model::{Color, Drawing, Entity, Handle, Layer, Object, Shape, LW_BYLAYER};
+use crate::snap::DraftSettings;
 use crate::spatial::SpatialIndex;
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
@@ -31,11 +32,19 @@ pub struct Document {
     pub last_point: Option<Vec2>,
     /// CIRCLERAD: default radius offered by CIRCLE (0 = none yet).
     pub circle_radius: f64,
+    /// TEXTSIZE / last text rotation used by TEXT.
+    pub text_height: f64,
+    pub text_rotation: f64,
+    /// Drafting aids (snap modes, ortho, polar, grid); saved with the drawing.
+    pub settings: DraftSettings,
     /// File this document was opened from / saved to.
     pub path: Option<PathBuf>,
     open_tx: Option<Transaction>,
     undo: Vec<Transaction>,
     redo: Vec<Transaction>,
+    /// Per-object edit stamps (from `edit_counter`) so views can cache derived data.
+    versions: HashMap<Handle, u64>,
+    edit_counter: u64,
     /// Bumped on every committed change, undo or redo; compare with `saved_revision`.
     revision: u64,
     saved_revision: u64,
@@ -57,8 +66,13 @@ impl Document {
             selection: BTreeSet::new(),
             last_point: None,
             circle_radius: 0.0,
+            text_height: 2.5,
+            text_rotation: 0.0,
+            settings: DraftSettings::default(),
             path: None,
             open_tx: None,
+            versions: HashMap::new(),
+            edit_counter: 0,
             undo: vec![],
             redo: vec![],
             revision: 0,
@@ -141,7 +155,14 @@ impl Document {
         Some(label)
     }
 
+    /// Changes whenever the object is edited (0 = untouched since the document was opened).
+    pub fn version_of(&self, h: Handle) -> u64 {
+        self.versions.get(&h).copied().unwrap_or(0)
+    }
+
     fn apply(&mut self, h: Handle, obj: Option<Object>) {
+        self.edit_counter += 1;
+        self.versions.insert(h, self.edit_counter);
         self.index.remove(h);
         if let Some(Object::Entity(e)) = &obj {
             self.index.insert(h, e.shape.bbox());

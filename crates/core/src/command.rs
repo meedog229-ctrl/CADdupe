@@ -13,8 +13,7 @@
 use crate::coords::{parse_coord, Coord};
 use crate::document::Document;
 use crate::geom::{Aabb, Vec2};
-use crate::model::Shape;
-use crate::snap::ortho;
+use crate::model::{Shape, SnapKind};
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,6 +22,8 @@ pub enum PromptKind {
     Point,
     /// Wants a length (typed number, or a point whose distance from `base` is used).
     Distance,
+    /// Wants an angle (typed degrees, or a point whose direction from `base` is used).
+    Angle,
     /// Canvas clicks/windows edit the selection; Enter finishes.
     Selection,
     /// Free text (file names, layer names). Space is a literal character here.
@@ -49,6 +50,13 @@ impl Prompt {
     }
     pub fn distance(message: impl Into<String>, base: Vec2) -> Prompt {
         Prompt::new(PromptKind::Distance, message).base(base)
+    }
+    /// A number prompt with no base point (typed values only; clicks are ignored).
+    pub fn new_distance_free(message: impl Into<String>) -> Prompt {
+        Prompt::new(PromptKind::Distance, message)
+    }
+    pub fn angle(message: impl Into<String>, base: Vec2) -> Prompt {
+        Prompt::new(PromptKind::Angle, message).base(base)
     }
     pub fn selection() -> Prompt {
         Prompt::new(PromptKind::Selection, "Select objects")
@@ -86,6 +94,8 @@ impl Prompt {
 pub enum Input {
     Point(Vec2),
     Distance(f64),
+    /// Radians, CCW from +X.
+    Angle(f64),
     Keyword(&'static str),
     Text(String),
     Enter,
@@ -110,6 +120,8 @@ pub enum Request {
     /// Write a DXF copy without changing the document's file.
     ExportDxf(PathBuf),
     ShowLayers,
+    /// Open the drafting settings (object snap modes, polar increment, snap spacing).
+    ShowDraftSettings,
 }
 
 pub struct Ctx<'a> {
@@ -167,6 +179,8 @@ pub struct Processor {
     pub log: Vec<String>,
     /// Pending shell requests; the app drains this every frame.
     pub requests: Vec<Request>,
+    /// One-shot object snap typed at a point prompt (e.g. `TAN`), cleared after the next pick.
+    snap_override: Option<SnapKind>,
 }
 
 impl Processor {
@@ -175,6 +189,9 @@ impl Processor {
     }
     pub fn prompt(&self) -> Option<&Prompt> {
         self.prompt.as_ref()
+    }
+    pub fn snap_override(&self) -> Option<SnapKind> {
+        self.snap_override
     }
     pub fn active_name(&self) -> Option<&str> {
         self.active.as_ref().map(|(n, _)| n.as_str())
@@ -237,12 +254,14 @@ impl Processor {
         if self.active.take().is_some() {
             doc.rollback();
             self.prompt = None;
+            self.snap_override = None;
             self.log.push("*Cancel*".into());
         }
     }
 
-    /// The user pressed Enter/Space on the command line.
-    pub fn submit_text(&mut self, text: &str, doc: &mut Document, cursor: Option<Vec2>, ortho_on: bool) {
+    /// The user pressed Enter/Space on the command line. `cursor` is the current *resolved*
+    /// cursor point (after snaps/ortho/polar); direct distance entry goes toward it.
+    pub fn submit_text(&mut self, text: &str, doc: &mut Document, cursor: Option<Vec2>) {
         let Some(prompt) = self.prompt.clone() else {
             // At "Command:" — start a command, or repeat the last one on empty input.
             let t = text.trim();
@@ -256,7 +275,7 @@ impl Processor {
             return;
         };
         self.log.push(format!("{} {}", prompt.display(), text.trim()));
-        match self.interpret(text, &prompt, doc, cursor, ortho_on) {
+        match self.interpret(text, &prompt, doc, cursor) {
             Ok(Some(input)) => self.feed(input, doc),
             Ok(None) => {}
             Err(msg) => self.log.push(msg),
@@ -272,6 +291,10 @@ impl Processor {
                 Some(b) => Input::Distance(p.dist(b)),
                 None => return,
             },
+            PromptKind::Angle => match prompt.base {
+                Some(b) if p != b => Input::Angle((p - b).angle()),
+                _ => return,
+            },
             PromptKind::Selection | PromptKind::Text => return,
         };
         self.log.push(prompt.display());
@@ -284,10 +307,10 @@ impl Processor {
         prompt: &Prompt,
         doc: &mut Document,
         cursor: Option<Vec2>,
-        ortho_on: bool,
     ) -> Result<Option<Input>, String> {
         if prompt.kind == PromptKind::Text {
-            return Ok(Some(if text.trim().is_empty() { Input::Enter } else { Input::Text(text.trim().to_string()) }));
+            // Raw text: TEXT content keeps its spaces; commands trim names themselves.
+            return Ok(Some(if text.trim().is_empty() { Input::Enter } else { Input::Text(text.to_string()) }));
         }
         let t = text.trim();
         if t.is_empty() {
@@ -314,21 +337,30 @@ impl Processor {
         if let Some(k) = match_keyword(t, &prompt.keywords) {
             return Ok(Some(Input::Keyword(k)));
         }
+        // One-shot object snap override: END, MID, CEN, NOD, QUA, INT, INS, PER, TAN, NEA.
+        if let Some(k) =
+            SnapKind::ALL.into_iter().find(|k| t.eq_ignore_ascii_case(k.abbrev()) || t.eq_ignore_ascii_case(k.label()))
+        {
+            self.snap_override = Some(k);
+            self.log.push(format!("  ({} snap for the next point)", k.label()));
+            return Ok(None);
+        }
         match parse_coord(t, doc.last_point).map_err(|e| e.to_string())? {
             Some(Coord::Point(p)) => match (prompt.kind, prompt.base) {
                 (PromptKind::Point, _) => Ok(Some(Input::Point(p))),
-                (_, Some(b)) => Ok(Some(Input::Distance(p.dist(b)))),
-                _ => Err("Requires a distance".into()),
+                (PromptKind::Angle, Some(b)) if p != b => Ok(Some(Input::Angle((p - b).angle()))),
+                (PromptKind::Distance, Some(b)) => Ok(Some(Input::Distance(p.dist(b)))),
+                _ => Err("Invalid input".into()),
             },
             Some(Coord::Number(n)) => match prompt.kind {
                 PromptKind::Distance => Ok(Some(Input::Distance(n))),
+                PromptKind::Angle => Ok(Some(Input::Angle(n.to_radians()))),
                 _ => {
-                    // Direct distance entry: go `n` along the rubber band (respecting ortho).
+                    // Direct distance entry: go `n` along the rubber band (ortho/polar already applied).
                     let (Some(base), Some(cur)) = (prompt.base, cursor) else {
                         return Err("Point or option keyword required.".into());
                     };
-                    let target = if ortho_on { ortho(base, cur) } else { cur };
-                    let dir = (target - base).normalized().ok_or("Move the cursor to show a direction")?;
+                    let dir = (cur - base).normalized().ok_or("Move the cursor to show a direction")?;
                     Ok(Some(Input::Point(base + dir * n)))
                 }
             },
@@ -340,6 +372,7 @@ impl Processor {
         if let Input::Point(p) = input {
             doc.last_point = Some(p);
         }
+        self.snap_override = None;
         let step = self.with_ctx(doc, |cmd, cx| cmd.input(input, cx));
         self.advance(step, doc);
     }
@@ -394,22 +427,22 @@ mod tests {
     fn line_command_full_session() {
         let mut doc = Document::default();
         let mut p = Processor::default();
-        p.submit_text("l", &mut doc, None, false);
+        p.submit_text("l", &mut doc, None);
         assert_eq!(p.active_name(), Some("LINE"));
-        p.submit_text("0,0", &mut doc, None, false);
-        p.submit_text("@10,0", &mut doc, None, false);
-        p.submit_text("@10<90", &mut doc, None, false);
-        p.submit_text("u", &mut doc, None, false); // undo the vertical segment
-                                                   // direct distance entry: cursor straight up from (10,0)
-        p.submit_text("5", &mut doc, Some(v2(10., 37.)), false);
-        p.submit_text("c", &mut doc, None, false);
+        p.submit_text("0,0", &mut doc, None);
+        p.submit_text("@10,0", &mut doc, None);
+        p.submit_text("@10<90", &mut doc, None);
+        p.submit_text("u", &mut doc, None); // undo the vertical segment
+                                            // direct distance entry: cursor straight up from (10,0)
+        p.submit_text("5", &mut doc, Some(v2(10., 37.)));
+        p.submit_text("c", &mut doc, None);
         assert!(!p.is_active());
         let ls = lines(&doc);
         assert_eq!(ls.len(), 3);
         assert!(ls[1].1.dist(v2(10., 5.)) < 1e-9);
         assert_eq!(ls[2], (ls[1].1, v2(0., 0.)));
         // whole command is one undo step
-        p.submit_text("u", &mut doc, None, false);
+        p.submit_text("u", &mut doc, None);
         assert!(doc.drawing().entities.is_empty());
         assert!(p.log.iter().any(|l| l == "Command: L"));
     }
@@ -419,10 +452,10 @@ mod tests {
         let mut doc = Document::default();
         let mut p = Processor::default();
         p.run("LINE", &mut doc);
-        p.submit_text("0,0", &mut doc, None, false);
-        p.submit_text("1,1", &mut doc, None, false);
-        p.submit_text("", &mut doc, None, false); // Enter ends LINE
-        p.submit_text("", &mut doc, None, false); // Enter repeats LINE
+        p.submit_text("0,0", &mut doc, None);
+        p.submit_text("1,1", &mut doc, None);
+        p.submit_text("", &mut doc, None); // Enter ends LINE
+        p.submit_text("", &mut doc, None); // Enter repeats LINE
         assert_eq!(p.active_name(), Some("LINE"));
         p.submit_point(v2(5., 5.), &mut doc);
         p.submit_point(v2(6., 5.), &mut doc);
@@ -445,19 +478,19 @@ mod tests {
                 .collect()
         };
         for t in ["circle", "5,5", "3"] {
-            p.submit_text(t, &mut doc, None, false);
+            p.submit_text(t, &mut doc, None);
         }
         for t in ["c", "0,0", "d", "10"] {
-            p.submit_text(t, &mut doc, None, false);
+            p.submit_text(t, &mut doc, None);
         }
         for t in ["c", "2p", "0,0", "@4,0"] {
-            p.submit_text(t, &mut doc, None, false);
+            p.submit_text(t, &mut doc, None);
         }
         for t in ["c", "3p", "1,0", "0,1", "-1,0"] {
-            p.submit_text(t, &mut doc, None, false);
+            p.submit_text(t, &mut doc, None);
         }
         for t in ["c", "9,9", ""] {
-            p.submit_text(t, &mut doc, None, false); // Enter = CIRCLERAD (1, from the 3P circle)
+            p.submit_text(t, &mut doc, None); // Enter = CIRCLERAD (1, from the 3P circle)
         }
         let cs = circles(&doc);
         assert_eq!(cs.len(), 5);
@@ -480,8 +513,8 @@ mod tests {
         assert_eq!(doc.drawing().entities.len(), 1);
         p.run("ERASE", &mut doc);
         assert_eq!(p.prompt().unwrap().kind, PromptKind::Selection);
-        p.submit_text("all", &mut doc, None, false);
-        p.submit_text("", &mut doc, None, false);
+        p.submit_text("all", &mut doc, None);
+        p.submit_text("", &mut doc, None);
         assert!(doc.drawing().entities.is_empty());
     }
 }

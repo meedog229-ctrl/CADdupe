@@ -1,0 +1,501 @@
+//! Entity geometry. Each shape decomposes into kernel primitives ([`Prim`]); every query
+//! (bbox, distance, crossing test, snap candidates, flattening) is derived from those, so a new
+//! shape only has to say what it is made of.
+
+use crate::curve::{angle_in_sweep, bulge_arc, normalize_angle, sweep_between, Prim};
+use crate::geom::{segment_distance, segment_touches_rect, v2, Aabb, Vec2};
+use crate::nurbs::Nurbs;
+use serde::{Deserialize, Serialize};
+use std::f64::consts::{FRAC_PI_2, TAU};
+
+/// Character advance as a fraction of text height (monospace text model). The renderer fits
+/// its font to this width, so picking, snapping and drawing all agree on the text box.
+pub const TEXT_ADVANCE: f64 = 0.82;
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PolyVertex {
+    pub p: Vec2,
+    /// tan(included angle / 4) of the segment *starting* at this vertex; 0 = straight.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub bulge: f64,
+}
+
+fn is_zero(v: &f64) -> bool {
+    *v == 0.0
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum HAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum VAlign {
+    #[default]
+    Baseline,
+    Bottom,
+    Middle,
+    Top,
+}
+
+/// Geometry of an entity. Strictly 2D. Angles in radians, CCW.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum Shape {
+    Line {
+        a: Vec2,
+        b: Vec2,
+    },
+    Circle {
+        center: Vec2,
+        radius: f64,
+    },
+    /// CCW from `start` to `end`.
+    Arc {
+        center: Vec2,
+        radius: f64,
+        start: f64,
+        end: f64,
+    },
+    Polyline {
+        vertices: Vec<PolyVertex>,
+        closed: bool,
+        /// Constant width (display of widths arrives with lineweights in Phase 3).
+        #[serde(default, skip_serializing_if = "is_zero")]
+        width: f64,
+    },
+    /// `center + major·cos t + ratio·perp(major)·sin t`, t from `start` to `end` (CCW).
+    Ellipse {
+        center: Vec2,
+        major: Vec2,
+        ratio: f64,
+        start: f64,
+        end: f64,
+    },
+    Spline {
+        curve: Nurbs,
+        /// Fit points the curve was interpolated through (kept for editing and DXF).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        fit: Vec<Vec2>,
+    },
+    Point {
+        p: Vec2,
+    },
+    Text {
+        /// The justification point (meaning depends on `halign`/`valign`).
+        pos: Vec2,
+        height: f64,
+        rotation: f64,
+        value: String,
+        style: String,
+        width_factor: f64,
+        halign: HAlign,
+        valign: VAlign,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SnapKind {
+    Endpoint,
+    Midpoint,
+    Center,
+    Node,
+    Quadrant,
+    Intersection,
+    Insertion,
+    Perpendicular,
+    Tangent,
+    Nearest,
+}
+
+impl SnapKind {
+    pub const ALL: [SnapKind; 10] = [
+        SnapKind::Endpoint,
+        SnapKind::Midpoint,
+        SnapKind::Center,
+        SnapKind::Node,
+        SnapKind::Quadrant,
+        SnapKind::Intersection,
+        SnapKind::Insertion,
+        SnapKind::Perpendicular,
+        SnapKind::Tangent,
+        SnapKind::Nearest,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SnapKind::Endpoint => "Endpoint",
+            SnapKind::Midpoint => "Midpoint",
+            SnapKind::Center => "Center",
+            SnapKind::Node => "Node",
+            SnapKind::Quadrant => "Quadrant",
+            SnapKind::Intersection => "Intersection",
+            SnapKind::Insertion => "Insertion",
+            SnapKind::Perpendicular => "Perpendicular",
+            SnapKind::Tangent => "Tangent",
+            SnapKind::Nearest => "Nearest",
+        }
+    }
+
+    /// Typed override abbreviations (e.g. `END` at a point prompt).
+    pub fn abbrev(self) -> &'static str {
+        match self {
+            SnapKind::Endpoint => "END",
+            SnapKind::Midpoint => "MID",
+            SnapKind::Center => "CEN",
+            SnapKind::Node => "NOD",
+            SnapKind::Quadrant => "QUA",
+            SnapKind::Intersection => "INT",
+            SnapKind::Insertion => "INS",
+            SnapKind::Perpendicular => "PER",
+            SnapKind::Tangent => "TAN",
+            SnapKind::Nearest => "NEA",
+        }
+    }
+}
+
+/// Text box in world space: baseline-left origin, unit direction, unit up, width, height.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextFrame {
+    pub origin: Vec2,
+    pub dir: Vec2,
+    pub up: Vec2,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl TextFrame {
+    pub fn corners(&self) -> [Vec2; 4] {
+        let (o, w, h) = (self.origin, self.dir * self.width, self.up * self.height);
+        [o, o + w, o + w + h, o + h]
+    }
+    fn contains(&self, p: Vec2) -> bool {
+        let q = p - self.origin;
+        let (x, y) = (q.dot(self.dir), q.dot(self.up));
+        (0.0..=self.width).contains(&x) && (0.0..=self.height).contains(&y)
+    }
+}
+
+impl Shape {
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Shape::Line { .. } => "LINE",
+            Shape::Circle { .. } => "CIRCLE",
+            Shape::Arc { .. } => "ARC",
+            Shape::Polyline { .. } => "LWPOLYLINE",
+            Shape::Ellipse { .. } => "ELLIPSE",
+            Shape::Spline { .. } => "SPLINE",
+            Shape::Point { .. } => "POINT",
+            Shape::Text { .. } => "TEXT",
+        }
+    }
+
+    /// Kernel primitives making up the curve(s). Points and text have none.
+    pub fn prims(&self) -> Vec<Prim<'_>> {
+        match self {
+            Shape::Line { a, b } => vec![Prim::Seg(*a, *b)],
+            Shape::Circle { center, radius } => vec![Prim::Arc { c: *center, r: *radius, start: 0.0, sweep: TAU }],
+            Shape::Arc { center, radius, start, end } => {
+                vec![Prim::Arc {
+                    c: *center,
+                    r: *radius,
+                    start: normalize_angle(*start),
+                    sweep: sweep_between(*start, *end),
+                }]
+            }
+            Shape::Polyline { vertices, closed, .. } => {
+                let n = vertices.len();
+                let segs = if *closed { n } else { n.saturating_sub(1) };
+                (0..segs)
+                    .filter_map(|i| {
+                        let (v, w) = (vertices[i], vertices[(i + 1) % n]);
+                        if v.p == w.p {
+                            return None;
+                        }
+                        Some(match bulge_arc(v.p, w.p, v.bulge) {
+                            Some((c, r, start, sweep)) => Prim::Arc { c, r, start, sweep },
+                            None => Prim::Seg(v.p, w.p),
+                        })
+                    })
+                    .collect()
+            }
+            Shape::Ellipse { center, major, ratio, start, end } => {
+                let t0 = normalize_angle(*start);
+                vec![Prim::Ell { c: *center, major: *major, ratio: *ratio, t0, t1: t0 + sweep_between(*start, *end) }]
+            }
+            Shape::Spline { curve, .. } => vec![Prim::Spline(curve)],
+            Shape::Point { .. } | Shape::Text { .. } => vec![],
+        }
+    }
+
+    pub fn text_frame(&self) -> Option<TextFrame> {
+        let Shape::Text { pos, height, rotation, value, width_factor, halign, valign, .. } = self else {
+            return None;
+        };
+        let dir = Vec2::from_polar(1.0, *rotation);
+        let up = dir.perp();
+        let width = value.chars().count() as f64 * TEXT_ADVANCE * height * width_factor;
+        let dx = match halign {
+            HAlign::Left => 0.0,
+            HAlign::Center => -width / 2.0,
+            HAlign::Right => -width,
+        };
+        let dy = match valign {
+            VAlign::Baseline => 0.0,
+            VAlign::Bottom => 0.3 * height, // descender depth
+            VAlign::Middle => -height / 2.0,
+            VAlign::Top => -height,
+        };
+        Some(TextFrame { origin: *pos + dir * dx + up * dy, dir, up, width, height: *height })
+    }
+
+    pub fn bbox(&self) -> Aabb {
+        match self {
+            Shape::Point { p } => Aabb::from_points(*p, *p),
+            Shape::Text { .. } => {
+                let c = self.text_frame().unwrap().corners();
+                c.iter().fold(Aabb::from_points(c[0], c[0]), |b, p| b.union(Aabb::from_points(*p, *p)))
+            }
+            Shape::Spline { curve, .. } => {
+                // Tight box from a fine flattening (control polygons can bulge far out).
+                let size = Prim::Spline(curve).bbox().size().len();
+                let pts = Prim::Spline(curve).flatten(size * 1e-4);
+                pts.iter().fold(Aabb::from_points(pts[0], pts[0]), |b, p| b.union(Aabb::from_points(*p, *p)))
+            }
+            _ => self
+                .prims()
+                .iter()
+                .map(Prim::bbox)
+                .reduce(Aabb::union)
+                .unwrap_or(Aabb::from_points(v2(0., 0.), v2(0., 0.))),
+        }
+    }
+
+    /// Distance from `p` to the curve itself (text: 0 inside its box).
+    pub fn distance_to(&self, p: Vec2) -> f64 {
+        match self {
+            Shape::Point { p: q } => q.dist(p),
+            Shape::Text { .. } => {
+                let f = self.text_frame().unwrap();
+                if f.contains(p) {
+                    return 0.0;
+                }
+                let c = f.corners();
+                (0..4).map(|i| segment_distance(c[i], c[(i + 1) % 4], p)).fold(f64::MAX, f64::min)
+            }
+            _ => self.prims().iter().map(|pr| pr.distance_to(p)).fold(f64::MAX, f64::min),
+        }
+    }
+
+    /// Does the shape lie inside or cross the rectangle? (crossing selection)
+    pub fn touches_rect(&self, r: &Aabb) -> bool {
+        if r.contains(&self.bbox()) {
+            return true;
+        }
+        if !r.intersects(&self.bbox()) {
+            return false;
+        }
+        match self {
+            Shape::Point { p } => r.contains_point(*p),
+            Shape::Text { .. } => {
+                let f = self.text_frame().unwrap();
+                let c = f.corners();
+                (0..4).any(|i| segment_touches_rect(c[i], c[(i + 1) % 4], r))
+                    || [r.min, r.max, v2(r.min.x, r.max.y), v2(r.max.x, r.min.y)].iter().any(|q| f.contains(*q))
+            }
+            Shape::Line { a, b } => segment_touches_rect(*a, *b, r),
+            Shape::Circle { center, radius } => crate::geom::circle_touches_rect(*center, *radius, r),
+            _ => {
+                let tol = r.size().len().max(1e-9) * 1e-4;
+                self.prims().iter().any(|pr| {
+                    let pts = pr.flatten(tol);
+                    pts.windows(2).any(|w| segment_touches_rect(w[0], w[1], r))
+                })
+            }
+        }
+    }
+
+    /// Fixed object-snap points: endpoints, midpoints, quadrants, nodes, insertion points.
+    /// (Center, intersection, perpendicular, tangent and nearest depend on the cursor or the
+    /// base point and are computed by the snap engine from [`Shape::prims`].)
+    pub fn snap_points(&self, out: &mut Vec<(SnapKind, Vec2)>) {
+        use SnapKind::*;
+        match self {
+            Shape::Point { p } => out.push((Node, *p)),
+            Shape::Text { pos, .. } => out.push((Insertion, *pos)),
+            Shape::Polyline { vertices, .. } => {
+                out.extend(vertices.iter().map(|v| (Endpoint, v.p)));
+                for pr in self.prims() {
+                    let (a, b) = pr.range();
+                    out.push((Midpoint, pr.point(0.5 * (a + b))));
+                }
+            }
+            _ => {
+                for pr in self.prims() {
+                    let (a, b) = pr.range();
+                    if !pr.is_closed() {
+                        out.push((Endpoint, pr.start_point()));
+                        out.push((Endpoint, pr.end_point()));
+                    }
+                    match pr {
+                        Prim::Seg(..) => out.push((Midpoint, pr.point(0.5))),
+                        Prim::Arc { c, r, start, sweep } => {
+                            if sweep < TAU {
+                                out.push((Midpoint, pr.point(0.5 * (a + b))));
+                            }
+                            for k in 0..4 {
+                                let ang = k as f64 * FRAC_PI_2;
+                                if angle_in_sweep(ang, start, sweep) {
+                                    out.push((Quadrant, c + Vec2::from_polar(r, ang)));
+                                }
+                            }
+                        }
+                        Prim::Ell { t0, t1, .. } => {
+                            for k in -4..8 {
+                                let t = k as f64 * FRAC_PI_2;
+                                if t >= t0 - 1e-12 && t <= t1 + 1e-12 && (t < t0 + TAU - 1e-9) {
+                                    out.push((Quadrant, pr.point(t)));
+                                }
+                            }
+                        }
+                        Prim::Spline(_) => {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// Polylines to draw, with chord error ≤ `tol` (world units).
+    pub fn flatten(&self, tol: f64) -> Vec<Vec<Vec2>> {
+        match self {
+            Shape::Point { .. } | Shape::Text { .. } => vec![],
+            Shape::Polyline { closed, .. } => {
+                let mut path: Vec<Vec2> = vec![];
+                for pr in self.prims() {
+                    let mut pts = pr.flatten(tol);
+                    if let Prim::Arc { .. } = pr {
+                        // Bulge arcs come back CCW; orient them along the polyline.
+                        if let Some(last) = path.last() {
+                            if pts[0].dist(*last) > pts.last().unwrap().dist(*last) {
+                                pts.reverse();
+                            }
+                        }
+                    }
+                    if path.last().is_some_and(|l| l.dist(pts[0]) < 1e-12) {
+                        pts.remove(0);
+                    }
+                    path.extend(pts);
+                }
+                let _ = closed;
+                vec![path]
+            }
+            _ => self.prims().iter().map(|p| p.flatten(tol)).collect(),
+        }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        let fin = |v: &Vec2| v.is_finite();
+        match self {
+            Shape::Line { a, b } => fin(a) && fin(b),
+            Shape::Circle { center, radius } | Shape::Arc { center, radius, .. } => {
+                fin(center) && radius.is_finite() && *radius > 0.0
+            }
+            Shape::Polyline { vertices, .. } => {
+                vertices.len() >= 2 && vertices.iter().all(|v| fin(&v.p) && v.bulge.is_finite())
+            }
+            Shape::Ellipse { center, major, ratio, start, end } => {
+                fin(center)
+                    && fin(major)
+                    && major.len() > 0.0
+                    && *ratio > 0.0
+                    && *ratio <= 1.0 + 1e-9
+                    && start.is_finite()
+                    && end.is_finite()
+            }
+            Shape::Spline { curve, .. } => curve.is_valid(),
+            Shape::Point { p } => fin(p),
+            Shape::Text { pos, height, rotation, width_factor, .. } => {
+                fin(pos) && *height > 0.0 && rotation.is_finite() && *width_factor > 0.0
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f64::consts::PI;
+
+    fn kinds(s: &Shape) -> Vec<(SnapKind, Vec2)> {
+        let mut v = vec![];
+        s.snap_points(&mut v);
+        v
+    }
+
+    #[test]
+    fn arc_entity() {
+        let a = Shape::Arc { center: v2(0., 0.), radius: 1.0, start: 0.0, end: PI / 2.0 };
+        let pts = kinds(&a);
+        assert!(pts.iter().any(|(k, p)| *k == SnapKind::Midpoint && p.dist(Vec2::from_polar(1.0, PI / 4.0)) < 1e-12));
+        assert_eq!(pts.iter().filter(|(k, _)| *k == SnapKind::Quadrant).count(), 2);
+        assert!((a.distance_to(v2(0., 0.)) - 1.0).abs() < 1e-12);
+        // Arc crossing angle 0: from 350° to 10°.
+        let w = Shape::Arc { center: v2(0., 0.), radius: 1.0, start: 350f64.to_radians(), end: 10f64.to_radians() };
+        assert!((w.bbox().max.x - 1.0).abs() < 1e-12 && w.bbox().min.x > 0.98);
+    }
+
+    #[test]
+    fn polyline_with_bulge() {
+        // Square 10×10 whose top edge is a semicircle bulging outwards (CCW order).
+        let pl = Shape::Polyline {
+            vertices: vec![
+                PolyVertex { p: v2(0., 0.), bulge: 0.0 },
+                PolyVertex { p: v2(10., 0.), bulge: 0.0 },
+                PolyVertex { p: v2(10., 10.), bulge: 1.0 },
+                PolyVertex { p: v2(0., 10.), bulge: 0.0 },
+            ],
+            closed: true,
+            width: 0.0,
+        };
+        let b = pl.bbox();
+        assert!((b.max.y - 15.0).abs() < 1e-9, "semicircle apex at y=15, got {:?}", b);
+        let mids: Vec<_> = kinds(&pl).into_iter().filter(|(k, _)| *k == SnapKind::Midpoint).collect();
+        assert_eq!(mids.len(), 4);
+        assert!(mids.iter().any(|(_, p)| p.dist(v2(5., 15.)) < 1e-9));
+        let path = &pl.flatten(0.01)[0];
+        assert!(path.first().unwrap().dist(v2(0., 0.)) < 1e-12);
+        assert!(path.last().unwrap().dist(v2(0., 0.)) < 1e-12, "closed path returns to start");
+        // Three 10-unit edges plus a radius-5 semicircle; a mis-oriented arc would add a jump.
+        let len: f64 = path.windows(2).map(|w| w[0].dist(w[1])).sum();
+        assert!((len - (30.0 + 5.0 * PI)).abs() < 0.05, "path length {len}");
+    }
+
+    #[test]
+    fn text_box() {
+        let t = Shape::Text {
+            pos: v2(10., 0.),
+            height: 2.0,
+            rotation: PI / 2.0,
+            value: "ABCD".into(),
+            style: "Standard".into(),
+            width_factor: 1.0,
+            halign: HAlign::Right,
+            valign: VAlign::Baseline,
+        };
+        let f = t.text_frame().unwrap();
+        let w = 4.0 * TEXT_ADVANCE * 2.0;
+        assert!(f.origin.dist(v2(10., -w)) < 1e-9, "right-aligned, rotated 90°");
+        assert_eq!(t.distance_to(v2(9.0, -1.0)), 0.0);
+        assert!(t.touches_rect(&Aabb::from_points(v2(9.5, -1.), v2(20., -0.5))));
+    }
+
+    #[test]
+    fn ellipse_arc_quadrants() {
+        let e = Shape::Ellipse { center: v2(0., 0.), major: v2(2., 0.), ratio: 0.5, start: 0.0, end: PI };
+        let q: Vec<_> = kinds(&e).into_iter().filter(|(k, _)| *k == SnapKind::Quadrant).map(|(_, p)| p).collect();
+        assert_eq!(q.len(), 3, "{q:?}"); // (2,0), (0,1), (-2,0)
+    }
+}

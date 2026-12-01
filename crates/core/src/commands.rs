@@ -8,6 +8,17 @@ use std::path::PathBuf;
 
 const ALIASES: &[(&str, &str)] = &[
     ("L", "LINE"),
+    ("A", "ARC"),
+    ("PL", "PLINE"),
+    ("EL", "ELLIPSE"),
+    ("SPL", "SPLINE"),
+    ("PO", "POINT"),
+    ("DT", "TEXT"),
+    ("TX", "TEXT"),
+    ("SN", "SNAP"),
+    ("OS", "OSNAP"),
+    ("DS", "OSNAP"),
+    ("DSETTINGS", "OSNAP"),
     ("C", "CIRCLE"),
     ("E", "ERASE"),
     ("Z", "ZOOM"),
@@ -19,6 +30,15 @@ const ALIASES: &[(&str, &str)] = &[
 const COMMANDS: &[(&str, &str)] = &[
     ("LINE (L)", "Draw straight line segments"),
     ("CIRCLE (C)", "Circle by center/radius, Diameter, 2P or 3P"),
+    ("ARC (A)", "3-point, Start/Center/End, Angle, Radius variants"),
+    ("PLINE (PL)", "Polyline with line and tangent-arc segments"),
+    ("ELLIPSE (EL)", "Ellipse or elliptical Arc, by axis or Center"),
+    ("SPLINE (SPL)", "Spline through fit points, or by control vertices (Method)"),
+    ("POINT (PO)", "Point object"),
+    ("TEXT (DT)", "Single-line text; Justify; %%d %%p %%c codes"),
+    ("SNAP (SN)", "Grid snap spacing / ON / OFF (F9)"),
+    ("POLARANG", "Polar tracking increment in degrees (F10 toggles)"),
+    ("OSNAP (OS)", "Drafting settings: object snap modes (F3 toggles)"),
     ("ERASE (E)", "Delete selected objects"),
     ("ZOOM (Z)", "Extents or Window"),
     ("U / UNDO", "Undo the last command / several commands"),
@@ -44,6 +64,15 @@ pub fn help_text() -> String {
 pub fn create(name: &str) -> Option<Box<dyn Command>> {
     Some(match name {
         "LINE" => Box::new(LineCmd::default()),
+        "ARC" => Box::new(crate::draw_cmds::ArcCmd::new()),
+        "PLINE" => Box::new(crate::draw_cmds::PlineCmd::new()),
+        "ELLIPSE" => Box::new(crate::draw_cmds::EllipseCmd::new()),
+        "SPLINE" => Box::new(crate::draw_cmds::SplineCmd::new()),
+        "POINT" => Box::new(crate::draw_cmds::PointCmd),
+        "TEXT" => Box::new(crate::draw_cmds::TextCmd::new()),
+        "SNAP" => Box::new(SnapCmd),
+        "POLARANG" => Box::new(PolarAngCmd),
+        "OSNAP" => Box::new(Immediate(Request::ShowDraftSettings)),
         "CIRCLE" => Box::new(CircleCmd::default()),
         "ERASE" => Box::new(EraseCmd),
         "ZOOM" => Box::new(ZoomCmd { first: None }),
@@ -325,7 +354,7 @@ impl Command for UndoCmd {
     fn input(&mut self, input: Input, cx: &mut Ctx) -> Step {
         let n = match input {
             Input::Enter => 1,
-            Input::Text(t) => match t.parse::<usize>() {
+            Input::Text(t) => match t.trim().parse::<usize>() {
                 Ok(n) if n > 0 => n,
                 _ => {
                     cx.message("Requires a positive integer.");
@@ -379,7 +408,7 @@ impl Command for FileCmd {
     }
     fn input(&mut self, input: Input, cx: &mut Ctx) -> Step {
         let path = match input {
-            Input::Text(t) => PathBuf::from(t.trim_matches('"')),
+            Input::Text(t) => PathBuf::from(t.trim().trim_matches('"')),
             Input::Enter => match cx.doc.path.clone() {
                 Some(p) => p,
                 None => return Step::Done,
@@ -404,11 +433,66 @@ impl Command for CLayerCmd {
     }
     fn input(&mut self, input: Input, cx: &mut Ctx) -> Step {
         if let Input::Text(name) = input {
-            match cx.doc.drawing().layer_by_name(&name) {
+            let name = name.trim();
+            match cx.doc.drawing().layer_by_name(name) {
                 Some(h) if cx.doc.set_current_layer(h) => {}
                 Some(_) => cx.message("Cannot set a frozen layer current."),
                 None => cx.message(format!("Layer \"{name}\" not found.")),
             }
+        }
+        Step::Done
+    }
+    fn transactional(&self) -> bool {
+        false
+    }
+}
+
+// ------------------------------------------------------------- settings
+
+struct SnapCmd;
+
+impl Command for SnapCmd {
+    fn start(&mut self, cx: &mut Ctx) -> Step {
+        let s = &cx.doc.settings;
+        let mut p = Prompt::new_distance_free("Specify snap spacing").keywords(&["ON", "OFF"]);
+        p.default = Some(fmt_len(s.snap_spacing));
+        Step::Next(p)
+    }
+    fn input(&mut self, input: Input, cx: &mut Ctx) -> Step {
+        let s = &mut cx.doc.settings;
+        match input {
+            Input::Keyword("ON") => s.grid_snap = true,
+            Input::Keyword("OFF") => s.grid_snap = false,
+            Input::Distance(d) if d > 0.0 => {
+                s.snap_spacing = d;
+                s.grid_snap = true;
+            }
+            Input::Enter => {}
+            _ => cx.message("Requires a positive number, ON or OFF."),
+        }
+        Step::Done
+    }
+    fn transactional(&self) -> bool {
+        false
+    }
+}
+
+struct PolarAngCmd;
+
+impl Command for PolarAngCmd {
+    fn start(&mut self, cx: &mut Ctx) -> Step {
+        let mut p = Prompt::new_distance_free("Enter new value for POLARANG");
+        p.default = Some(format!("{}", cx.doc.settings.polar_increment));
+        Step::Next(p)
+    }
+    fn input(&mut self, input: Input, cx: &mut Ctx) -> Step {
+        match input {
+            Input::Distance(d) if d > 0.0 && d <= 180.0 => {
+                cx.doc.settings.polar_increment = d;
+                cx.doc.settings.set_polar(true);
+            }
+            Input::Enter => {}
+            _ => cx.message("Requires an angle between 0 and 180."),
         }
         Step::Done
     }
