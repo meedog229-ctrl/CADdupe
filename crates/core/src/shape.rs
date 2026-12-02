@@ -429,6 +429,14 @@ impl Shape {
                 self.attdef_display().map_or(Aabb::from_points(v2(0., 0.), v2(0., 0.)), |t| t.bbox())
             }
             Shape::Point { p } => Aabb::from_points(*p, *p),
+            // A wide polyline's band reaches half its width beyond the centerline.
+            Shape::Polyline { width, .. } if *width > 0.0 => self
+                .prims()
+                .iter()
+                .map(Prim::bbox)
+                .reduce(Aabb::union)
+                .unwrap_or(Aabb::from_points(v2(0., 0.), v2(0., 0.)))
+                .inflate(width / 2.0),
             Shape::Text { .. } | Shape::MText { .. } => {
                 let Some(f) = self.box_frame() else { return Aabb::from_points(v2(0., 0.), v2(0., 0.)) };
                 let c = f.corners();
@@ -567,6 +575,58 @@ impl Shape {
     }
 
     /// Polylines to draw, with chord error ≤ `tol` (world units).
+    /// A wide polyline as convex filled pieces: one quad per (flattened) segment plus a
+    /// mitered join at each corner (bevelled when the miter would exceed 4 × the half
+    /// width). Pieces may overlap, so each is filled on its own (never even-odd together).
+    /// None unless this is a polyline with a width.
+    pub fn width_band(&self) -> Option<Vec<Vec<Vec2>>> {
+        let Shape::Polyline { width, closed, .. } = self else { return None };
+        if *width <= 0.0 {
+            return None;
+        }
+        let hw = width / 2.0;
+        let tol = (self.bbox().size().len() * 1e-4).max(hw * 0.02).max(1e-9);
+        let mut out = vec![];
+        for mut path in self.flatten(tol) {
+            path.dedup_by(|a, b| a.dist(*b) < 1e-12);
+            let closed_path = *closed && path.len() > 2 && path[0].dist(*path.last().unwrap()) < 1e-9;
+            if closed_path {
+                path.pop();
+            }
+            let n = path.len();
+            let segs = if closed_path { n } else { n.saturating_sub(1) };
+            let normal = |i: usize| (path[(i + 1) % n] - path[i]).perp().normalized();
+            for i in 0..segs {
+                let Some(nm) = normal(i) else { continue };
+                let (a, b) = (path[i], path[(i + 1) % n]);
+                out.push(vec![a + nm * hw, a - nm * hw, b - nm * hw, b + nm * hw]);
+            }
+            // Joins at interior corners (all corners when closed).
+            let corners: Vec<usize> = if closed_path { (0..n).collect() } else { (1..n.saturating_sub(1)).collect() };
+            for i in corners {
+                let prev = (i + n - 1) % n;
+                let (Some(n0), Some(n1)) = (normal(prev), normal(i)) else { continue };
+                let p = path[i];
+                let turn = n0.cross(n1); // > 0: turning left, so the outer side is the right (−normal)
+                if turn.abs() < 1e-12 && n0.dot(n1) > 0.0 {
+                    continue; // straight on
+                }
+                let s = if turn > 0.0 { -1.0 } else { 1.0 };
+                let (e0, e1) = (p + n0 * (s * hw), p + n1 * (s * hw));
+                let bis = (n0 + n1).normalized();
+                let miter = bis.and_then(|m| {
+                    let c = m.dot(n0);
+                    (c > 0.25).then(|| p + m * (s * hw / c))
+                });
+                match miter {
+                    Some(m) => out.push(vec![p, e0, m, e1]),
+                    None => out.push(vec![p, e0, e1]),
+                }
+            }
+        }
+        Some(out)
+    }
+
     pub fn flatten(&self, tol: f64) -> Vec<Vec<Vec2>> {
         match self {
             Shape::Point { .. } | Shape::Text { .. } | Shape::MText { .. } | Shape::AttDef { .. } => vec![],
@@ -721,5 +781,29 @@ mod tests {
         let e = Shape::Ellipse { center: v2(0., 0.), major: v2(2., 0.), ratio: 0.5, start: 0.0, end: PI };
         let q: Vec<_> = kinds(&e).into_iter().filter(|(k, _)| *k == SnapKind::Quadrant).map(|(_, p)| p).collect();
         assert_eq!(q.len(), 3, "{q:?}"); // (2,0), (0,1), (-2,0)
+    }
+}
+
+#[cfg(test)]
+mod width_tests {
+    use super::*;
+    use crate::geom::v2;
+
+    #[test]
+    fn wide_polyline_band_covers_its_area() {
+        let v = |x: f64, y: f64| PolyVertex { p: v2(x, y), bulge: 0.0 };
+        // An L of two 10-long legs, width 2: area = 2·(10·2) − overlap handled by the miter.
+        let l = Shape::Polyline { vertices: vec![v(0., 0.), v(10., 0.), v(10., 10.)], closed: false, width: 2.0 };
+        let pieces = l.width_band().unwrap();
+        assert_eq!(pieces.len(), 3, "two quads and one join");
+        let join = &pieces[2];
+        // Left turn at (10,0): the outer corner is (11,−1), reached by the miter.
+        assert!(join.iter().any(|p| p.dist(v2(11., -1.)) < 1e-9), "{join:?}");
+        let all: Vec<Vec2> = pieces.iter().flatten().copied().collect();
+        let bb = all.iter().fold(Aabb::from_points(all[0], all[0]), |b, p| b.union(Aabb::from_points(*p, *p)));
+        assert!(bb.min.dist(v2(0., -1.)) < 1e-9 && bb.max.dist(v2(11., 10.)) < 1e-9, "{bb:?}");
+        assert!(Shape::Polyline { vertices: vec![v(0., 0.), v(1., 0.)], closed: false, width: 0.0 }
+            .width_band()
+            .is_none());
     }
 }

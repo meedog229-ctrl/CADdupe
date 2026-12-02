@@ -22,9 +22,12 @@ pub enum Item {
         width: f64,
         rgb: [u8; 3],
     },
+    /// Filled loops. Even-odd (hatches, glyphs: nested loops are holes) or nonzero (pieces
+    /// of a wide polyline, all counter-clockwise, so overlaps stay filled and no seams show).
     Fill {
         loops: Vec<Vec<Vec2>>,
         rgb: [u8; 3],
+        even_odd: bool,
     },
     /// Invisible text (for search and copy) over the visible glyphs: `origin` is the
     /// baseline-left corner, `width` the text box width.
@@ -121,12 +124,29 @@ impl Emitter<'_> {
                 }
             }
             Shape::Point { p } => self.out.push(Item::Dot { p: m.apply(*p), width: lw.max(0.25), rgb }),
+            // Wide polylines plot as filled pieces, each its own fill (they overlap at joins).
+            Shape::Polyline { width, .. } if *width > 0.0 => {
+                let loops = s
+                    .width_band()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|piece| {
+                        let mut l: Vec<Vec2> = piece.into_iter().map(|p| m.apply(p)).collect();
+                        if crate::hatch::polygon_area(&l) < 0.0 {
+                            l.reverse();
+                        }
+                        l
+                    })
+                    .collect();
+                self.out.push(Item::Fill { loops, rgb, even_odd: false });
+            }
             Shape::Hatch { solid, lines, .. } => {
                 let polys = s.hatch_polygons();
                 if *solid {
                     self.out.push(Item::Fill {
                         loops: polys.iter().map(|l| l.iter().map(|p| m.apply(*p)).collect()).collect(),
                         rgb,
+                        even_odd: true,
                     });
                 } else if let Some(segs) = crate::hatch::pattern_segments(&polys, lines, 500_000) {
                     for seg in segs {
@@ -172,6 +192,7 @@ impl Emitter<'_> {
                 self.out.push(Item::Fill {
                     loops: g.contours.iter().map(|l| l.iter().map(|p| m.apply(*p)).collect()).collect(),
                     rgb,
+                    even_odd: true,
                 });
             }
         }
@@ -297,13 +318,18 @@ pub fn to_svg(job: &PlotJob) -> String {
                     hex(*rgb)
                 );
             }
-            Item::Fill { loops, rgb } => {
+            Item::Fill { loops, rgb, even_odd } => {
                 let d: String = loops
                     .iter()
                     .filter(|l| !l.is_empty())
                     .map(|l| format!("M{}Z", l.iter().map(&pt).collect::<Vec<_>>().join(" L")))
                     .collect();
-                let _ = writeln!(s, "<path d=\"{d}\" fill=\"{}\" fill-rule=\"evenodd\" stroke=\"none\"/>", hex(*rgb));
+                let _ = writeln!(
+                    s,
+                    "<path d=\"{d}\" fill=\"{}\" fill-rule=\"{}\" stroke=\"none\"/>",
+                    hex(*rgb),
+                    if *even_odd { "evenodd" } else { "nonzero" }
+                );
             }
             Item::Text { origin, angle, height, width, value, rgb } => {
                 // Transparent: the visible glyphs are paths. A monospace face stretched to the
@@ -396,7 +422,7 @@ pub fn to_pdf(job: &PlotJob) -> Vec<u8> {
                     format!("{} w {} RG {} m {} l S\n", n(width * PT), col(*rgb), p(q), p(q)).as_bytes(),
                 );
             }
-            Item::Fill { loops, rgb } => {
+            Item::Fill { loops, rgb, even_odd } => {
                 let mut s = format!("{} rg", col(*rgb));
                 for l in loops.iter().filter(|l| !l.is_empty()) {
                     let _ = write!(s, " {} m", p(&l[0]));
@@ -405,7 +431,7 @@ pub fn to_pdf(job: &PlotJob) -> Vec<u8> {
                     }
                     s.push_str(" h");
                 }
-                s.push_str(" f*\n");
+                s.push_str(if *even_odd { " f*\n" } else { " f\n" });
                 c.extend_from_slice(s.as_bytes());
             }
             Item::Text { origin, angle, height, width, value, rgb } => {

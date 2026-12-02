@@ -384,7 +384,7 @@ GPU batching (wgpu) would only pay off well past 100k entities: tessellation is 
 
 ## Known limitations
 
-- Polyline widths are stored and exported but not drawn.
+- Polylines have one constant width (no per-segment start/end widths); wide polylines are drawn as filled bands with mitered joins.
 - MTEXT uses its style's font throughout: fonts, colors, heights and underlines set by inline codes are ignored, though the codes are kept.
 - Hatches are not associative (they don't follow boundary edits). Fit-point-only spline edges in imported hatches are interpolated by us and may differ slightly from the source program's curve.
 - Dimensions are not associative; ordinate dimensions and leaders aren't supported yet. Imported dimensions are redrawn with our style rules, so their look may differ while the measurement is the same.

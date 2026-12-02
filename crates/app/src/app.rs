@@ -1268,6 +1268,26 @@ impl LineWorkApp {
                 }
             } else if matches!(e.shape, Shape::Point { .. }) {
                 draw_shape(painter, &view, rect, &e.shape, stroke, selected);
+            } else if matches!(e.shape, Shape::Polyline { width, .. } if width * view.scale >= 1.0) {
+                // Wide polylines: filled band (zoom-independent, cached); selected also shows
+                // the dashed centerline.
+                let version = self.doc.version_of(h);
+                let pieces = tess.get_with((h, 2), version, || e.shape.width_band().unwrap_or_default());
+                let mut mesh = egui::epaint::Mesh::default();
+                for piece in pieces {
+                    let base = mesh.vertices.len() as u32;
+                    for p in piece {
+                        mesh.colored_vertex(view.to_screen(*p, rect), color);
+                    }
+                    for k in 1..piece.len().saturating_sub(1) as u32 {
+                        mesh.add_triangle(base, base + k, base + k + 1);
+                    }
+                }
+                painter.add(EShape::mesh(mesh));
+                if selected {
+                    let paths = tess.get((h, 0), version, &e.shape, &(vec![], 1.0), &view);
+                    draw_paths(painter, &view, rect, paths, Stroke::new(1.0, Color32::from_gray(40)), true);
+                }
             } else {
                 let pattern = d.effective_pattern(e);
                 let paths = tess.get((h, 0), self.doc.version_of(h), &e.shape, &pattern, &view);

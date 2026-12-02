@@ -41,6 +41,8 @@ pub struct Document {
     pub previous_selection: Vec<Handle>,
     /// The crossing window that made the current selection (STRETCH uses it).
     pub last_crossing: Option<Aabb>,
+    /// PLINEWID: width of new polylines.
+    pub pline_width: f64,
     /// HPNAME / HPSCALE / HPANG: hatch pattern defaults.
     pub hatch_pattern: String,
     pub hatch_scale: f64,
@@ -89,6 +91,7 @@ impl Document {
             active_space: 0,
             previous_selection: vec![],
             last_crossing: None,
+            pline_width: 0.0,
             last_block: None,
             hatch_pattern: "LINES".into(),
             hatch_scale: 1.0,

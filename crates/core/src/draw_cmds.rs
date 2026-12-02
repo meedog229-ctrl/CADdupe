@@ -191,6 +191,8 @@ pub struct PlineCmd {
     verts: Vec<PolyVertex>,
     arc_mode: bool,
     handle: Option<Handle>,
+    width: f64,
+    asking_width: bool,
 }
 
 impl Default for PlineCmd {
@@ -201,7 +203,7 @@ impl Default for PlineCmd {
 
 impl PlineCmd {
     pub fn new() -> PlineCmd {
-        PlineCmd { verts: vec![], arc_mode: false, handle: None }
+        PlineCmd { verts: vec![], arc_mode: false, handle: None, width: 0.0, asking_width: false }
     }
 
     /// Direction the pen is travelling at the last vertex (arc segments start tangent to it).
@@ -223,22 +225,25 @@ impl PlineCmd {
     }
 
     fn prompt(&self) -> Step {
+        if self.asking_width {
+            return Step::Next(Prompt::new_distance_free("Specify width").default_value(fmt_len(self.width)));
+        }
         let Some(last) = self.verts.last() else {
             return Step::Next(Prompt::point("Specify start point"));
         };
         let can_close = self.verts.len() >= 3;
         let p = if self.arc_mode {
-            let kw: &[&str] = if can_close { &["Close", "Line", "Undo"] } else { &["Line", "Undo"] };
+            let kw: &[&str] = if can_close { &["Close", "Line", "Undo", "Width"] } else { &["Line", "Undo", "Width"] };
             Prompt::point("Specify end point of arc").keywords(kw)
         } else {
-            let kw: &[&str] = if can_close { &["Arc", "Close", "Undo"] } else { &["Arc", "Undo"] };
+            let kw: &[&str] = if can_close { &["Arc", "Close", "Undo", "Width"] } else { &["Arc", "Undo", "Width"] };
             Prompt::point("Specify next point").keywords(kw)
         };
         Step::Next(p.base(last.p))
     }
 
     fn shape(&self, closed: bool) -> Shape {
-        Shape::Polyline { vertices: self.verts.clone(), closed, width: 0.0 }
+        Shape::Polyline { vertices: self.verts.clone(), closed, width: self.width }
     }
 
     fn sync(&mut self, cx: &mut Ctx, closed: bool) {
@@ -259,12 +264,25 @@ impl PlineCmd {
 }
 
 impl Command for PlineCmd {
-    fn start(&mut self, _: &mut Ctx) -> Step {
+    fn start(&mut self, cx: &mut Ctx) -> Step {
+        self.width = cx.doc.pline_width;
         self.prompt()
     }
 
     fn input(&mut self, input: Input, cx: &mut Ctx) -> Step {
+        if self.asking_width {
+            self.asking_width = false;
+            if let Input::Distance(w) = input {
+                if w >= 0.0 {
+                    self.width = w;
+                    cx.doc.pline_width = w;
+                    self.sync(cx, false);
+                }
+            }
+            return self.prompt();
+        }
         match input {
+            Input::Keyword("Width") => self.asking_width = true,
             Input::Point(p) if self.verts.is_empty() => self.verts.push(PolyVertex { p, bulge: 0.0 }),
             Input::Point(p) => {
                 if self.verts.last().unwrap().p == p {
