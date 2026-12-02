@@ -95,6 +95,21 @@ pub enum Shape {
         halign: HAlign,
         valign: VAlign,
     },
+    /// Multi-line text. `contents` keeps the raw inline format codes.
+    MText {
+        /// The attachment point.
+        pos: Vec2,
+        height: f64,
+        /// Wrap width (0 = no wrapping).
+        width: f64,
+        rotation: f64,
+        /// 1..=9: top/middle/bottom × left/center/right.
+        attach: u8,
+        contents: String,
+        style: String,
+        /// Multiplier on the standard 5/3 × height line pitch.
+        line_spacing: f64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -190,6 +205,7 @@ impl Shape {
             Shape::Spline { .. } => "SPLINE",
             Shape::Point { .. } => "POINT",
             Shape::Text { .. } => "TEXT",
+            Shape::MText { .. } => "MTEXT",
         }
     }
 
@@ -227,7 +243,30 @@ impl Shape {
                 vec![Prim::Ell { c: *center, major: *major, ratio: *ratio, t0, t1: t0 + sweep_between(*start, *end) }]
             }
             Shape::Spline { curve, .. } => vec![Prim::Spline(curve)],
-            Shape::Point { .. } | Shape::Text { .. } => vec![],
+            Shape::Point { .. } | Shape::Text { .. } | Shape::MText { .. } => vec![],
+        }
+    }
+
+    /// The box text occupies: one line for TEXT, all lines for MTEXT.
+    pub fn box_frame(&self) -> Option<TextFrame> {
+        match self {
+            Shape::Text { .. } => self.text_frame(),
+            Shape::MText { rotation, height, .. } => {
+                let lines = crate::mtext::layout(self);
+                let dir = Vec2::from_polar(1.0, *rotation);
+                let up = dir.perp();
+                let o = lines.first().and_then(Shape::text_frame)?.origin;
+                let (mut x0, mut x1, mut y0, mut y1) = (0.0f64, 0.0f64, 0.0f64, *height);
+                for f in lines.iter().filter_map(Shape::text_frame) {
+                    for c in f.corners() {
+                        let q = c - o;
+                        (x0, x1) = (x0.min(q.dot(dir)), x1.max(q.dot(dir)));
+                        (y0, y1) = (y0.min(q.dot(up)), y1.max(q.dot(up)));
+                    }
+                }
+                Some(TextFrame { origin: o + dir * x0 + up * y0, dir, up, width: x1 - x0, height: y1 - y0 })
+            }
+            _ => None,
         }
     }
 
@@ -255,8 +294,9 @@ impl Shape {
     pub fn bbox(&self) -> Aabb {
         match self {
             Shape::Point { p } => Aabb::from_points(*p, *p),
-            Shape::Text { .. } => {
-                let c = self.text_frame().unwrap().corners();
+            Shape::Text { .. } | Shape::MText { .. } => {
+                let Some(f) = self.box_frame() else { return Aabb::from_points(v2(0., 0.), v2(0., 0.)) };
+                let c = f.corners();
                 c.iter().fold(Aabb::from_points(c[0], c[0]), |b, p| b.union(Aabb::from_points(*p, *p)))
             }
             Shape::Spline { curve, .. } => {
@@ -278,8 +318,8 @@ impl Shape {
     pub fn distance_to(&self, p: Vec2) -> f64 {
         match self {
             Shape::Point { p: q } => q.dist(p),
-            Shape::Text { .. } => {
-                let f = self.text_frame().unwrap();
+            Shape::Text { .. } | Shape::MText { .. } => {
+                let Some(f) = self.box_frame() else { return f64::MAX };
                 if f.contains(p) {
                     return 0.0;
                 }
@@ -300,8 +340,8 @@ impl Shape {
         }
         match self {
             Shape::Point { p } => r.contains_point(*p),
-            Shape::Text { .. } => {
-                let f = self.text_frame().unwrap();
+            Shape::Text { .. } | Shape::MText { .. } => {
+                let Some(f) = self.box_frame() else { return false };
                 let c = f.corners();
                 (0..4).any(|i| segment_touches_rect(c[i], c[(i + 1) % 4], r))
                     || [r.min, r.max, v2(r.min.x, r.max.y), v2(r.max.x, r.min.y)].iter().any(|q| f.contains(*q))
@@ -325,7 +365,7 @@ impl Shape {
         use SnapKind::*;
         match self {
             Shape::Point { p } => out.push((Node, *p)),
-            Shape::Text { pos, .. } => out.push((Insertion, *pos)),
+            Shape::Text { pos, .. } | Shape::MText { pos, .. } => out.push((Insertion, *pos)),
             Shape::Polyline { vertices, .. } => {
                 out.extend(vertices.iter().map(|v| (Endpoint, v.p)));
                 for pr in self.prims() {
@@ -371,7 +411,7 @@ impl Shape {
     /// Polylines to draw, with chord error ≤ `tol` (world units).
     pub fn flatten(&self, tol: f64) -> Vec<Vec<Vec2>> {
         match self {
-            Shape::Point { .. } | Shape::Text { .. } => vec![],
+            Shape::Point { .. } | Shape::Text { .. } | Shape::MText { .. } => vec![],
             Shape::Polyline { closed, .. } => {
                 let mut path: Vec<Vec2> = vec![];
                 for pr in self.prims() {
@@ -419,6 +459,9 @@ impl Shape {
             Shape::Point { p } => fin(p),
             Shape::Text { pos, height, rotation, width_factor, .. } => {
                 fin(pos) && *height > 0.0 && rotation.is_finite() && *width_factor > 0.0
+            }
+            Shape::MText { pos, height, width, rotation, line_spacing, .. } => {
+                fin(pos) && *height > 0.0 && *width >= 0.0 && rotation.is_finite() && *line_spacing > 0.0
             }
         }
     }

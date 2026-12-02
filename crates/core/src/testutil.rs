@@ -49,6 +49,16 @@ pub fn sample_drawing() -> Drawing {
             fit: vec![],
         },
         Shape::Point { p: v2(-7., -7.) },
+        Shape::MText {
+            pos: v2(30., 30.),
+            height: 2.0,
+            width: 40.0,
+            rotation: 0.3,
+            attach: 5,
+            contents: format!(r"{{\fArial|b1;Title}}\PA long paragraph that wraps — {} ±1°", "x".repeat(300)),
+            style: "Notes".into(),
+            line_spacing: 1.25,
+        },
         Shape::Text {
             pos: v2(1., 2.),
             height: 2.5,
@@ -147,6 +157,6 @@ fn translate(s: &mut Shape, d: crate::geom::Vec2) {
             fit.iter_mut().for_each(|p| *p += d);
         }
         Shape::Point { p } => *p += d,
-        Shape::Text { pos, .. } => *pos += d,
+        Shape::Text { pos, .. } | Shape::MText { pos, .. } => *pos += d,
     }
 }

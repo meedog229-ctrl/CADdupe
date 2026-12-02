@@ -47,7 +47,7 @@ pub fn path_info(s: &Shape) -> Option<PathInfo> {
             let (a, b) = curve.domain();
             (a, b, Prim::Spline(curve).is_closed())
         }
-        Shape::Point { .. } | Shape::Text { .. } => return None,
+        Shape::Point { .. } | Shape::Text { .. } | Shape::MText { .. } => return None,
     };
     Some(PathInfo { start, end, closed })
 }
@@ -391,7 +391,7 @@ pub fn offset(shape: &Shape, dist: f64, side: Vec2) -> Option<Shape> {
             Shape::Polyline { vertices: v, closed: *closed, width: *width }
         }
         Shape::Ellipse { .. } | Shape::Spline { .. } => offset_sampled(shape, dist, side)?,
-        Shape::Point { .. } | Shape::Text { .. } => return None,
+        Shape::Point { .. } | Shape::Text { .. } | Shape::MText { .. } => return None,
     };
     out.is_valid().then_some(out)
 }

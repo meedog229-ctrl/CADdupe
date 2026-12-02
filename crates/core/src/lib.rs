@@ -16,6 +16,7 @@ pub mod geom;
 pub mod linetype;
 pub mod model;
 pub mod modify_cmds;
+pub mod mtext;
 pub mod nurbs;
 pub mod shape;
 pub mod snap;

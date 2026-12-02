@@ -414,7 +414,7 @@ fn read_entity(r: &Record, d: &mut Drawing, rep: &mut DxfReport) -> Result<Optio
     let nxy = v2(r.f64(210)?.unwrap_or(0.0), r.f64(220)?.unwrap_or(0.0));
     let tilted = nxy.len() > 1e-9 || nz.abs() < 1e-9;
     let mirrored = nz < 0.0;
-    let ocs_types = ["CIRCLE", "ARC", "LWPOLYLINE", "TEXT"];
+    let ocs_types = ["CIRCLE", "ARC", "LWPOLYLINE", "TEXT", "MTEXT"];
     if tilted && ocs_types.contains(&r.kind) {
         rep.warnings.push(format!("Skipped a {} that is not parallel to the XY plane", r.kind));
         return Ok(None);
@@ -494,6 +494,25 @@ fn read_entity(r: &Record, d: &mut Drawing, rep: &mut DxfReport) -> Result<Optio
                 return Ok(None);
             }
         },
+        "MTEXT" => {
+            let mut contents: String = r.pairs.iter().filter(|p| p.code == 3).map(|p| p.value).collect();
+            contents.push_str(r.str(1).unwrap_or(""));
+            let rotation = match (r.f64(11)?, r.f64(21)?) {
+                (Some(x), Some(y)) if x != 0.0 || y != 0.0 => y.atan2(x),
+                _ => r.f64(50)?.unwrap_or(0.0).to_radians(),
+            };
+            // MTEXT points and direction are in world coordinates (no OCS conversion).
+            Shape::MText {
+                pos: r.point(10)?,
+                height: r.f64(40)?.unwrap_or(1.0),
+                width: r.f64(41)?.unwrap_or(0.0).max(0.0),
+                rotation: normalize_angle(rotation),
+                attach: r.int(71)?.unwrap_or(1).clamp(1, 9) as u8,
+                contents: decode_text(&contents),
+                style: r.str(7).unwrap_or("Standard").to_string(),
+                line_spacing: r.f64(44)?.unwrap_or(1.0),
+            }
+        }
         "TEXT" => {
             let h72 = r.int(72)?.unwrap_or(0);
             let v73 = r.int(73)?.unwrap_or(0);
@@ -652,7 +671,7 @@ pub fn write_dxf(d: &Drawing) -> String {
     }
     let mut styles: BTreeSet<String> = BTreeSet::from(["Standard".to_string()]);
     for e in d.entities.values() {
-        if let Shape::Text { style, .. } = &e.shape {
+        if let Shape::Text { style, .. } | Shape::MText { style, .. } = &e.shape {
             if !styles.iter().any(|s| s.eq_ignore_ascii_case(style)) {
                 styles.insert(style.clone());
             }
@@ -951,6 +970,25 @@ fn write_entity(w: &mut W, h: Handle, owner: Handle, layer: &str, e: &Entity) {
             w.pair(100, "AcDbPoint");
             w.point(10, *p);
         }
+        Shape::MText { pos, height, width, rotation, attach, contents, style, line_spacing } => {
+            w.pair(100, "AcDbMText");
+            w.point(10, *pos);
+            w.real(40, *height);
+            w.real(41, *width);
+            w.pair(71, *attach);
+            w.pair(72, 1); // left to right
+                           // Long contents go in 250-character chunks: group 3 for all but the last, 1 for the last.
+            let enc: Vec<char> = encode_text(contents).chars().collect();
+            let chunks: Vec<String> = enc.chunks(250).map(|c| c.iter().collect()).collect();
+            for c in &chunks[..chunks.len().saturating_sub(1)] {
+                w.pair(3, c);
+            }
+            w.pair(1, chunks.last().map_or("", String::as_str));
+            w.pair(7, style);
+            w.point(11, Vec2::from_polar(1.0, *rotation));
+            w.pair(73, 1);
+            w.real(44, *line_spacing);
+        }
         Shape::Text { pos, height, rotation, value, style, width_factor, halign, valign } => {
             let frame = s.text_frame().unwrap();
             w.pair(100, "AcDbText");
@@ -1062,14 +1100,14 @@ mod tests {
     fn reads_foreign_dxf_features() {
         // CRLF, extra whitespace, R2000-style handles/subclass markers, unknown entities,
         // a missing layer, an OCS-mirrored circle and a paper-space object.
-        let text = "  0\r\nSECTION\r\n  2\r\nENTITIES\r\n  0\r\nLINE\r\n  5\r\n2A\r\n100\r\nAcDbEntity\r\n  8\r\nNEWLAYER\r\n100\r\nAcDbLine\r\n 10\r\n1\r\n 20\r\n2\r\n 30\r\n0\r\n 11\r\n3\r\n 21\r\n4\r\n 31\r\n0\r\n  0\r\nMTEXT\r\n 10\r\n0\r\n 20\r\n0\r\n  0\r\nCIRCLE\r\n  8\r\n0\r\n 10\r\n5\r\n 20\r\n6\r\n 40\r\n2\r\n230\r\n-1\r\n  0\r\nLINE\r\n 67\r\n1\r\n 10\r\n0\r\n 20\r\n0\r\n 11\r\n1\r\n 21\r\n1\r\n  0\r\nENDSEC\r\n  0\r\nEOF\r\n";
+        let text = "  0\r\nSECTION\r\n  2\r\nENTITIES\r\n  0\r\nLINE\r\n  5\r\n2A\r\n100\r\nAcDbEntity\r\n  8\r\nNEWLAYER\r\n100\r\nAcDbLine\r\n 10\r\n1\r\n 20\r\n2\r\n 30\r\n0\r\n 11\r\n3\r\n 21\r\n4\r\n 31\r\n0\r\n  0\r\nIMAGE\r\n 10\r\n0\r\n 20\r\n0\r\n  0\r\nCIRCLE\r\n  8\r\n0\r\n 10\r\n5\r\n 20\r\n6\r\n 40\r\n2\r\n230\r\n-1\r\n  0\r\nLINE\r\n 67\r\n1\r\n 10\r\n0\r\n 20\r\n0\r\n 11\r\n1\r\n 21\r\n1\r\n  0\r\nENDSEC\r\n  0\r\nEOF\r\n";
         let (d, rep) = read_dxf(text.as_bytes()).unwrap();
         assert_eq!(rep.entities_read, 2);
-        assert_eq!(rep.skipped.get("MTEXT"), Some(&1));
+        assert_eq!(rep.skipped.get("IMAGE"), Some(&1));
         assert_eq!(rep.skipped.get("paper-space object"), Some(&1));
         assert!(d.layer_by_name("NEWLAYER").is_some());
         assert!(d.entities.values().any(|e| matches!(e.shape, Shape::Circle { center, .. } if center == v2(-5., 6.))));
-        assert!(rep.summary().contains("MTEXT ×1"));
+        assert!(rep.summary().contains("IMAGE ×1"));
     }
 
     #[test]

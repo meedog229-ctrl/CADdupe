@@ -6,6 +6,7 @@ use eframe::egui::{
     PointerButton, Pos2, Rect, Sense, Shape as EShape, Stroke, StrokeKind,
 };
 use linework_core::command::{Processor, PromptKind, Request};
+use linework_core::draw_cmds::TextEditCmd;
 use linework_core::model::{
     aci_rgb, Color, Drawing, Entity, Handle, Layer, Shape, SnapKind, LW_BYBLOCK, LW_BYLAYER, LW_DEFAULT,
 };
@@ -399,6 +400,7 @@ impl LineWorkApp {
                     ("Spline", "SPLINE"),
                     ("Point", "POINT"),
                     ("Text", "TEXT"),
+                    ("Multiline Text", "MTEXT"),
                 ] {
                     if ui.button(label).clicked() {
                         self.command(cmd);
@@ -463,6 +465,7 @@ impl LineWorkApp {
                 ("∿ Spline", "SPLINE", "SPLINE (SPL)"),
                 ("· Point", "POINT", "POINT (PO)"),
                 ("A Text", "TEXT", "TEXT (DT)"),
+                ("¶ MText", "MTEXT", "MTEXT (T)"),
             ] {
                 if ui.button(label).on_hover_text(tip).clicked() {
                     self.command(cmd);
@@ -653,6 +656,18 @@ impl LineWorkApp {
         }
         if resp.double_clicked_by(PointerButton::Middle) {
             self.zoom_extents();
+        }
+        // Double-click a text object to edit it.
+        if resp.double_clicked_by(PointerButton::Primary) && !self.proc.is_active() {
+            if let Some(w) = resp.interact_pointer_pos().map(|p| self.view.to_world(p, rect)) {
+                if let Some(h) = self.doc.pick(w, self.view.px(PICKBOX_PX)) {
+                    if matches!(self.doc.drawing().entities[&h].shape, Shape::Text { .. } | Shape::MText { .. }) {
+                        self.window_start = None;
+                        self.doc.selection.clear();
+                        self.proc.run_with("TEXTEDIT", Box::new(TextEditCmd::new(Some(h))), &mut self.doc);
+                    }
+                }
+            }
         }
 
         // --- cursor resolution
@@ -858,7 +873,7 @@ impl LineWorkApp {
             };
             let width = if hovered == Some(h) { lw.max(2.5) } else { lw };
             let stroke = Stroke::new(width, color);
-            if matches!(e.shape, Shape::Text { .. } | Shape::Point { .. }) {
+            if matches!(e.shape, Shape::Text { .. } | Shape::MText { .. } | Shape::Point { .. }) {
                 draw_shape(painter, &self.view, rect, &e.shape, stroke, selected);
             } else {
                 let pattern = d.effective_pattern(e);
@@ -1376,6 +1391,16 @@ fn draw_shape(painter: &egui::Painter, view: &View, rect: Rect, s: &Shape, strok
             }
         }
         Shape::Text { .. } => draw_text(painter, view, rect, s, stroke, dashed),
+        Shape::MText { .. } => {
+            for line in linework_core::mtext::layout(s) {
+                draw_text(painter, view, rect, &line, stroke, false);
+            }
+            if let (true, Some(f)) = (dashed, s.box_frame()) {
+                let mut ring: Vec<Pos2> = f.corners().iter().map(|p| view.to_screen(*p, rect)).collect();
+                ring.push(ring[0]);
+                painter.extend(EShape::dashed_line(&ring, stroke, 4.0, 3.0));
+            }
+        }
         _ => draw_paths(painter, view, rect, &s.flatten(view.px(0.3)), stroke, dashed),
     }
 }
@@ -1651,6 +1676,11 @@ fn geometry_info(s: &Shape) -> Vec<(&'static str, String)> {
             v
         }
         Shape::Text { value, height, .. } => vec![("Contents", value.clone()), ("Height", f(*height))],
+        Shape::MText { contents, height, width, .. } => vec![
+            ("Contents", linework_core::mtext::plain_paragraphs(contents).join(" ¶ ")),
+            ("Height", f(*height)),
+            ("Width", f(*width)),
+        ],
         Shape::Point { p } => vec![("Position", format!("{}, {}", f(p.x), f(p.y)))],
         _ => vec![("Length", f(len))],
     }

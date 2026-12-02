@@ -850,6 +850,22 @@ mod tests {
     }
 
     #[test]
+    fn mtext_box_and_edit() {
+        let doc = run(&["mt", "0,0", "j", "br", "40,-10", "First paragraph", "Second", ""]);
+        let Shape::MText { pos, width, attach, contents, .. } = only(&doc) else { panic!() };
+        assert_eq!((pos, width, attach), (v2(40., -10.), 40.0, 9));
+        assert_eq!(contents, "First paragraph\\PSecond");
+        let mut doc = doc;
+        let mut p = Processor::default();
+        let h = *doc.drawing().entities.keys().next().unwrap();
+        p.run_with("TEXTEDIT", Box::new(TextEditCmd::new(Some(h))), &mut doc);
+        p.submit_text("Replaced", &mut doc, None);
+        assert!(!p.is_active());
+        let Shape::MText { contents, .. } = only(&doc) else { panic!() };
+        assert_eq!(contents, "Replaced");
+    }
+
+    #[test]
     fn point_and_snap_override() {
         let mut doc = Document::default();
         let mut p = Processor::default();
@@ -860,5 +876,198 @@ mod tests {
         p.submit_point(v2(5., 0.), &mut doc);
         assert_eq!(p.snap_override(), None);
         assert!(doc.drawing().entities.values().any(|e| e.shape == Shape::Point { p: v2(5., 0.) }));
+    }
+}
+
+// ----------------------------------------------------------------- MTEXT
+
+#[derive(Clone, Copy)]
+enum MtState {
+    Corner1,
+    Corner2(Vec2),
+    Height(Vec2),
+    Justify(Vec2),
+    Rotation(Vec2),
+    Content { pos: Vec2, width: f64 },
+}
+
+pub struct MTextCmd {
+    state: MtState,
+    attach: u8,
+    rotation: f64,
+    paragraphs: Vec<String>,
+}
+
+const MT_JUSTIFY: [&str; 9] = ["TL", "TC", "TR", "ML", "MC", "MR", "BL", "BC", "BR"];
+
+impl Default for MTextCmd {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MTextCmd {
+    pub fn new() -> MTextCmd {
+        MTextCmd { state: MtState::Corner1, attach: 1, rotation: 0.0, paragraphs: vec![] }
+    }
+
+    /// Width and attachment point of the box spanned by two corners in the text's frame.
+    fn frame(&self, a: Vec2, b: Vec2) -> (Vec2, f64) {
+        let dir = Vec2::from_polar(1.0, self.rotation);
+        let up = dir.perp();
+        let d = b - a;
+        let (x0, x1) = (0f64.min(d.dot(dir)), 0f64.max(d.dot(dir)));
+        let (y0, y1) = (0f64.min(d.dot(up)), 0f64.max(d.dot(up)));
+        let (row, col) = crate::mtext::attach_parts(self.attach);
+        let x = [x0, (x0 + x1) / 2.0, x1][col];
+        let y = [y1, (y0 + y1) / 2.0, y0][row];
+        (a + dir * x + up * y, x1 - x0)
+    }
+
+    fn prompt(&self, doc: &Document) -> Step {
+        use MtState::*;
+        Step::Next(match self.state {
+            Corner1 => Prompt::point("Specify first corner"),
+            Corner2(p) => Prompt::point("Specify opposite corner").keywords(&["Height", "Justify", "Rotation"]).base(p),
+            Height(p) => Prompt::distance("Specify height", p).default_value(fmt_len(doc.text_height)),
+            Justify(_) => Prompt::point("Enter justification").keywords(&MT_JUSTIFY),
+            Rotation(p) => Prompt::angle("Specify rotation angle", p).default_value("0"),
+            Content { .. } => Prompt::text("Enter text (empty line to finish)"),
+        })
+    }
+}
+
+impl Command for MTextCmd {
+    fn start(&mut self, cx: &mut Ctx) -> Step {
+        cx.message(format!("Current text height: {}", fmt_len(cx.doc.text_height)));
+        self.prompt(cx.doc)
+    }
+
+    fn input(&mut self, input: Input, cx: &mut Ctx) -> Step {
+        use MtState::*;
+        self.state = match (self.state, input) {
+            (Corner1, Input::Point(p)) => Corner2(p),
+            (Corner2(p), Input::Keyword("Height")) => Height(p),
+            (Corner2(p), Input::Keyword("Justify")) => Justify(p),
+            (Corner2(p), Input::Keyword("Rotation")) => Rotation(p),
+            (Height(p), Input::Distance(h)) if h > 0.0 => {
+                cx.doc.text_height = h;
+                Corner2(p)
+            }
+            (Justify(p), Input::Keyword(k)) => {
+                self.attach = MT_JUSTIFY.iter().position(|j| *j == k).unwrap() as u8 + 1;
+                Corner2(p)
+            }
+            (Rotation(p), Input::Angle(a)) => {
+                self.rotation = a;
+                Corner2(p)
+            }
+            (Height(p) | Rotation(p) | Justify(p), Input::Enter) => Corner2(p),
+            (Corner2(a), Input::Point(b)) => {
+                let (pos, width) = self.frame(a, b);
+                Content { pos, width }
+            }
+            (Content { pos, width }, Input::Text(t)) => {
+                self.paragraphs.push(t);
+                Content { pos, width }
+            }
+            (Content { pos, width }, Input::Enter) => {
+                if !self.paragraphs.is_empty() {
+                    cx.doc.add_shape(Shape::MText {
+                        pos,
+                        height: cx.doc.text_height,
+                        width,
+                        rotation: self.rotation,
+                        attach: self.attach,
+                        contents: self.paragraphs.join("\\P"),
+                        style: "Standard".into(),
+                        line_spacing: 1.0,
+                    });
+                }
+                return Step::Done;
+            }
+            (Corner1, Input::Enter) => return Step::Done,
+            (st, _) => {
+                cx.message("Invalid input.");
+                st
+            }
+        };
+        self.prompt(cx.doc)
+    }
+
+    fn preview(&self, cursor: Vec2, _: &Document) -> Vec<Shape> {
+        let MtState::Corner2(a) = self.state else { return vec![] };
+        let dir = Vec2::from_polar(1.0, self.rotation);
+        let up = dir.perp();
+        let d = cursor - a;
+        let (w, h) = (dir * d.dot(dir), up * d.dot(up));
+        let c = [a, a + w, a + w + h, a + h];
+        (0..4).map(|i| Shape::Line { a: c[i], b: c[(i + 1) % 4] }).collect()
+    }
+}
+
+// -------------------------------------------------------------- TEXTEDIT
+
+/// Edit the contents of TEXT and MTEXT (and, later, block attributes).
+pub struct TextEditCmd {
+    target: Option<Handle>,
+    preset: bool,
+}
+
+impl TextEditCmd {
+    /// `target`: edit this object directly (e.g. from a double-click), then finish.
+    pub fn new(target: Option<Handle>) -> TextEditCmd {
+        TextEditCmd { target, preset: target.is_some() }
+    }
+
+    fn prompt(&self, doc: &Document) -> Step {
+        let Some(h) = self.target else { return Step::Next(Prompt::entity("Select text to edit or <exit>")) };
+        let current = match doc.drawing().entities.get(&h).map(|e| &e.shape) {
+            Some(Shape::Text { value, .. }) => value.clone(),
+            Some(Shape::MText { contents, .. }) => contents.clone(),
+            _ => String::new(),
+        };
+        let msg = match doc.drawing().entities.get(&h).map(|e| &e.shape) {
+            Some(Shape::MText { .. }) => "Enter new text (\\P starts a paragraph)",
+            _ => "Enter new text",
+        };
+        Step::Next(Prompt::text(msg).default_value(current))
+    }
+}
+
+impl Command for TextEditCmd {
+    fn start(&mut self, cx: &mut Ctx) -> Step {
+        self.prompt(cx.doc)
+    }
+
+    fn input(&mut self, input: Input, cx: &mut Ctx) -> Step {
+        match (self.target, input) {
+            (None, Input::Entity { handle, .. }) => {
+                if matches!(cx.doc.drawing().entities[&handle].shape, Shape::Text { .. } | Shape::MText { .. }) {
+                    self.target = Some(handle);
+                } else {
+                    cx.message("Not a text object.");
+                }
+            }
+            (None, Input::Enter) => return Step::Done,
+            (Some(h), input) => {
+                if let Input::Text(t) = input {
+                    if let Some(mut e) = cx.doc.drawing().entities.get(&h).cloned() {
+                        match &mut e.shape {
+                            Shape::Text { value, .. } => *value = decode_percent_codes(&t),
+                            Shape::MText { contents, .. } => *contents = t,
+                            _ => {}
+                        }
+                        cx.doc.replace_entity(h, e);
+                    }
+                }
+                if self.preset {
+                    return Step::Done;
+                }
+                self.target = None;
+            }
+            _ => {}
+        }
+        self.prompt(cx.doc)
     }
 }

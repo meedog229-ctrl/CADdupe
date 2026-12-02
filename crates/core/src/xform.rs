@@ -122,6 +122,29 @@ impl Shape {
                 Shape::Spline { curve: c, fit: fit.iter().map(|p| m.apply(*p)).collect() }
             }
             Shape::Point { p } => Shape::Point { p: m.apply(*p) },
+            Shape::MText { pos, height, width, rotation, attach, contents, style, line_spacing } => {
+                // Same readable-mirror rule as TEXT: flip the column or the row of the attachment.
+                let dir = m.apply_vec(Vec2::from_polar(1.0, *rotation));
+                let up = m.apply_vec(Vec2::from_polar(1.0, rotation + FRAC_PI_2));
+                let (row, col) = crate::mtext::attach_parts(*attach);
+                let (row, col, angle) = if !flip {
+                    (row, col, dir.angle())
+                } else if up.y >= -1e-9 {
+                    (row, 2 - col, (-dir).angle())
+                } else {
+                    (2 - row, col, dir.angle())
+                };
+                Shape::MText {
+                    pos: m.apply(*pos),
+                    height: height * s,
+                    width: width * s,
+                    rotation: normalize_angle(angle),
+                    attach: (row * 3 + col + 1) as u8,
+                    contents: contents.clone(),
+                    style: style.clone(),
+                    line_spacing: *line_spacing,
+                }
+            }
             Shape::Text { pos, height, rotation, value, style, width_factor, halign, valign } => {
                 let dir = m.apply_vec(Vec2::from_polar(1.0, *rotation));
                 let up = m.apply_vec(Vec2::from_polar(1.0, rotation + FRAC_PI_2));
@@ -186,7 +209,7 @@ impl Shape {
                 }
             }
             Shape::Point { p } => vec![*p],
-            Shape::Text { pos, .. } => vec![*pos],
+            Shape::Text { pos, .. } | Shape::MText { pos, .. } => vec![*pos],
         }
     }
 
@@ -282,7 +305,7 @@ impl Shape {
                 }
             }
             Shape::Point { .. } => Shape::Point { p },
-            Shape::Text { .. } => moved(self),
+            Shape::Text { .. } | Shape::MText { .. } => moved(self),
         };
         out.is_valid().then_some(out)
     }
