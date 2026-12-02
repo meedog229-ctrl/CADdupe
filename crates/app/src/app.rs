@@ -12,7 +12,7 @@ use linework_core::model::{
 };
 use linework_core::modify_cmds::GripCmd;
 use linework_core::shape::TextFrame;
-use linework_core::snap::{resolve_cursor, PolarTrack, Resolved, SnapModes};
+use linework_core::snap::{resolve_cursor, PolarTrack, Resolved, SnapModes, TrackHit};
 use linework_core::{dwg, dxf, store, Aabb, Document, Vec2};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -57,6 +57,10 @@ pub struct LineWorkApp {
     cursor_world: Option<Vec2>,
     /// First corner of a click-click selection window.
     window_start: Option<Vec2>,
+    /// Object snap tracking: acquired points, and the snap point being hovered (point,
+    /// since when, already toggled).
+    acquired: Vec<Vec2>,
+    snap_hover: Option<(Vec2, f64, bool)>,
     show_layers: bool,
     layer_names: HashMap<Handle, String>,
     confirm: Option<PendingAction>,
@@ -85,6 +89,8 @@ impl LineWorkApp {
             canvas_rect: Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0)),
             cursor_world: None,
             window_start: None,
+            acquired: vec![],
+            snap_hover: None,
             show_layers: false,
             layer_names: HashMap::new(),
             confirm: None,
@@ -494,6 +500,9 @@ impl LineWorkApp {
             }
             if i.consume_key(Modifiers::NONE, Key::F10) {
                 s.set_polar(!s.polar);
+            }
+            if i.consume_key(Modifiers::NONE, Key::F11) {
+                s.otrack = !s.otrack;
             }
             if !other_focus && i.consume_key(Modifiers::NONE, Key::Escape) {
                 run.push("ESC");
@@ -905,6 +914,7 @@ impl LineWorkApp {
                 s.set_polar(polar);
             }
             toggle(ui, &mut s.osnap, "OSNAP", "Object snap (F3)");
+            toggle(ui, &mut s.otrack, "OTRACK", "Object snap tracking (F11): hover a snap point to acquire it");
             toggle(ui, &mut s.lwdisplay, "LWT", "Show lineweights");
             ui.menu_button("▾", |ui| snap_mode_checkboxes(ui, &mut s.modes))
                 .response
@@ -997,8 +1007,10 @@ impl LineWorkApp {
                 self.view.px(APERTURE_PX),
                 &settings,
                 over,
+                &self.acquired,
             ));
         }
+        self.acquire_tracking_points(ui, resolved, wants_point);
         let point = resolved.map(|r| r.point);
         let hot_grip = hover.and_then(|h| {
             grips
@@ -1083,6 +1095,7 @@ impl LineWorkApp {
         if let Some(track) = resolved.and_then(|r| r.polar) {
             draw_polar_track(&painter, &self.view, rect, &track);
         }
+        draw_tracking(&painter, &self.view, rect, &self.acquired, resolved.and_then(|r| r.track));
         if let (Some(start), Some(end)) = (self.window_start, self.cursor_world) {
             draw_selection_window(&painter, self.view.to_screen(start, rect), self.view.to_screen(end, rect));
         }
@@ -1092,6 +1105,41 @@ impl LineWorkApp {
             draw_crosshair(&painter, h, !wants_point);
             if let Some(s) = resolved.and_then(|r| r.snap) {
                 draw_snap_marker(&painter, at, s.kind);
+            }
+        }
+    }
+
+    /// Object snap tracking: resting on a snap point for half a second acquires it (or
+    /// releases it if already acquired). Up to 7 points; they are dropped when the command ends.
+    fn acquire_tracking_points(&mut self, ui: &egui::Ui, resolved: Option<Resolved>, wants_point: bool) {
+        if !self.proc.is_active() {
+            self.acquired.clear();
+        }
+        let hit = resolved.and_then(|r| r.snap).filter(|_| wants_point && self.doc.settings.otrack);
+        let Some(hit) = hit else {
+            self.snap_hover = None;
+            return;
+        };
+        let now = ui.input(|i| i.time);
+        match self.snap_hover {
+            Some((p, since, done)) if p == hit.point => {
+                if !done && now - since >= 0.5 {
+                    if let Some(i) = self.acquired.iter().position(|q| *q == p) {
+                        self.acquired.remove(i);
+                    } else {
+                        if self.acquired.len() == 7 {
+                            self.acquired.remove(0);
+                        }
+                        self.acquired.push(p);
+                    }
+                    self.snap_hover = Some((p, since, true));
+                } else if !done {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                }
+            }
+            _ => {
+                self.snap_hover = Some((hit.point, now, false));
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
             }
         }
     }
@@ -1966,6 +2014,29 @@ fn draw_text_line(
 fn frame_box(f: &TextFrame) -> Aabb {
     let c = f.corners();
     c.iter().fold(Aabb::from_points(c[0], c[0]), |b, p| b.union(Aabb::from_points(*p, *p)))
+}
+
+/// Acquired tracking points (small crosses) and the alignment path(s) the cursor is on.
+fn draw_tracking(painter: &egui::Painter, view: &View, rect: Rect, acquired: &[Vec2], hit: Option<TrackHit>) {
+    let green = Color32::from_rgb(110, 200, 120);
+    for p in acquired {
+        let c = view.to_screen(*p, rect);
+        painter.line_segment([c - vec2(5.0, 0.0), c + vec2(5.0, 0.0)], Stroke::new(1.5, green));
+        painter.line_segment([c - vec2(0.0, 5.0), c + vec2(0.0, 5.0)], Stroke::new(1.5, green));
+    }
+    let Some(t) = hit else { return };
+    let at = view.to_screen(t.point, rect);
+    for (origin, angle) in std::iter::once(t.first).chain(t.second) {
+        let dir = linework_core::coords::polar_deg(1.0, angle);
+        // From the origin to well past the cursor.
+        let far = t.point + dir * view.px(rect.size().length());
+        let pts = [view.to_screen(origin, rect), view.to_screen(far, rect)];
+        painter.extend(EShape::dashed_line(&pts, Stroke::new(1.0, green), 2.0, 4.0));
+    }
+    if t.second.is_some() {
+        painter.line_segment([at - vec2(5.0, 5.0), at + vec2(5.0, 5.0)], Stroke::new(1.5, green));
+        painter.line_segment([at - vec2(5.0, -5.0), at + vec2(5.0, -5.0)], Stroke::new(1.5, green));
+    }
 }
 
 fn draw_polar_track(painter: &egui::Painter, view: &View, rect: Rect, t: &PolarTrack) {

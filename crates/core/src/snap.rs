@@ -75,6 +75,8 @@ pub struct DraftSettings {
     pub grid: bool,
     /// LWDISPLAY: draw lineweights at their real width.
     pub lwdisplay: bool,
+    /// F11: object snap tracking (alignment paths through acquired snap points).
+    pub otrack: bool,
 }
 
 impl Default for DraftSettings {
@@ -89,6 +91,7 @@ impl Default for DraftSettings {
             snap_spacing: 10.0,
             grid: true,
             lwdisplay: false,
+            otrack: true,
         }
     }
 }
@@ -127,6 +130,96 @@ pub struct Resolved {
     pub point: Vec2,
     pub snap: Option<SnapHit>,
     pub polar: Option<PolarTrack>,
+    /// Object snap tracking: the alignment path(s) the point lies on.
+    pub track: Option<TrackHit>,
+}
+
+/// A tracking alignment: the point and the one or two paths (origin, angle in degrees)
+/// it lies on. Two paths mean the point is where they cross.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TrackHit {
+    pub point: Vec2,
+    pub first: (Vec2, f64),
+    pub second: Option<(Vec2, f64)>,
+}
+
+/// Object snap tracking. Each acquired point casts paths at 0/90/180/270° (and at every
+/// polar angle when polar tracking is on); so does the base point when ortho or polar is on.
+/// The cursor locks onto the nearest path within the aperture of an acquired point, or onto
+/// the crossing of two paths (from different points) near the cursor, which wins.
+pub fn track_alignment(
+    acquired: &[Vec2],
+    base: Option<Vec2>,
+    raw: Vec2,
+    aperture: f64,
+    s: &DraftSettings,
+) -> Option<TrackHit> {
+    if acquired.is_empty() {
+        return None;
+    }
+    let mut angles: Vec<f64> = vec![0.0, 90.0, 180.0, 270.0];
+    if s.polar && s.polar_increment > 0.0 {
+        let n = (360.0 / s.polar_increment).round() as usize;
+        angles = (0..n.min(72)).map(|k| k as f64 * s.polar_increment).collect();
+    }
+    // Paths near the cursor: (origin index, origin, angle, distance from the path).
+    let mut near: Vec<(usize, Vec2, f64, f64)> = vec![];
+    for (i, p) in acquired.iter().enumerate() {
+        for a in &angles {
+            let d = raw - *p;
+            let dir = polar_deg(1.0, *a);
+            if d.dot(dir) > 0.0 && d.cross(dir).abs() <= aperture {
+                near.push((i, *p, *a, d.cross(dir).abs()));
+            }
+        }
+    }
+    // Paths from the base point only count where they cross an acquired point's path.
+    let mut base_paths: Vec<(Vec2, f64)> = vec![];
+    if let Some(b) = base {
+        if s.ortho || s.polar {
+            let base_angles: Vec<f64> = if s.polar { angles.clone() } else { vec![0.0, 90.0, 180.0, 270.0] };
+            base_paths = base_angles.into_iter().map(|a| (b, a)).collect();
+        }
+    }
+    let cross = |p: Vec2, a: f64, q: Vec2, b: f64| -> Option<Vec2> {
+        let (u, v) = (polar_deg(1.0, a), polar_deg(1.0, b));
+        let den = u.cross(v);
+        if den.abs() < 1e-9 {
+            return None;
+        }
+        let t = (q - p).cross(v) / den;
+        (t > 0.0).then(|| p + u * t)
+    };
+    let mut best: Option<(f64, TrackHit)> = None;
+    let mut consider = |x: Vec2, first: (Vec2, f64), second: (Vec2, f64)| {
+        let dist = x.dist(raw);
+        if dist <= aperture * 1.5 && best.as_ref().is_none_or(|(bd, _)| dist < *bd) {
+            best = Some((dist, TrackHit { point: x, first, second: Some(second) }));
+        }
+    };
+    for (k, &(i, p, a, _)) in near.iter().enumerate() {
+        for &(j, q, b, _) in &near[k + 1..] {
+            if i != j {
+                if let Some(x) = cross(p, a, q, b) {
+                    consider(x, (p, a), (q, b));
+                }
+            }
+        }
+        for &(q, b) in &base_paths {
+            if let Some(x) = cross(p, a, q, b) {
+                // The base path is a ray from the base point.
+                if (x - q).dot(polar_deg(1.0, b)) > 0.0 {
+                    consider(x, (p, a), (q, b));
+                }
+            }
+        }
+    }
+    if let Some((_, hit)) = best {
+        return Some(hit);
+    }
+    let &(_, p, a, _) = near.iter().min_by(|x, y| x.3.total_cmp(&y.3))?;
+    let dir = polar_deg(1.0, a);
+    Some(TrackHit { point: p + dir * (raw - p).dot(dir), first: (p, a), second: None })
 }
 
 /// Max curve primitives considered for intersection snaps (pairs grow quadratically).
@@ -242,15 +335,21 @@ pub fn resolve_cursor(
     aperture: f64,
     s: &DraftSettings,
     override_modes: Option<SnapModes>,
+    acquired: &[Vec2],
 ) -> Resolved {
     let modes = override_modes.unwrap_or(if s.osnap { s.modes } else { SnapModes::NONE });
     if let Some(hit) = find_snap(doc, raw, aperture, modes, base) {
-        return Resolved { point: hit.point, snap: Some(hit), polar: None };
+        return Resolved { point: hit.point, snap: Some(hit), polar: None, track: None };
+    }
+    if s.otrack {
+        if let Some(t) = track_alignment(acquired, base, raw, aperture, s) {
+            return Resolved { point: t.point, snap: None, polar: None, track: Some(t) };
+        }
     }
     let snapped = if s.grid_snap { grid_round(raw, s.snap_spacing) } else { raw };
-    let Some(b) = base else { return Resolved { point: snapped, snap: None, polar: None } };
+    let Some(b) = base else { return Resolved { point: snapped, snap: None, polar: None, track: None } };
     if s.ortho {
-        return Resolved { point: ortho(b, snapped), snap: None, polar: None };
+        return Resolved { point: ortho(b, snapped), snap: None, polar: None, track: None };
     }
     if s.polar && s.polar_increment > 0.0 {
         let d = raw - b;
@@ -269,10 +368,11 @@ pub fn resolve_cursor(
                 point: b + ray * along,
                 snap: None,
                 polar: Some(PolarTrack { base: b, angle_deg, distance: along }),
+                track: None,
             };
         }
     }
-    Resolved { point: snapped, snap: None, polar: None }
+    Resolved { point: snapped, snap: None, polar: None, track: None }
 }
 
 #[cfg(test)]
@@ -338,22 +438,22 @@ mod tests {
     fn ortho_polar_grid() {
         let doc = Document::default();
         let mut s = DraftSettings { osnap: false, ..Default::default() };
-        let r = resolve_cursor(&doc, v2(10.3, 4.), Some(v2(0., 0.)), 1.0, &s, None);
+        let r = resolve_cursor(&doc, v2(10.3, 4.), Some(v2(0., 0.)), 1.0, &s, None, &[]);
         assert_eq!(r.point, v2(10.3, 4.));
         s.set_ortho(true);
-        assert_eq!(resolve_cursor(&doc, v2(10., 3.), Some(v2(0., 0.)), 1.0, &s, None).point, v2(10., 0.));
+        assert_eq!(resolve_cursor(&doc, v2(10., 3.), Some(v2(0., 0.)), 1.0, &s, None, &[]).point, v2(10., 0.));
         s.set_polar(true);
         assert!(!s.ortho);
-        let r = resolve_cursor(&doc, v2(10., 10.6), Some(v2(0., 0.)), 1.0, &s, None);
+        let r = resolve_cursor(&doc, v2(10., 10.6), Some(v2(0., 0.)), 1.0, &s, None, &[]);
         let track = r.polar.unwrap();
         assert_eq!(track.angle_deg, 45.0);
         assert!((r.point.x - r.point.y).abs() < 1e-12);
-        let r = resolve_cursor(&doc, v2(0.3, -9.), Some(v2(0., 0.)), 1.0, &s, None);
+        let r = resolve_cursor(&doc, v2(0.3, -9.), Some(v2(0., 0.)), 1.0, &s, None, &[]);
         assert_eq!(r.point, v2(0., -9.), "exact 270°");
-        assert!(resolve_cursor(&doc, v2(10., 5.), Some(v2(0., 0.)), 1.0, &s, None).polar.is_none());
+        assert!(resolve_cursor(&doc, v2(10., 5.), Some(v2(0., 0.)), 1.0, &s, None, &[]).polar.is_none());
         s.polar = false;
         s.grid_snap = true;
-        assert_eq!(resolve_cursor(&doc, v2(13., 26.), None, 1.0, &s, None).point, v2(10., 30.));
+        assert_eq!(resolve_cursor(&doc, v2(13., 26.), None, 1.0, &s, None, &[]).point, v2(10., 30.));
     }
 
     #[test]
@@ -362,10 +462,41 @@ mod tests {
         doc.add_shape(Shape::Line { a: v2(10., 4.), b: v2(20., 4.) });
         let mut s = DraftSettings::default();
         s.set_ortho(true);
-        let r = resolve_cursor(&doc, v2(10.2, 4.1), Some(v2(0., 0.)), 1.0, &s, None);
+        let r = resolve_cursor(&doc, v2(10.2, 4.1), Some(v2(0., 0.)), 1.0, &s, None, &[]);
         assert_eq!(r.point, v2(10., 4.));
         s.osnap = false;
-        let r = resolve_cursor(&doc, v2(15.2, 4.1), None, 1.0, &s, Some(SnapModes::only(SnapKind::Midpoint)));
+        let r = resolve_cursor(&doc, v2(15.2, 4.1), None, 1.0, &s, Some(SnapModes::only(SnapKind::Midpoint)), &[]);
         assert_eq!(r.point, v2(15., 4.));
+    }
+}
+
+#[cfg(test)]
+mod track_tests {
+    use super::*;
+
+    #[test]
+    fn tracking_paths_and_crossings() {
+        let s = DraftSettings::default();
+        let acq = [v2(10., 0.), v2(0., 20.)];
+        // Near the vertical path above (10,0): locks onto x = 10.
+        let t = track_alignment(&acq, None, v2(10.4, 7.), 1.0, &s).unwrap();
+        assert_eq!(t.point, v2(10., 7.));
+        assert_eq!(t.first, (v2(10., 0.), 90.0));
+        // Near where x = 10 meets y = 20: the crossing wins.
+        let t = track_alignment(&acq, None, v2(10.5, 19.6), 1.0, &s).unwrap();
+        assert_eq!(t.point, v2(10., 20.));
+        assert!(t.second.is_some());
+        // Far from every path: nothing.
+        assert!(track_alignment(&acq, None, v2(5., 5.), 1.0, &s).is_none());
+        // With ortho on, the base point's horizontal ray crosses x = 10 at (10, 3).
+        let mut o = s;
+        o.ortho = true;
+        let t = track_alignment(&[v2(10., 30.)], Some(v2(0., 3.)), v2(10.3, 3.2), 1.0, &o).unwrap();
+        assert_eq!(t.point, v2(10., 3.));
+        // resolve_cursor: object snaps still win; tracking can be switched off.
+        let doc = Document::default();
+        assert_eq!(resolve_cursor(&doc, v2(10.4, 7.), None, 1.0, &s, None, &acq).point, v2(10., 7.));
+        let off = DraftSettings { otrack: false, ..s };
+        assert_eq!(resolve_cursor(&doc, v2(10.4, 7.), None, 1.0, &off, None, &acq).point, v2(10.4, 7.));
     }
 }

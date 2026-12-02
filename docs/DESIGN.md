@@ -353,6 +353,12 @@ A line's geometry is each glyph's points mapped through `origin + dir·((x0 + x 
 - An arc with one end inside keeps its *sagitta* (chord height): the new arc goes through the new chord with bulge `2·s / c`, as in CAD programs.
 - Circles, ellipses, text, blocks and points move only when their center or insertion point is inside.
 
+**Object snap tracking.** Resting on an object snap for 0.5 s acquires its point; resting again releases it. Up to 7 points are kept, until the command ends.
+- Each acquired point casts paths at 0/90/180/270°, or at every polar angle when polar tracking is on.
+- The cursor locks onto the nearest path within the aperture. If two paths from different points cross within 1.5 apertures of the cursor, it locks onto the crossing instead.
+- With ortho or polar on, the rays from the prompt's base point also count, but only where they cross an acquired point's path. This gives "go horizontally from here until level with that endpoint".
+- In the snap pipeline, tracking comes after object snaps and before ortho, polar and grid snap. The settings are saved with the drawing.
+
 **MATCHPROP.** Copies layer, color, linetype, linetype scale and lineweight from a source object to the selected objects. Between objects of the same kind it also copies the text style (text and MTEXT), the dimension style, and the hatch pattern, scale and angle.
 
 ## Leaders (implemented)
@@ -374,7 +380,7 @@ GPU batching (wgpu) would only pay off well past 100k entities: tessellation is 
    - Intersection, perpendicular, tangent, quadrant and nearest snaps; polar tracking.
    - Grid snap (F9).
    - DXF read and write for those entities (writer upgraded to R2000).
-   - Deferred: object snap tracking (temporary alignment paths) and Tab to cycle overlapping snaps.
+   - Object snap tracking was added later (see *Editing additions*). Deferred: Tab to cycle overlapping snaps.
 2. **Phase 2 — Editing (done):**
    - MOVE, COPY, ROTATE, SCALE, MIRROR, STRETCH, TRIM, EXTEND, OFFSET, FILLET, CHAMFER, ARRAY.
    - Grips and a properties palette.

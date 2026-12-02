@@ -26,7 +26,7 @@ Built only from public documentation (the DXF reference), open standards and tex
 | Other commands | `ZOOM` (Extents/Window), `U`/`UNDO`/`REDO`, `LAYER`, `CLAYER`, `SNAP`, `POLARANG`, `OSNAP`, `NEW`/`OPEN`/`SAVE`/`SAVEAS`/`DXFOUT`/`DWGOUT`, `HELP` |
 | Input | `x,y` · `@dx,dy` · `d<angle` · `@d<angle` · direct distance (a bare number goes along the cursor/polar direction) · keywords by prefix or capital letters · one-shot snap overrides (`END`, `MID`, `TAN`…) · Enter/Space repeats the last command · ↑/↓ recall |
 | Object snaps (F3) | Endpoint, Midpoint, Center, Node, Quadrant, Intersection, Insertion, Perpendicular, Tangent, Nearest. They work on every curve type, splines and ellipses included. |
-| Drafting aids | Ortho (F8), polar tracking with a chosen increment (F10), grid snap (F9), grid display (F7), and a Drafting Settings dialog. Settings are saved with the drawing. |
+| Drafting aids | Object snap tracking (F11: rest on a snap point to acquire it; dotted alignment paths and their crossings, also with the polar/ortho ray from the base point), ortho (F8), polar tracking with a chosen increment (F10), grid snap (F9), grid display (F7), and a Drafting Settings dialog. Settings are saved with the drawing. |
 | Selection | Pick, window (drag left→right), crossing (drag right→left), Shift to remove, Esc to clear, Del to erase, rollover highlight. At Select objects prompts: `ALL`, `L` (last), `P` (previous). Commands accept a pre-made selection (pickfirst). |
 | Layers | Color, linetype name, lineweight, on/off, freeze, lock, plot; rename/new/delete; all undoable |
 | Files | Native `.lwk` (SQLite, atomic save, bit-exact; v1 files still open). DXF import: ASCII R12 to current, UTF-8 or Windows-1252, mirrored-OCS entities converted; blocks, attributes, hatches (all boundary edge types), dimensions, MTEXT, SOLID. DXF export: R2000 with handles, tables, blocks, anonymous dimension blocks and lineweights; ezdxf's auditor reports 0 errors. **DWG:** opened, and exported with `DWGOUT`, through [LibreDWG](https://www.gnu.org/software/libredwg/)'s `dwg2dxf` and `dxf2dwg`, which must be installed separately. They run as a separate process, so a file that crashes the converter can't crash LineWork. |
@@ -40,6 +40,8 @@ Built only from public documentation (the DXF reference), open standards and tex
 | ![Dimensions](docs/img/dimensions.png) | ![Hatch](docs/img/hatch.png) |
 | **Block references, non-uniform scale and attributes** | **Linetypes and the Properties palette** |
 | ![Blocks](docs/img/blocks.png) | ![Linetypes](docs/img/linetypes-properties.png) |
+| **Object snap tracking: two acquired endpoints, cursor locked to where their paths cross** | |
+| ![OTRACK](docs/img/otrack.png) | |
 | **Fonts: TrueType (filled) and stroke fonts, width factor and oblique** | **Formatted MTEXT (file made by ezdxf)** |
 | ![Fonts](docs/img/fonts.png) | ![MTEXT formatting](docs/img/mtext-formatting.png) |
 | **A layout with a viewport** | **The same layout plotted to PDF (rendered by poppler)** |
