@@ -67,6 +67,8 @@ pub struct LineWorkApp {
     autosaved_revision: u64,
     /// Drawings recovered from autosaves of earlier sessions that ended abnormally.
     recoveries: Vec<crate::autosave::Recovery>,
+    /// QP: show Quick Properties beside the selection.
+    quick_props: bool,
     /// Print preview: the plot and where it would be written.
     preview: Option<(linework_core::plot::PlotJob, PathBuf)>,
     /// A DWG being converted on a worker thread.
@@ -107,6 +109,7 @@ impl LineWorkApp {
             acquired: vec![],
             converting: None,
             preview: None,
+            quick_props: true,
             autosaved_at: 0.0,
             autosaved_revision: 0,
             recoveries: crate::autosave::orphans(),
@@ -1144,6 +1147,7 @@ impl LineWorkApp {
             }
             toggle(ui, &mut s.osnap, "OSNAP", "Object snap (F3)");
             toggle(ui, &mut s.otrack, "OTRACK", "Object snap tracking (F11): hover a snap point to acquire it");
+            toggle(ui, &mut self.quick_props, "QP", "Quick Properties beside the selection");
             toggle(ui, &mut s.dyn_input, "DYN", "Dynamic input (F12): prompt, typing and distance/angle at the cursor");
             toggle(ui, &mut s.lwdisplay, "LWT", "Show lineweights");
             ui.menu_button("▾", |ui| snap_mode_checkboxes(ui, &mut s.modes))
@@ -1912,6 +1916,72 @@ impl LineWorkApp {
 
     /// Properties palette: edits the selection, or the properties for new objects when
     /// nothing is selected. Each change is one undoable step.
+    /// Quick Properties: a small panel beside the selection (while no command runs and the
+    /// full palette is closed) with the layer, color and the main geometry values.
+    fn quick_properties(&mut self, ctx: &egui::Context) {
+        if !self.quick_props || self.show_props || self.proc.is_active() || self.doc.selection.is_empty() {
+            return;
+        }
+        let d = self.doc.drawing();
+        let sel: Vec<Handle> = self.doc.selection.iter().copied().filter(|h| d.entities.contains_key(h)).collect();
+        let Some(bb) = sel.iter().filter_map(|h| self.doc.index().box_of(*h)).reduce(Aabb::union) else { return };
+        // Beside the selection's top-right corner, kept on the canvas.
+        let r = self.canvas_rect;
+        let corner = self.view.to_screen(linework_core::v2(bb.max.x, bb.max.y), r);
+        let at =
+            pos2(corner.x.clamp(r.min.x + 8.0, r.max.x - 260.0) + 12.0, corner.y.clamp(r.min.y + 8.0, r.max.y - 160.0));
+        let ents: Vec<Entity> = sel.iter().map(|h| d.entities[h].clone()).collect();
+        let layers: Vec<(Handle, String)> = d.layers.iter().map(|(h, l)| (*h, l.name.clone())).collect();
+        let title =
+            if ents.len() == 1 { ents[0].shape.kind_name().to_string() } else { format!("{} objects", ents.len()) };
+        let mut new_layer = None;
+        let mut new_color = None;
+        let mut new_shape = None;
+        egui::Area::new(egui::Id::unique("quick-props")).fixed_pos(at).order(egui::Order::Foreground).show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.set_max_width(240.0);
+                ui.strong(title);
+                egui::Grid::new("qp").num_columns(2).show(ui, |ui| {
+                    let mut layer = Some(ents[0].layer).filter(|l| ents.iter().all(|e| e.layer == *l));
+                    let text =
+                        layer.and_then(|h| layers.iter().find(|l| l.0 == h)).map_or("*VARIES*".into(), |l| l.1.clone());
+                    ui.label("Layer");
+                    egui::ComboBox::from_id_salt("qp-layer").width(140.0).selected_text(text).show_ui(ui, |ui| {
+                        for (h, n) in &layers {
+                            if ui.selectable_value(&mut layer, Some(*h), n).clicked() {
+                                new_layer = Some(*h);
+                            }
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Color");
+                    let mut color = Some(ents[0].color).filter(|c| ents.iter().all(|e| e.color == *c));
+                    new_color = color_combo(ui, "qp-color", &mut color);
+                    ui.end_row();
+                });
+                if ents.len() == 1 {
+                    new_shape = edit_geometry(ui, "qp", &ents[0].shape);
+                }
+            });
+        });
+        if new_layer.is_some() || new_color.is_some() || new_shape.is_some() {
+            self.doc.begin("QUICKPROPERTIES");
+            for (h, mut e) in sel.into_iter().zip(ents) {
+                if let Some(l) = new_layer {
+                    e.layer = l;
+                }
+                if let Some(c) = new_color {
+                    e.color = c;
+                }
+                if let Some(s) = &new_shape {
+                    e.shape = s.clone();
+                }
+                self.doc.replace_entity(h, e);
+            }
+            self.doc.commit();
+        }
+    }
+
     fn properties_window(&mut self, ctx: &egui::Context) {
         let mut open = self.show_props;
         egui::Window::new("Properties").open(&mut open).default_width(280.0).default_pos([16.0, 120.0]).show(
@@ -2011,14 +2081,21 @@ impl LineWorkApp {
             }
             ui.end_row();
         });
+        let mut new_shape = None;
         if ents.len() == 1 {
             ui.separator();
+            new_shape = edit_geometry(ui, "pal", &ents[0].shape);
             for (k, v) in geometry_info(&ents[0].shape) {
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new(k).weak());
                     ui.label(egui::RichText::new(v).monospace());
                 });
             }
+        }
+        if let (Some(s), Some(&h)) = (new_shape, sel.first()) {
+            let e = Entity { shape: s, ..ents[0].clone() };
+            self.doc.replace_entity(h, e);
+            return;
         }
         if let Some(f) = edit {
             self.doc.begin("PROPERTIES");
@@ -2125,6 +2202,7 @@ impl eframe::App for LineWorkApp {
         self.settings_window(&ctx);
         self.rename_window(&ctx);
         self.properties_window(&ctx);
+        self.quick_properties(&ctx);
         self.confirm_dialog(&ctx);
         self.handle_requests(&ctx);
         self.update_title(&ctx);
@@ -2761,6 +2839,125 @@ fn geometry_info(s: &Shape) -> Vec<(&'static str, String)> {
 
 /// A property change applied to every selected entity.
 type EntityEdit = Box<dyn Fn(&mut Entity)>;
+
+/// Editable geometry values of one object (radius, length, text, heights, width, block
+/// scale/rotation, dimension text). Returns the changed shape when a value was edited.
+fn edit_geometry(ui: &mut egui::Ui, id: &str, s: &Shape) -> Option<Shape> {
+    let mut out = None;
+    let num = |ui: &mut egui::Ui, label: &str, v: &mut f64, min: f64| -> bool {
+        ui.label(label);
+        let r = ui.add(egui::DragValue::new(v).range(min..=1e9).speed(0.05).max_decimals(4));
+        ui.end_row();
+        r.changed()
+    };
+    egui::Grid::new(("geom", id)).num_columns(2).show(ui, |ui| match s {
+        Shape::Circle { center, radius } => {
+            let mut r = *radius;
+            if num(ui, "Radius", &mut r, 1e-9) {
+                out = Some(Shape::Circle { center: *center, radius: r });
+            }
+            let mut dia = radius * 2.0;
+            if num(ui, "Diameter", &mut dia, 2e-9) {
+                out = Some(Shape::Circle { center: *center, radius: dia / 2.0 });
+            }
+        }
+        Shape::Arc { center, radius, start, end } => {
+            let mut r = *radius;
+            if num(ui, "Radius", &mut r, 1e-9) {
+                out = Some(Shape::Arc { center: *center, radius: r, start: *start, end: *end });
+            }
+        }
+        Shape::Line { a, b } => {
+            // Length from the start point; angle about it (degrees).
+            let mut len = a.dist(*b);
+            let mut ang = (*b - *a).angle().to_degrees();
+            if num(ui, "Length", &mut len, 1e-9) || num(ui, "Angle", &mut ang, -360.0) {
+                out = Some(Shape::Line { a: *a, b: *a + Vec2::from_polar(len, ang.to_radians()) });
+            }
+        }
+        Shape::Polyline { vertices, closed, width } => {
+            let mut w = *width;
+            if num(ui, "Width", &mut w, 0.0) {
+                out = Some(Shape::Polyline { vertices: vertices.clone(), closed: *closed, width: w });
+            }
+        }
+        Shape::Text { pos, height, rotation, value, style, width_factor, halign, valign } => {
+            let mut v = value.clone();
+            ui.label("Contents");
+            let changed_text = ui.text_edit_singleline(&mut v).changed();
+            ui.end_row();
+            let (mut h, mut r, mut wf) = (*height, rotation.to_degrees(), *width_factor);
+            let changed = num(ui, "Height", &mut h, 1e-9)
+                | num(ui, "Rotation", &mut r, -360.0)
+                | num(ui, "Width factor", &mut wf, 0.01);
+            if changed_text || changed {
+                out = Some(Shape::Text {
+                    pos: *pos,
+                    height: h,
+                    rotation: r.to_radians(),
+                    value: v,
+                    style: style.clone(),
+                    width_factor: wf,
+                    halign: *halign,
+                    valign: *valign,
+                });
+            }
+        }
+        Shape::MText { pos, height, width, rotation, attach, contents, style, line_spacing } => {
+            let (mut h, mut w) = (*height, *width);
+            if num(ui, "Text height", &mut h, 1e-9) | num(ui, "Box width", &mut w, 0.0) {
+                out = Some(Shape::MText {
+                    pos: *pos,
+                    height: h,
+                    width: w,
+                    rotation: *rotation,
+                    attach: *attach,
+                    contents: contents.clone(),
+                    style: style.clone(),
+                    line_spacing: *line_spacing,
+                });
+            }
+        }
+        Shape::Insert { block, pos, scale, rotation, attribs, .. } => {
+            let (mut sx, mut sy, mut r) = (scale.x, scale.y, rotation.to_degrees());
+            // Every field is drawn (no short-circuit); a zero scale is refused.
+            let changed = num(ui, "Scale X", &mut sx, -1e9)
+                | num(ui, "Scale Y", &mut sy, -1e9)
+                | num(ui, "Rotation", &mut r, -360.0);
+            if changed && sx != 0.0 && sy != 0.0 {
+                out = Some(Shape::Insert {
+                    block: block.clone(),
+                    pos: *pos,
+                    scale: linework_core::v2(sx, sy),
+                    rotation: r.to_radians(),
+                    attribs: attribs.clone(),
+                    cache: vec![],
+                });
+            }
+        }
+        Shape::Dimension { kind, text, text_pos, style, .. } => {
+            let mut t = text.clone().unwrap_or_default();
+            ui.label("Text override");
+            if ui
+                .text_edit_singleline(&mut t)
+                .on_hover_text("<> stands for the measurement; empty = measured value")
+                .changed()
+            {
+                out = Some(Shape::Dimension {
+                    kind: kind.clone(),
+                    text: (!t.is_empty()).then_some(t),
+                    text_pos: *text_pos,
+                    style: style.clone(),
+                    cache: vec![],
+                });
+            }
+            ui.end_row();
+        }
+        _ => {}
+    });
+    // Only valid results (e.g. no zero radius) are applied.
+    out.filter(|s| s.is_valid())
+}
 
 /// Triangulate even-odd polygons (outer loop + holes) into triangles (3-point paths).
 /// Each loop that lies inside an odd number of others is a hole of its container.
