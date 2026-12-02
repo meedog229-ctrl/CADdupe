@@ -15,6 +15,15 @@ Type a command or its alias at the command line and press Enter or Space. Enter 
 | `ELLIPSE (EL)` | Ellipse or elliptical Arc, by axis or Center |
 | `SPLINE (SPL)` | Spline through fit points, or by control vertices (Method) |
 | `POINT (PO)` | Point object |
+| `RECTANG (REC)` | Rectangle from two corners as a closed polyline; Fillet rounds corners, Width |
+| `POLYGON (POL)` | Regular polygon: sides, center, Inscribed/Circumscribed radius; or by Edge |
+| `DONUT (DO)` | Filled ring or disc: inside and outside diameters, then centers |
+| `REVCLOUD (RC)` | Revision cloud from two corners, or around a closed Object; Arc length |
+| `DIVIDE (DIV), MEASURE (ME)` | Points splitting a curve into N parts, or every given length |
+| `PEDIT (PE)` | Edit a polyline (lines/arcs convert): Close/Open, Join, Width, Decurve, Reverse |
+| `ID, DIST (DI)` | Coordinates of a point; distance, angle and deltas between two points |
+| `AREA (AA)` | Area and perimeter of picked points or of a closed Object |
+| `LIST (LI)` | Type, layer, handle and geometry of the selected objects |
 | `TEXT (DT)` | Single-line text; Justify; %%d %%p %%c codes |
 | `MTEXT (T, MT)` | Paragraph text in a box (wraps to its width) |
 | `TABLE (TB)` | Table from a title, column widths, row height and rows of \|-separated cells; grouped |
@@ -79,6 +88,7 @@ Type a command or its alias at the command line and press Enter or Space. Enter 
 | Alias | Command |
 |---|---|
 | `A` | `ARC` |
+| `AA` | `AREA` |
 | `AR` | `ARRAY` |
 | `ATT` | `ATTDEF` |
 | `B` | `BLOCK` |
@@ -95,8 +105,12 @@ Type a command or its alias at the command line and press Enter or Space. Enter 
 | `DCO` | `DIMCONTINUE` |
 | `DDEDIT` | `TEXTEDIT` |
 | `DDI` | `DIMDIAMETER` |
+| `DI` | `DIST` |
+| `DIV` | `DIVIDE` |
 | `DLI` | `DIMLINEAR` |
+| `DO` | `DONUT` |
 | `DOR` | `DIMORDINATE` |
+| `DOUGHNUT` | `DONUT` |
 | `DRA` | `DIMRADIUS` |
 | `DS` | `OSNAP` |
 | `DSETTINGS` | `OSNAP` |
@@ -118,10 +132,13 @@ Type a command or its alias at the command line and press Enter or Space. Enter 
 | `LE` | `QLEADER` |
 | `LEAD` | `QLEADER` |
 | `LEN` | `LENGTHEN` |
+| `LI` | `LIST` |
 | `LO` | `LAYOUT` |
+| `LS` | `LIST` |
 | `LTS` | `LTSCALE` |
 | `M` | `MOVE` |
 | `MA` | `MATCHPROP` |
+| `ME` | `MEASURE` |
 | `MI` | `MIRROR` |
 | `MLA` | `MLEADERADD` |
 | `MLD` | `MLEADER` |
@@ -129,12 +146,17 @@ Type a command or its alias at the command line and press Enter or Space. Enter 
 | `MV` | `MVIEW` |
 | `O` | `OFFSET` |
 | `OS` | `OSNAP` |
+| `PE` | `PEDIT` |
 | `PL` | `PLINE` |
 | `PO` | `POINT` |
+| `POL` | `POLYGON` |
 | `PR` | `PROPERTIES` |
 | `PRE` | `PREVIEW` |
 | `PRINT` | `PLOT` |
 | `QSAVE` | `SAVE` |
+| `RC` | `REVCLOUD` |
+| `REC` | `RECTANG` |
+| `RECTANGLE` | `RECTANG` |
 | `RO` | `ROTATE` |
 | `S` | `STRETCH` |
 | `SC` | `SCALE` |

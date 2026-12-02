@@ -1187,9 +1187,15 @@ impl LineWorkApp {
                     ("Circle", "CIRCLE"),
                     ("Arc", "ARC"),
                     ("Polyline", "PLINE"),
+                    ("Rectangle", "RECTANG"),
+                    ("Polygon", "POLYGON"),
+                    ("Donut", "DONUT"),
+                    ("Revision Cloud", "REVCLOUD"),
                     ("Ellipse", "ELLIPSE"),
                     ("Spline", "SPLINE"),
                     ("Point", "POINT"),
+                    ("Divide", "DIVIDE"),
+                    ("Measure", "MEASURE"),
                     ("Text", "TEXT"),
                     ("Multiline Text", "MTEXT"),
                     ("Table", "TABLE"),
@@ -1229,6 +1235,7 @@ impl LineWorkApp {
                     ("Chamfer", "CHAMFER"),
                     ("Break", "BREAK"),
                     ("Join", "JOIN"),
+                    ("Edit Polyline", "PEDIT"),
                     ("Match Properties", "MATCHPROP"),
                     ("Erase", "ERASE"),
                 ] {
@@ -1317,6 +1324,14 @@ impl LineWorkApp {
                 }
                 if ui.button("Drafting Settings…").clicked() {
                     self.show_settings = true;
+                }
+            });
+            ui.menu_button("Tools", |ui| {
+                ui.label("Inquiry");
+                for (label, cmd) in [("ID Point", "ID"), ("Distance", "DIST"), ("Area", "AREA"), ("List", "LIST")] {
+                    if ui.button(label).clicked() {
+                        self.command(cmd);
+                    }
                 }
             });
             ui.menu_button("Help", |ui| {
