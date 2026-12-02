@@ -94,6 +94,12 @@ pub enum DimKind {
         leader: Vec2,
         x_datum: bool,
     },
+    /// A multileader: several leader lines (each from its arrow tip through any bends) that
+    /// all end at `landing`, where the dogleg and the note (the dimension's text) start.
+    MLeader {
+        lines: Vec<Vec<Vec2>>,
+        landing: Vec2,
+    },
     /// A leader: an arrow at `points[0]`, a path through the points, and the annotation
     /// text (the dimension's text, MTEXT codes allowed) beside the last point.
     Leader {
@@ -109,6 +115,9 @@ impl DimKind {
             DimKind::Radius { center, point } | DimKind::Diameter { center, point } => vec![*center, *point],
             DimKind::Leader { points } => points.clone(),
             DimKind::Ordinate { origin, feature, leader, .. } => vec![*origin, *feature, *leader],
+            DimKind::MLeader { lines, landing } => {
+                lines.iter().flatten().copied().chain(std::iter::once(*landing)).collect()
+            }
         }
     }
 
@@ -119,6 +128,7 @@ impl DimKind {
             DimKind::Radius { center, point } | DimKind::Diameter { center, point } => vec![center, point],
             DimKind::Leader { points } => points.iter_mut().collect(),
             DimKind::Ordinate { origin, feature, leader, .. } => vec![origin, feature, leader],
+            DimKind::MLeader { lines, landing } => lines.iter_mut().flatten().chain(std::iter::once(landing)).collect(),
         }
     }
 
@@ -148,7 +158,7 @@ impl DimKind {
             DimKind::Angular { center, a, b, arc } => angular_sweep(*center, *a, *b, *arc).1,
             DimKind::Radius { center, point } => center.dist(*point),
             DimKind::Diameter { center, point } => 2.0 * center.dist(*point),
-            DimKind::Leader { .. } => 0.0,
+            DimKind::Leader { .. } | DimKind::MLeader { .. } => 0.0,
             DimKind::Ordinate { origin, feature, x_datum, .. } => {
                 if *x_datum {
                     (feature.x - origin.x).abs()
@@ -174,7 +184,7 @@ fn angular_sweep(c: Vec2, a: Vec2, b: Vec2, arc: Vec2) -> (f64, f64) {
 
 /// Measurement text with the style's precision, honoring an override (`<>` = the value).
 pub fn format_value(kind: &DimKind, style: &DimStyle, text: Option<&str>) -> String {
-    if let DimKind::Leader { .. } = kind {
+    if let DimKind::Leader { .. } | DimKind::MLeader { .. } = kind {
         return text.unwrap_or("").to_string(); // a leader's text is its annotation
     }
     let v = kind.measure();
@@ -275,6 +285,33 @@ pub fn geometry(kind: &DimKind, style: &DimStyle, text_override: Option<&str>, t
             let pos = center - tdir.perp() * (th / 2.0);
             let _ = tdir;
             out.push(text(pos, rot, label, th, VAlign::Bottom));
+        }
+        DimKind::MLeader { lines, landing } => {
+            // Each line: its path to the landing and an arrow at its tip.
+            for l in lines {
+                let path: Vec<Vec2> = l.iter().copied().chain(std::iter::once(*landing)).collect();
+                out.extend(path.windows(2).filter(|w| w[0] != w[1]).map(|w| Shape::Line { a: w[0], b: w[1] }));
+                if let [tip, next, ..] = path[..] {
+                    out.extend(arrow(tip, next, asz));
+                }
+            }
+            // The dogleg runs away from the first line's tip; the note sits at its end.
+            let tip = lines.first().and_then(|l| l.first()).copied().unwrap_or(*landing - v2(1.0, 0.0));
+            let dir = if landing.x >= tip.x { 1.0 } else { -1.0 };
+            let dogleg_end = *landing + v2(dir * 2.0 * asz, 0.0);
+            out.push(Shape::Line { a: *landing, b: dogleg_end });
+            if !label.is_empty() {
+                out.extend(crate::mtext::layout(&Shape::MText {
+                    pos: dogleg_end + v2(dir * gap, th / 2.0),
+                    height: th,
+                    width: 0.0,
+                    rotation: 0.0,
+                    attach: if dir > 0.0 { 1 } else { 3 },
+                    contents: label.clone(),
+                    style: "Standard".into(),
+                    line_spacing: 1.0,
+                }));
+            }
         }
         DimKind::Leader { points } => {
             out.extend(points.windows(2).map(|w| Shape::Line { a: w[0], b: w[1] }));

@@ -271,7 +271,9 @@ impl Shape {
             Shape::MText { .. } => "MTEXT",
             Shape::Insert { .. } => "INSERT",
             Shape::Hatch { .. } => "HATCH",
-            Shape::Dimension { kind: crate::dim::DimKind::Leader { .. }, .. } => "LEADER",
+            Shape::Dimension {
+                kind: crate::dim::DimKind::Leader { .. } | crate::dim::DimKind::MLeader { .. }, ..
+            } => "LEADER",
             Shape::Dimension { .. } => "DIMENSION",
             Shape::Viewport { .. } => "VIEWPORT",
             Shape::AttDef { .. } => "ATTDEF",
@@ -702,6 +704,11 @@ impl Shape {
             Shape::AttDef { tag, text, .. } => !tag.is_empty() && !tag.contains(' ') && text.is_valid(),
             Shape::Dimension { kind: crate::dim::DimKind::Leader { points }, .. } => {
                 points.iter().all(fin) && points.windows(2).any(|w| w[0] != w[1])
+            }
+            Shape::Dimension { kind: crate::dim::DimKind::MLeader { lines, landing }, .. } => {
+                fin(landing)
+                    && !lines.is_empty()
+                    && lines.iter().all(|l| !l.is_empty() && l.iter().all(fin) && l[0] != *landing)
             }
             Shape::Dimension { kind, .. } => kind.points().iter().all(fin) && kind.measure() > 0.0,
             Shape::Viewport { center, width, height, view_center, scale, .. } => {

@@ -707,6 +707,7 @@ impl LineWorkApp {
                     ("Rotate", "ROTATE"),
                     ("Scale", "SCALE"),
                     ("Stretch", "STRETCH"),
+                    ("Lengthen", "LENGTHEN"),
                     ("Mirror", "MIRROR"),
                     ("Array", "ARRAY"),
                     ("Offset", "OFFSET"),
@@ -714,6 +715,8 @@ impl LineWorkApp {
                     ("Extend", "EXTEND"),
                     ("Fillet", "FILLET"),
                     ("Chamfer", "CHAMFER"),
+                    ("Break", "BREAK"),
+                    ("Join", "JOIN"),
                     ("Match Properties", "MATCHPROP"),
                     ("Erase", "ERASE"),
                 ] {
@@ -730,6 +733,11 @@ impl LineWorkApp {
                     ("Radius", "DIMRADIUS"),
                     ("Diameter", "DIMDIAMETER"),
                     ("Leader", "QLEADER"),
+                    ("Multileader", "MLEADER"),
+                    ("Add Leader to Multileader", "MLEADERADD"),
+                    ("Ordinate", "DIMORDINATE"),
+                    ("Baseline", "DIMBASELINE"),
+                    ("Continue", "DIMCONTINUE"),
                     ("Dimension Style", "DIMSTYLE"),
                 ] {
                     if ui.button(label).clicked() {

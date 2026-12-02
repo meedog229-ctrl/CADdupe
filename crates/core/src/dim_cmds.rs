@@ -710,6 +710,141 @@ impl Command for DimChainCmd {
     }
 }
 
+// ------------------------------------------------------------------- MLEADER
+
+/// MLEADER: arrowhead location, landing location, then the note line by line (an empty
+/// line ends; no text gives a bare multileader).
+pub struct MLeaderCmd {
+    tip: Option<Vec2>,
+    landing: Option<Vec2>,
+    lines: Vec<String>,
+}
+
+impl MLeaderCmd {
+    pub fn new() -> MLeaderCmd {
+        MLeaderCmd { tip: None, landing: None, lines: vec![] }
+    }
+
+    fn shape(&self, doc: &Document, landing: Vec2) -> Option<Shape> {
+        let tip = self.tip?;
+        (tip != landing).then(|| {
+            let text = (!self.lines.is_empty()).then(|| self.lines.join("\\P"));
+            dim_shape(doc, DimKind::MLeader { lines: vec![vec![tip]], landing }, text)
+        })
+    }
+}
+
+impl Default for MLeaderCmd {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Command for MLeaderCmd {
+    fn start(&mut self, _cx: &mut Ctx) -> Step {
+        Step::Next(Prompt::point("Specify leader arrowhead location"))
+    }
+
+    fn input(&mut self, input: Input, cx: &mut Ctx) -> Step {
+        match (self.tip, self.landing, input) {
+            (None, _, Input::Point(p)) => {
+                self.tip = Some(p);
+                return Step::Next(Prompt::point("Specify leader landing location").base(p));
+            }
+            (Some(t), None, Input::Point(p)) if p != t => self.landing = Some(p),
+            (Some(_), Some(_), Input::Text(t)) => self.lines.push(crate::draw_cmds::decode_percent_codes(t.trim_end())),
+            (Some(_), Some(l), _) => {
+                if let Some(s) = self.shape(cx.doc, l) {
+                    cx.doc.add_shape(s);
+                }
+                return Step::Done;
+            }
+            (_, _, Input::Enter) => return Step::Done,
+            _ => {}
+        }
+        Step::Next(if self.lines.is_empty() {
+            Prompt::text("Enter first line of the note <none>")
+        } else {
+            Prompt::text("Enter next line of the note")
+        })
+    }
+
+    fn preview(&self, cursor: Vec2, doc: &Document) -> Vec<Shape> {
+        let landing = self.landing.unwrap_or(cursor);
+        self.shape(doc, landing).into_iter().collect()
+    }
+}
+
+/// MLEADERADD: add leader lines (arrowheads) to a multileader; each new line runs straight
+/// to its landing.
+pub struct MLeaderAddCmd {
+    target: Option<Handle>,
+}
+
+impl MLeaderAddCmd {
+    pub fn new() -> MLeaderAddCmd {
+        MLeaderAddCmd { target: None }
+    }
+
+    fn with_line(doc: &Document, h: Handle, tip: Vec2) -> Option<(Shape, crate::model::Entity)> {
+        let e = doc.drawing().entities.get(&h)?.clone();
+        let Shape::Dimension { kind: DimKind::MLeader { lines, landing }, text, style, .. } = &e.shape else {
+            return None;
+        };
+        let mut lines = lines.clone();
+        lines.push(vec![tip]);
+        let mut s = Shape::Dimension {
+            kind: DimKind::MLeader { lines, landing: *landing },
+            text: text.clone(),
+            text_pos: None,
+            style: style.clone(),
+            cache: vec![],
+        };
+        doc.drawing().resolve(&mut s);
+        Some((s, e))
+    }
+}
+
+impl Default for MLeaderAddCmd {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Command for MLeaderAddCmd {
+    fn start(&mut self, _cx: &mut Ctx) -> Step {
+        Step::Next(Prompt::entity("Select a multileader"))
+    }
+
+    fn input(&mut self, input: Input, cx: &mut Ctx) -> Step {
+        match (self.target, input) {
+            (None, Input::Entity { handle, .. }) => {
+                if matches!(
+                    cx.doc.drawing().entities.get(&handle).map(|e| &e.shape),
+                    Some(Shape::Dimension { kind: DimKind::MLeader { .. }, .. })
+                ) {
+                    self.target = Some(handle);
+                } else {
+                    cx.message("Select a multileader (MLEADER).");
+                    return Step::Next(Prompt::entity("Select a multileader"));
+                }
+            }
+            (Some(h), Input::Point(p)) => {
+                if let Some((s, e)) = Self::with_line(cx.doc, h, p) {
+                    cx.doc.replace_entity(h, crate::model::Entity { shape: s, ..e });
+                }
+            }
+            (_, Input::Enter) => return Step::Done,
+            _ => {}
+        }
+        Step::Next(Prompt::point("Specify leader arrowhead location"))
+    }
+
+    fn preview(&self, cursor: Vec2, doc: &Document) -> Vec<Shape> {
+        self.target.and_then(|h| Self::with_line(doc, h, cursor)).map(|(s, _)| s).into_iter().collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::command::Processor;
@@ -814,5 +949,37 @@ mod tests {
         }
         let Some((DimKind::Linear { a, b, line, .. }, text)) = dims(&doc).pop() else { panic!() };
         assert_eq!((a.x, b.x, line.y, text.as_str()), (40., 50., -12.5, "10.00"));
+    }
+
+    #[test]
+    fn multileader_with_added_lines() {
+        use crate::dim::DimKind;
+        let mut doc = Document::default();
+        let mut p = Processor::default();
+        for t in ["mld", "0,0", "10,10", "BOLT M8", ""] {
+            p.submit_text(t, &mut doc, None);
+        }
+        let (&h, e) = doc.drawing().entities.iter().next().unwrap();
+        let Shape::Dimension { kind: DimKind::MLeader { lines, landing }, text, cache, .. } = &e.shape else {
+            panic!()
+        };
+        assert_eq!((lines.len(), *landing, text.as_deref()), (1, v2(10., 10.), Some("BOLT M8")));
+        assert_eq!(cache.iter().filter(|c| matches!(c, Shape::Hatch { .. })).count(), 1, "one arrowhead");
+        // Two more arrows.
+        p.run("MLEADERADD", &mut doc);
+        p.submit_entity(h, v2(10., 10.), &mut doc);
+        for t in ["0,20", "5,25", ""] {
+            p.submit_text(t, &mut doc, None);
+        }
+        let Shape::Dimension { kind: DimKind::MLeader { lines, .. }, cache, .. } = &doc.drawing().entities[&h].shape
+        else {
+            panic!()
+        };
+        assert_eq!(lines.len(), 3);
+        assert_eq!(cache.iter().filter(|c| matches!(c, Shape::Hatch { .. })).count(), 3);
+        // DXF: three LEADERs, one note.
+        let text = crate::dxf::write_dxf(doc.drawing());
+        assert_eq!(text.matches("\nLEADER\n").count(), 3);
+        assert_eq!(text.matches("\nMTEXT\n").count(), 1);
     }
 }

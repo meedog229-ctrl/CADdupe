@@ -38,6 +38,7 @@ Type a command or its alias at the command line and press Enter or Space. Enter 
 | `DIMRADIUS (DRA), DIMDIAMETER (DDI)` | Radius / diameter of an arc or circle |
 | `DIMORDINATE (DOR)` | X or Y coordinate of a feature on a leader (Xdatum/Ydatum) |
 | `DIMBASELINE (DBA), DIMCONTINUE (DCO)` | Chain dimensions from the last one: stacked by DIMDLI, or end to end |
+| `MLEADER (MLD)` | Multileader: arrowhead, landing, then the note; MLEADERADD (MLA) adds arrowheads |
 | `QLEADER (LE)` | Leader: arrow point, more points, Enter, then the note line by line |
 | `DIMSTYLE (D)` | Make a style current or create one; DIMSCALE, DIMASZ, DIMTXT, DIMDEC… |
 | `BLOCK (B)` | Define a block from objects (they become a reference) |
@@ -113,6 +114,8 @@ Type a command or its alias at the command line and press Enter or Space. Enter 
 | `M` | `MOVE` |
 | `MA` | `MATCHPROP` |
 | `MI` | `MIRROR` |
+| `MLA` | `MLEADERADD` |
+| `MLD` | `MLEADER` |
 | `MT` | `MTEXT` |
 | `MV` | `MVIEW` |
 | `O` | `OFFSET` |

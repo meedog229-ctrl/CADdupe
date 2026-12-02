@@ -381,6 +381,13 @@ The updates are recorded in the same transaction, so one undo reverts the edit a
 
 Each new dimension becomes the base for the next.
 
+**Multileaders.** `DimKind::MLeader { lines, landing }` holds several leader lines, each from its arrow tip, meeting at one landing. From the landing a dogleg two arrow-lengths long runs away from the first tip, and the note (MTEXT) sits beyond it with its first line centred on the dogleg. `MLEADERADD` appends lines. In DXF each line is a LEADER, and the first one carries the note.
+
+**BREAK, JOIN, LENGTHEN.** All three use the path parameters from TRIM:
+- **BREAK** keeps the parts outside the two points. On a closed curve it keeps the part from the second point round to the first.
+- **JOIN** handles three cases: collinear lines become their spanning line; arcs on one circle become the arc that leaves out the largest gap, or the full circle when there is none; anything else is chained end to end into a polyline, which is closed when its ends meet.
+- **LENGTHEN** moves the end nearest the pick: lines along their direction, arcs by the change in angle (delta ÷ r), and polylines through their end segment (moved for a straight one, re-bulged for an arc).
+
 **MATCHPROP.** Copies layer, color, linetype, linetype scale and lineweight from a source object to the selected objects. Between objects of the same kind it also copies the text style (text and MTEXT), the dimension style, and the hatch pattern, scale and angle.
 
 ## Leaders (implemented)
@@ -424,7 +431,7 @@ GPU batching (wgpu) would only pay off well past 100k entities: tessellation is 
 - Polylines have one constant width (no per-segment start/end widths); wide polylines are drawn as filled bands with mitered joins.
 - MTEXT inline colors (`\C`, `\c`), tracking (`\T`), paragraph indents/tabs (`\p`) and per-paragraph alignment (`\A`) are kept but not displayed; columns aren't supported.
 - Hatch associativity is kept in `.lwk` files; DXF export writes hatches as non-associative. A copy of a hatch made with COPY isn't associative. Fit-point-only spline edges in imported hatches are interpolated by us and may differ slightly from the source program's curve.
-- Dimensions are not associative; multileaders (MLEADER) aren't supported yet. Ordinate dimensions measure from the world origin (there is no UCS). Leaders are straight (no spline path) and always have an arrowhead. Imported dimensions are redrawn with our style rules, so their look may differ while the measurement is the same.
+- Dimensions are not associative. Multileaders are written to DXF as LEADER entities sharing one MTEXT (AutoCAD's MULTILEADER entities in files we read are skipped). Ordinate dimensions measure from the world origin (there is no UCS). Leaders are straight (no spline path) and always have an arrowhead. Imported dimensions are redrawn with our style rules, so their look may differ while the measurement is the same.
 - Layouts: viewports are rectangular (no clipping boundaries of other shapes); multi-page plots, and plot styles are color-dependent only (no named plot styles).
 - The searchable text layer in PDFs is limited to the Windows-1252 character set (the visible glyphs are not).
 - EXPLODE works one level at a time. Block definitions aren't part of undo (references are).
