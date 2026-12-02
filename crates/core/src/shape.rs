@@ -161,6 +161,9 @@ pub enum Shape {
         view_center: Vec2,
         /// Paper units per model unit.
         scale: f64,
+        /// Layers frozen in this viewport only (VP Freeze).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        frozen: Vec<crate::model::Handle>,
     },
     /// Attribute definition (inside blocks). `text` is a `Text` whose value is the default.
     AttDef {
@@ -701,7 +704,7 @@ impl Shape {
                 points.iter().all(fin) && points.windows(2).any(|w| w[0] != w[1])
             }
             Shape::Dimension { kind, .. } => kind.points().iter().all(fin) && kind.measure() > 0.0,
-            Shape::Viewport { center, width, height, view_center, scale } => {
+            Shape::Viewport { center, width, height, view_center, scale, .. } => {
                 fin(center) && fin(view_center) && *width > 0.0 && *height > 0.0 && *scale > 0.0 && scale.is_finite()
             }
             Shape::Hatch { loops, scale, .. } => {

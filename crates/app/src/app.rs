@@ -385,7 +385,7 @@ impl LineWorkApp {
             .map(|(h, e)| (*h, e.shape.clone()))
             .collect();
         for (h, s) in vps {
-            let Shape::Viewport { center, width, height, view_center, scale } = s else { continue };
+            let Shape::Viewport { center, width, height, view_center, scale, .. } = s else { continue };
             let r = linework_core::layout::viewport_rect(center, width, height);
             let vr = Rect::from_two_pos(self.view.to_screen(r.min, rect), self.view.to_screen(r.max, rect));
             let clip = vr.intersect(rect);
@@ -1026,7 +1026,8 @@ impl LineWorkApp {
     /// The viewport's model ↔ screen mapping as a View over the canvas (MSPACE): screen =
     /// viewport center + (model − view center) · paper scale · viewport scale.
     fn viewport_view(&self, paper: View, rect: Rect, vp: Handle) -> Option<(View, Rect)> {
-        let Shape::Viewport { center, width, height, view_center, scale } = self.doc.drawing().entities.get(&vp)?.shape
+        let Shape::Viewport { center, width, height, view_center, scale, .. } =
+            self.doc.drawing().entities.get(&vp)?.shape
         else {
             return None;
         };
@@ -1042,13 +1043,13 @@ impl LineWorkApp {
     /// Write a zoomed/panned MSPACE view back to the viewport (its view center and scale).
     fn store_viewport_view(&mut self, paper: View, rect: Rect, vp: Handle, mv: View) {
         let Some(e) = self.doc.drawing().entities.get(&vp).cloned() else { return };
-        let Shape::Viewport { center, width, height, .. } = e.shape else { return };
+        let Shape::Viewport { center, width, height, frozen, .. } = e.shape.clone() else { return };
         let r = linework_core::layout::viewport_rect(center, width, height);
         let vr = Rect::from_two_pos(paper.to_screen(r.min, rect), paper.to_screen(r.max, rect));
         let c = rect.center();
         let view_center = mv.center
             + linework_core::v2(((vr.center().x - c.x) as f64) / mv.scale, -((vr.center().y - c.y) as f64) / mv.scale);
-        let shape = Shape::Viewport { center, width, height, view_center, scale: mv.scale / paper.scale };
+        let shape = Shape::Viewport { center, width, height, view_center, scale: mv.scale / paper.scale, frozen };
         self.doc.replace_entity(vp, Entity { shape, ..e });
     }
 
@@ -1137,6 +1138,7 @@ impl LineWorkApp {
                         self.views.insert(layout, paper_view);
                         self.mspace = Some((layout, vp));
                         self.doc.set_active_space(0);
+                        self.doc.active_viewport = Some(vp);
                         self.log("Model space through the viewport (double-click outside it to return)");
                         return;
                     }
@@ -1437,6 +1439,13 @@ impl LineWorkApp {
             Some(v) => self.vp_tess.entry(v).or_default(),
         };
         let d = self.doc.drawing();
+        // Through a viewport, layers frozen in it (VPLAYER) are skipped.
+        let vp_frozen: Vec<Handle> = vp
+            .and_then(|v| match &d.entities.get(&v)?.shape {
+                Shape::Viewport { frozen, .. } => Some(frozen.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
         let vis = view.visible(rect);
         let mut handles: Vec<Handle> = self.doc.index().query(vis).collect();
         handles.sort_unstable(); // creation order = draw order
@@ -1444,7 +1453,7 @@ impl LineWorkApp {
         handles.sort_by_key(|h| !matches!(d.entities.get(h).map(|e| &e.shape), Some(Shape::Hatch { .. })));
         for h in handles {
             let Some(e) = d.entities.get(&h) else { continue };
-            if e.space != space || !d.is_visible(e) || !e.shape.touches_rect(&vis) {
+            if e.space != space || !d.is_visible(e) || vp_frozen.contains(&e.layer) || !e.shape.touches_rect(&vis) {
                 continue; // e.g. a huge circle that surrounds the whole view
             }
             let color = ink(d.effective_color(e), light);
@@ -1593,10 +1602,20 @@ impl LineWorkApp {
         let mut delete = None;
         let mut renames = vec![];
         let mut updates = vec![];
+        // In MSPACE, a "VP Freeze" column freezes layers in the active viewport only.
+        let vp_frozen: Option<(Handle, Vec<Handle>)> =
+            self.mspace.and_then(|(_, vp)| match &self.doc.drawing().entities.get(&vp)?.shape {
+                Shape::Viewport { frozen, .. } => Some((vp, frozen.clone())),
+                _ => None,
+            });
+        let mut vp_toggle: Option<Handle> = None;
 
         egui::Grid::new("layers").striped(true).spacing([10.0, 4.0]).show(ui, |ui| {
             for h in ["Cur", "Name", "On", "Freeze", "Lock", "Plot", "Color", "Linetype", "Lineweight", ""] {
                 ui.strong(h);
+                if h == "Freeze" && vp_frozen.is_some() {
+                    ui.strong("VP Freeze");
+                }
             }
             ui.end_row();
             for (h, layer) in rows {
@@ -1616,6 +1635,12 @@ impl LineWorkApp {
                 ui.checkbox(&mut l.on, "");
                 ui.add_enabled(h != current, egui::Checkbox::without_text(&mut l.frozen))
                     .on_disabled_hover_text("The current layer cannot be frozen");
+                if let Some((_, frozen)) = &vp_frozen {
+                    let mut f = frozen.contains(&h);
+                    if ui.checkbox(&mut f, "").on_hover_text("Frozen in this viewport only").changed() {
+                        vp_toggle = Some(h);
+                    }
+                }
                 ui.checkbox(&mut l.locked, "");
                 ui.checkbox(&mut l.plot, "");
                 ui.horizontal(|ui| {
@@ -1649,6 +1674,19 @@ impl LineWorkApp {
 
         for (h, l) in updates {
             self.doc.set_layer(h, l);
+        }
+        if let (Some(layer), Some((vp, _))) = (vp_toggle, &vp_frozen) {
+            if let Some(mut e) = self.doc.drawing().entities.get(vp).cloned() {
+                if let Shape::Viewport { frozen, .. } = &mut e.shape {
+                    match frozen.iter().position(|f| *f == layer) {
+                        Some(i) => {
+                            frozen.remove(i);
+                        }
+                        None => frozen.push(layer),
+                    }
+                }
+                self.doc.replace_entity(*vp, e);
+            }
         }
         for (h, name) in renames {
             let name = name.trim().to_string();
@@ -1915,6 +1953,7 @@ impl eframe::App for LineWorkApp {
         egui::Panel::bottom("cmdline").resizable(false).show(ui, |ui| self.command_line(ui));
         egui::Panel::bottom("tabs").resizable(false).show(ui, |ui| self.tabs_bar(ui));
         self.sync_space();
+        self.doc.active_viewport = self.mspace.map(|m| m.1);
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| self.canvas(ui));
 
         self.layer_window(&ctx);

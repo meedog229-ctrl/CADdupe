@@ -234,6 +234,8 @@ pub fn read_dxf(bytes: &[u8]) -> Result<(Drawing, DxfReport), DxfError> {
     let mut layout_objs: Vec<(i64, String, (f64, f64), String)> = vec![];
     let mut record_names: HashMap<String, String> = HashMap::new();
     let mut paper_blocks: HashMap<String, Vec<Entity>> = HashMap::new();
+    // Layer handles in the file → ours (viewports name their frozen layers by handle).
+    let mut layer_by_src: HashMap<Handle, Handle> = HashMap::new();
 
     for r in &records {
         match r.kind {
@@ -269,7 +271,14 @@ pub fn read_dxf(bytes: &[u8]) -> Result<(Drawing, DxfReport), DxfError> {
             _ => {}
         }
         match section {
-            "TABLES" if r.kind == "LAYER" => read_layer(r, &mut d)?,
+            "TABLES" if r.kind == "LAYER" => {
+                read_layer(r, &mut d)?;
+                if let (Some(src), Some(name)) = (r.str(5), r.str(2)) {
+                    if let (Ok(src), Some(ours)) = (Handle::from_str_radix(src.trim(), 16), d.layer_by_name(name)) {
+                        layer_by_src.insert(src, ours);
+                    }
+                }
+            }
             "TABLES" if r.kind == "BLOCK_RECORD" => {
                 if let (Some(h), Some(n)) = (r.str(5), r.str(2)) {
                     record_names.insert(h.to_ascii_uppercase(), n.to_ascii_uppercase());
@@ -487,6 +496,11 @@ pub fn read_dxf(bytes: &[u8]) -> Result<(Drawing, DxfReport), DxfError> {
         }
     }
     rep.entities_read += read_layouts(&mut d, layout_objs, &record_names, paper_blocks);
+    for e in d.entities.values_mut() {
+        if let Shape::Viewport { frozen, .. } = &mut e.shape {
+            *frozen = frozen.iter().filter_map(|h| layer_by_src.get(h).copied()).collect();
+        }
+    }
     for (lh, note) in leader_notes {
         let Some(mh) = mtext_by_src.get(&note) else { continue };
         let Some(Shape::MText { contents, .. }) = d.entities.get(mh).map(|e| e.shape.clone()) else { continue };
@@ -784,6 +798,13 @@ fn read_entity(r: &Record, d: &mut Drawing, rep: &mut DxfReport) -> Result<Optio
                 height,
                 view_center: r.point(12)?,
                 scale: if view_h > 0.0 { height / view_h } else { 1.0 },
+                // Frozen layers by their handles in the file (mapped to ours after reading).
+                frozen: r
+                    .pairs
+                    .iter()
+                    .filter(|p| p.code == 341)
+                    .filter_map(|p| Handle::from_str_radix(p.value.trim(), 16).ok())
+                    .collect(),
             }
         }
         "SOLID" | "TRACE" => {
@@ -1904,7 +1925,7 @@ fn write_entity(w: &mut W, h: Handle, owner: Handle, layer: &str, e: &Entity) {
                 DimKind::Leader { .. } => {}
             }
         }
-        Shape::Viewport { center, width, height, view_center, scale } => {
+        Shape::Viewport { center, width, height, view_center, scale, frozen } => {
             w.pair(100, "AcDbViewport");
             w.point(10, *center);
             w.real(40, *width);
@@ -1933,6 +1954,9 @@ fn write_entity(w: &mut W, h: Handle, owner: Handle, layer: &str, e: &Entity) {
             w.pair(281, 0);
             w.pair(71, 1);
             w.pair(74, 0);
+            for l in frozen {
+                w.hex(341, *l); // layers frozen in this viewport
+            }
         }
         Shape::Hatch { loops, solid, pattern, angle, scale, lines, .. } => {
             w.pair(100, "AcDbHatch");

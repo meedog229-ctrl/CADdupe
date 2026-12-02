@@ -232,6 +232,7 @@ pub fn sample_drawing() -> Drawing {
         height: 120.,
         view_center: v2(15., 5.),
         scale: 2.5,
+        frozen: vec![],
     });
     // A second, portrait A4 layout with its own border and viewport.
     let l2 = doc.add_layout("Details");
@@ -244,6 +245,7 @@ pub fn sample_drawing() -> Drawing {
         height: 150.,
         view_center: v2(50., 50.),
         scale: 5.0,
+        frozen: vec![],
     });
     doc.active_space = 0;
     doc.set_current_layer(w);

@@ -146,12 +146,13 @@ impl Shape {
                 }
             }
             // Viewports stay axis-aligned: move and scale the frame, keep the model view.
-            Shape::Viewport { center, width, height, view_center, scale } => Shape::Viewport {
+            Shape::Viewport { center, width, height, view_center, scale, frozen } => Shape::Viewport {
                 center: m.apply(*center),
                 width: width * s,
                 height: height * s,
                 view_center: *view_center,
                 scale: scale * s,
+                frozen: frozen.clone(),
             },
             Shape::Dimension { kind, text, text_pos, style, cache } => {
                 let mut kind = kind.clone();
@@ -388,7 +389,7 @@ impl Shape {
                 }
             }
             Shape::Point { .. } => Shape::Point { p },
-            Shape::Viewport { width, height, view_center, scale, .. } => {
+            Shape::Viewport { width, height, view_center, scale, frozen, .. } => {
                 if i == 4 {
                     moved(self)
                 } else {
@@ -402,6 +403,7 @@ impl Shape {
                         height: h,
                         view_center: *view_center,
                         scale: *scale,
+                        frozen: frozen.clone(),
                     }
                 }
             }

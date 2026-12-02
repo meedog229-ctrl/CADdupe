@@ -28,6 +28,7 @@ Type a command or its alias at the command line and press Enter or Space. Enter 
 | `HATCH (H)` | Pick internal points or select closed objects; Pattern/sCale/Angle |
 | `LAYOUT (LO)` | New/Rename/Delete/Set layouts; Paper size and orientation |
 | `MVIEW (MV)` | Viewport on a layout (two corners or Fit) |
+| `VPLAYER` | Freeze or thaw layers in the current, a picked, or all viewports only |
 | `VPSCALE, VPCENTER` | Viewport scale (1:50…) / recenter by picking inside it |
 | `PLOT` | Model space (paper, orientation, scale or Fit) or the current layout to PDF/SVG |
 | `DIMLINEAR (DLI)` | Horizontal/vertical (automatic) or rotated linear dimension |

@@ -209,6 +209,7 @@ impl MViewCmd {
             height: h,
             view_center: ext.center(),
             scale: fit_scale(ext, w * 0.95, h * 0.95),
+            frozen: vec![],
         }
     }
 }
@@ -505,5 +506,217 @@ mod tests {
         assert!(s.contains("width=\"420mm\""));
         assert!(p.log.iter().any(|l| l.contains("1:1")), "{:?}", p.log);
         let _ = (std::fs::remove_file(pdf), std::fs::remove_file(svg));
+    }
+}
+
+// ------------------------------------------------------------------- VPLAYER
+
+/// VPLAYER: freeze or thaw layers in viewports only. Layer names are comma-separated and
+/// may use `*` and `?` wildcards; the viewports are the current one (MSPACE), all on this
+/// layout, or one picked.
+pub struct VpLayerCmd {
+    state: VpState,
+    freeze: bool,
+    names: String,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum VpState {
+    Option,
+    Names,
+    Which,
+    Pick,
+}
+
+impl VpLayerCmd {
+    pub fn new() -> VpLayerCmd {
+        VpLayerCmd { state: VpState::Option, freeze: true, names: String::new() }
+    }
+
+    fn prompt(&self, doc: &Document) -> Step {
+        Step::Next(match self.state {
+            VpState::Option => Prompt::point("Enter an option").keywords(&["Freeze", "Thaw"]).default_value("Freeze"),
+            VpState::Names => Prompt::text(format!(
+                "Enter layer name(s) to {} (comma-separated, wildcards * ?)",
+                if self.freeze { "freeze" } else { "thaw" }
+            )),
+            VpState::Which => {
+                let p = Prompt::point("Apply to viewports").keywords(&["All", "Current", "Select"]);
+                if doc.active_viewport.is_some() {
+                    p.default_value("Current")
+                } else {
+                    p.default_value("Select")
+                }
+            }
+            VpState::Pick => Prompt::entity("Select a viewport"),
+        })
+    }
+
+    fn apply(&self, cx: &mut Ctx, vps: Vec<Handle>) -> Step {
+        let d = cx.doc.drawing();
+        let layers: Vec<Handle> = d
+            .layers
+            .iter()
+            .filter(|(_, l)| self.names.split(',').any(|n| wildcard(n.trim(), &l.name)))
+            .map(|(h, _)| *h)
+            .collect();
+        if layers.is_empty() {
+            cx.message("No matching layers.");
+            return Step::Done;
+        }
+        let mut n = 0;
+        for vp in vps {
+            let Some(mut e) = cx.doc.drawing().entities.get(&vp).cloned() else { continue };
+            let Shape::Viewport { frozen, .. } = &mut e.shape else { continue };
+            for l in &layers {
+                match (self.freeze, frozen.iter().position(|f| f == l)) {
+                    (true, None) => frozen.push(*l),
+                    (false, Some(i)) => {
+                        frozen.remove(i);
+                    }
+                    _ => {}
+                }
+            }
+            cx.doc.replace_entity(vp, e);
+            n += 1;
+        }
+        cx.message(format!(
+            "{} layer(s) {} in {n} viewport(s).",
+            layers.len(),
+            if self.freeze { "frozen" } else { "thawed" }
+        ));
+        Step::Done
+    }
+}
+
+impl Default for VpLayerCmd {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Case-insensitive match with `*` (any run) and `?` (any one character).
+pub fn wildcard(pattern: &str, name: &str) -> bool {
+    fn go(p: &[char], n: &[char]) -> bool {
+        match (p.first(), n.first()) {
+            (None, None) => true,
+            (Some('*'), _) => go(&p[1..], n) || (!n.is_empty() && go(p, &n[1..])),
+            (Some('?'), Some(_)) => go(&p[1..], &n[1..]),
+            (Some(a), Some(b)) if a.eq_ignore_ascii_case(b) => go(&p[1..], &n[1..]),
+            _ => false,
+        }
+    }
+    let (p, n): (Vec<char>, Vec<char>) = (pattern.chars().collect(), name.chars().collect());
+    go(&p, &n)
+}
+
+impl Command for VpLayerCmd {
+    fn start(&mut self, cx: &mut Ctx) -> Step {
+        self.prompt(cx.doc)
+    }
+
+    fn input(&mut self, input: Input, cx: &mut Ctx) -> Step {
+        match (self.state, input) {
+            (VpState::Option, Input::Keyword(k)) => {
+                self.freeze = k == "Freeze";
+                self.state = VpState::Names;
+            }
+            (VpState::Option, Input::Enter) => self.state = VpState::Names,
+            (VpState::Names, Input::Text(t)) if !t.trim().is_empty() => {
+                self.names = t.trim().to_string();
+                self.state = VpState::Which;
+            }
+            (VpState::Names, _) => return Step::Done,
+            (VpState::Which, input) => {
+                let current = cx.doc.active_viewport;
+                let which = match input {
+                    Input::Keyword(k) => k,
+                    _ if current.is_some() => "Current",
+                    _ => "Select",
+                };
+                match which {
+                    "Current" => match current {
+                        Some(vp) => return self.apply(cx, vec![vp]),
+                        None => cx.message("No current viewport: double-click inside one, or use Select or All."),
+                    },
+                    "All" => {
+                        let space = cx
+                            .doc
+                            .drawing()
+                            .entities
+                            .get(&current.unwrap_or(0))
+                            .map_or(cx.doc.active_space, |e| e.space);
+                        let vps: Vec<Handle> = cx
+                            .doc
+                            .drawing()
+                            .entities
+                            .iter()
+                            .filter(|(_, e)| e.space == space && matches!(e.shape, Shape::Viewport { .. }))
+                            .map(|(h, _)| *h)
+                            .collect();
+                        return self.apply(cx, vps);
+                    }
+                    _ => self.state = VpState::Pick,
+                }
+            }
+            (VpState::Pick, Input::Entity { handle, .. }) => {
+                if matches!(cx.doc.drawing().entities.get(&handle).map(|e| &e.shape), Some(Shape::Viewport { .. })) {
+                    return self.apply(cx, vec![handle]);
+                }
+                cx.message("That is not a viewport.");
+            }
+            (VpState::Pick, Input::Enter) => return Step::Done,
+            _ => cx.message("Invalid input."),
+        }
+        self.prompt(cx.doc)
+    }
+}
+
+#[cfg(test)]
+mod vplayer_tests {
+    use crate::command::Processor;
+    use crate::model::Shape;
+
+    #[test]
+    fn freeze_and_thaw_in_viewports() {
+        let mut doc = crate::document::Document::new(crate::testutil::sample_drawing());
+        let walls = doc.drawing().layer_by_name("Walls").unwrap();
+        let vps: Vec<_> = doc
+            .drawing()
+            .entities
+            .iter()
+            .filter(|(_, e)| matches!(e.shape, Shape::Viewport { .. }))
+            .map(|(h, _)| *h)
+            .collect();
+        assert_eq!(vps.len(), 2);
+        let frozen = |doc: &crate::document::Document, h| match &doc.drawing().entities[&h].shape {
+            Shape::Viewport { frozen, .. } => frozen.clone(),
+            _ => unreachable!(),
+        };
+        // Current viewport (as the app sets it in MSPACE), wildcard name.
+        doc.active_viewport = Some(vps[0]);
+        let mut p = Processor::default();
+        for t in ["vplayer", "f", "wa*", "c"] {
+            p.submit_text(t, &mut doc, None);
+        }
+        assert_eq!(frozen(&doc, vps[0]), vec![walls]);
+        assert!(frozen(&doc, vps[1]).is_empty(), "other viewports unaffected");
+        // The plot of layout 1 leaves out the frozen layer inside that viewport.
+        let job = crate::plot::plot_layout(doc.drawing(), 1, crate::plot::PlotOptions { monochrome: false }).unwrap();
+        let red = job.items.iter().any(|i| matches!(i, crate::plot::Item::Path { rgb, .. } if *rgb == [255, 0, 0]));
+        assert!(!red, "Walls (red) is frozen in the only viewport of layout 1");
+        // Round trip through DXF keeps the list (layer handles remapped).
+        let (back, _) = crate::dxf::read_dxf(crate::dxf::write_dxf(doc.drawing()).as_bytes()).unwrap();
+        let bw = back.layer_by_name("Walls").unwrap();
+        assert!(back
+            .entities
+            .values()
+            .any(|e| matches!(&e.shape, Shape::Viewport { frozen, .. } if frozen == &vec![bw])));
+        // Thaw it again.
+        for t in ["vplayer", "t", "Walls", "c"] {
+            p.submit_text(t, &mut doc, None);
+        }
+        assert!(frozen(&doc, vps[0]).is_empty());
+        assert!(super::wildcard("w?ll*", "Walls") && !super::wildcard("x*", "Walls"));
     }
 }

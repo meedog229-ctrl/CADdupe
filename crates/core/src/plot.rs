@@ -72,6 +72,8 @@ struct Emitter<'a> {
     k: f64,
     opts: PlotOptions,
     out: Vec<Item>,
+    /// Layers frozen in the viewport being plotted.
+    frozen: Vec<crate::model::Handle>,
 }
 
 impl Emitter<'_> {
@@ -215,7 +217,12 @@ impl Emitter<'_> {
         let mut ents: Vec<&Entity> = d
             .entities
             .values()
-            .filter(|e| e.space == space && d.is_visible(e) && d.entity_layer(e).is_none_or(|l| l.plot))
+            .filter(|e| {
+                e.space == space
+                    && d.is_visible(e)
+                    && d.entity_layer(e).is_none_or(|l| l.plot)
+                    && !self.frozen.contains(&e.layer)
+            })
             .collect();
         ents.sort_by_key(|e| !matches!(e.shape, Shape::Hatch { .. }));
         for e in ents {
@@ -251,7 +258,7 @@ pub fn plot_model(d: &Drawing, area: Aabb, paper: (f64, f64), scale: Option<f64>
     let (pw, ph) = (paper.0 - 2.0 * margin, paper.1 - 2.0 * margin);
     let k = scale.unwrap_or_else(|| fit_scale(area, pw, ph));
     let m = viewport_matrix(v2(paper.0 / 2.0, paper.1 / 2.0), area.center(), k);
-    let mut em = Emitter { d, m, k, opts, out: vec![] };
+    let mut em = Emitter { d, m, k, opts, out: vec![], frozen: vec![] };
     em.out.push(Item::ClipBegin(Aabb::from_points(v2(margin, margin), v2(paper.0 - margin, paper.1 - margin))));
     em.space(crate::layout::MODEL);
     em.out.push(Item::ClipEnd);
@@ -261,14 +268,16 @@ pub fn plot_model(d: &Drawing, area: Aabb, paper: (f64, f64), scale: Option<f64>
 /// Plot a layout at 1:1: its paper-space objects plus model space through each viewport.
 pub fn plot_layout(d: &Drawing, layout_id: u32, opts: PlotOptions) -> Option<PlotJob> {
     let l = d.layouts.iter().find(|l| l.id == layout_id)?;
-    let mut em = Emitter { d, m: Affine2::IDENTITY, k: 1.0, opts, out: vec![] };
+    let mut em = Emitter { d, m: Affine2::IDENTITY, k: 1.0, opts, out: vec![], frozen: vec![] };
     for e in d.entities.values().filter(|e| e.space == layout_id && d.is_visible(e)) {
-        if let Shape::Viewport { center, width, height, view_center, scale } = e.shape {
-            em.m = viewport_matrix(center, view_center, scale);
-            em.k = scale;
-            em.out.push(Item::ClipBegin(viewport_rect(center, width, height)));
+        if let Shape::Viewport { center, width, height, view_center, scale, frozen } = &e.shape {
+            em.m = viewport_matrix(*center, *view_center, *scale);
+            em.k = *scale;
+            em.frozen = frozen.clone();
+            em.out.push(Item::ClipBegin(viewport_rect(*center, *width, *height)));
             em.space(crate::layout::MODEL);
             em.out.push(Item::ClipEnd);
+            em.frozen.clear();
         }
     }
     em.m = Affine2::IDENTITY;
@@ -546,6 +555,7 @@ mod tests {
             height: 200.,
             view_center: v2(50., 25.),
             scale: 2.0,
+            frozen: vec![],
         });
         doc.drawing().clone()
     }
