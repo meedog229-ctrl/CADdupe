@@ -229,6 +229,11 @@ pub fn read_dxf(bytes: &[u8]) -> Result<(Drawing, DxfReport), DxfError> {
     let mut mtext_by_src: HashMap<String, Handle> = HashMap::new();
     let mut leader_notes: Vec<(Handle, String)> = vec![];
     let mut best_layout_tab = i64::MAX;
+    // Layouts: LAYOUT objects (tab, name, paper mm, block record handle), block record
+    // names by handle, and the objects of non-active paper spaces by block name.
+    let mut layout_objs: Vec<(i64, String, (f64, f64), String)> = vec![];
+    let mut record_names: HashMap<String, String> = HashMap::new();
+    let mut paper_blocks: HashMap<String, Vec<Entity>> = HashMap::new();
 
     for r in &records {
         match r.kind {
@@ -265,19 +270,28 @@ pub fn read_dxf(bytes: &[u8]) -> Result<(Drawing, DxfReport), DxfError> {
         }
         match section {
             "TABLES" if r.kind == "LAYER" => read_layer(r, &mut d)?,
+            "TABLES" if r.kind == "BLOCK_RECORD" => {
+                if let (Some(h), Some(n)) = (r.str(5), r.str(2)) {
+                    record_names.insert(h.to_ascii_uppercase(), n.to_ascii_uppercase());
+                }
+            }
             "OBJECTS" if r.kind == "LAYOUT" => {
                 // The first paper layout (by tab order) names layout 1 and gives its sheet.
                 let name = r.pairs.iter().rfind(|p| p.code == 1).map(|p| p.value).unwrap_or("");
                 let tab = r.int(71)?.unwrap_or(0);
+                let (mut w, mut h) = (r.f64(44)?.unwrap_or(0.0), r.f64(45)?.unwrap_or(0.0));
+                if r.int(72)? == Some(0) {
+                    (w, h) = (w * 25.4, h * 25.4); // inches
+                }
+                if matches!(r.int(73)?, Some(1 | 3)) {
+                    (w, h) = (h, w); // plotted rotated
+                }
+                if !name.eq_ignore_ascii_case("Model") && !name.is_empty() {
+                    let rec = r.pairs.iter().rfind(|p| p.code == 330).map(|p| p.value.to_ascii_uppercase());
+                    layout_objs.push((tab, name.to_string(), (w, h), rec.unwrap_or_default()));
+                }
                 if !name.eq_ignore_ascii_case("Model") && !name.is_empty() && tab < best_layout_tab {
                     best_layout_tab = tab;
-                    let (mut w, mut h) = (r.f64(44)?.unwrap_or(0.0), r.f64(45)?.unwrap_or(0.0));
-                    if r.int(72)? == Some(0) {
-                        (w, h) = (w * 25.4, h * 25.4); // inches
-                    }
-                    if matches!(r.int(73)?, Some(1 | 3)) {
-                        (w, h) = (h, w); // plotted rotated
-                    }
                     let l = &mut d.layouts[0];
                     l.name = name.to_string();
                     if w > 1.0 && h > 1.0 {
@@ -339,16 +353,18 @@ pub fn read_dxf(bytes: &[u8]) -> Result<(Drawing, DxfReport), DxfError> {
                             let up = name.to_ascii_uppercase();
                             // Layout blocks hold paper space; *D blocks are dimension graphics we
                             // regenerate from the DIMENSION entities.
-                            block_skip = up.starts_with("*MODEL_SPACE")
-                                || up.starts_with("*PAPER_SPACE")
-                                || up.starts_with("*D");
+                            // *Paper_SpaceN blocks (other layouts) are kept for the layouts pass.
+                            block_skip = up.starts_with("*MODEL_SPACE") || up == "*PAPER_SPACE" || up.starts_with("*D");
                             block = Some(BlockDef { name, base: r.point(10)?, entities: vec![] });
                             continue;
                         }
                         "ENDBLK" => {
                             if let Some(b) = block.take() {
-                                if !block_skip && !b.name.is_empty() {
-                                    d.blocks.insert(b.name.to_ascii_uppercase(), b);
+                                let up = b.name.to_ascii_uppercase();
+                                if !block_skip && up.starts_with("*PAPER_SPACE") {
+                                    paper_blocks.insert(up, b.entities);
+                                } else if !block_skip && !b.name.is_empty() {
+                                    d.blocks.insert(up, b);
                                 }
                             }
                             continue;
@@ -470,6 +486,7 @@ pub fn read_dxf(bytes: &[u8]) -> Result<(Drawing, DxfReport), DxfError> {
             _ => {}
         }
     }
+    rep.entities_read += read_layouts(&mut d, layout_objs, &record_names, paper_blocks);
     for (lh, note) in leader_notes {
         let Some(mh) = mtext_by_src.get(&note) else { continue };
         let Some(Shape::MText { contents, .. }) = d.entities.get(mh).map(|e| e.shape.clone()) else { continue };
@@ -483,6 +500,52 @@ pub fn read_dxf(bytes: &[u8]) -> Result<(Drawing, DxfReport), DxfError> {
         d.set_current_if_unfrozen(h);
     }
     Ok((d, rep))
+}
+
+/// Rebuild the layouts from LAYOUT objects (in tab order): the one whose block record is
+/// *Paper_Space owns the paper-space objects read from ENTITIES; the others get the objects
+/// of their *Paper_SpaceN blocks. Without LAYOUT objects the single default layout stays.
+fn read_layouts(
+    d: &mut Drawing,
+    mut objs: Vec<(i64, String, (f64, f64), String)>,
+    records: &HashMap<String, String>,
+    mut blocks: HashMap<String, Vec<Entity>>,
+) -> usize {
+    if objs.is_empty() {
+        return 0;
+    }
+    objs.sort_by_key(|o| o.0);
+    let first = d.layouts[0].clone();
+    d.layouts.clear();
+    let mut active = None;
+    let mut pending: Vec<(u32, Vec<Entity>)> = vec![];
+    for (i, (_, name, (w, h), rec)) in objs.into_iter().enumerate() {
+        let id = i as u32 + 1;
+        let (width, height) = if w > 1.0 && h > 1.0 { (w, h) } else { (first.width, first.height) };
+        d.layouts.push(crate::layout::Layout { id, name, width, height });
+        match records.get(&rec).map(String::as_str) {
+            Some("*PAPER_SPACE") => active = Some(id),
+            Some(bn) => pending.extend(blocks.remove(bn).map(|ents| (id, ents))),
+            None => {}
+        }
+    }
+    // Paper-space objects from ENTITIES were read into layout 1.
+    let active = active.unwrap_or(1);
+    if active != 1 {
+        for e in d.entities.values_mut().filter(|e| e.space == 1) {
+            e.space = active;
+        }
+    }
+    let mut n = 0;
+    for (id, ents) in pending {
+        for mut e in ents {
+            e.space = id;
+            let h = d.alloc_handle();
+            d.entities.insert(h, e);
+            n += 1;
+        }
+    }
+    n
 }
 
 /// Where entities being read go: model space, the block being defined, or nowhere.
@@ -1168,6 +1231,20 @@ pub fn write_dxf(d: &Drawing) -> String {
     let ps_record = w.handle();
     let root_dict = w.handle();
     let group_dict = w.handle();
+    // Layouts: the first is the active paper space (*Paper_Space, in ENTITIES); each further
+    // one is a *Paper_SpaceN block. Every tab (Model included) gets a LAYOUT object.
+    let layout_dict = w.handle();
+    let model_layout = w.handle();
+    let paper_layouts: Vec<(u32, Handle, Handle, String)> = d
+        .layouts
+        .iter()
+        .enumerate()
+        .map(|(k, l)| {
+            let rec = if k == 0 { ps_record } else { w.handle() };
+            let name = if k == 0 { "*Paper_Space".to_string() } else { format!("*Paper_Space{}", k - 1) };
+            (l.id, rec, w.handle(), name)
+        })
+        .collect();
 
     // Every loaded linetype, plus placeholders for any name referenced but not loaded.
     let mut ltypes: BTreeMap<String, Linetype> =
@@ -1347,10 +1424,19 @@ pub fn write_dxf(d: &Drawing) -> String {
     }
     w.pair(0, "ENDTAB");
 
-    let t = w.table("BLOCK_RECORD", 2 + d.blocks.len() + dim_defs.len());
-    for (h, name) in [(ms_record, "*Model_Space"), (ps_record, "*Paper_Space")] {
-        w.record("BLOCK_RECORD", h, t, "AcDbBlockTableRecord");
+    let extra_paper = paper_layouts.len().saturating_sub(1);
+    let t = w.table("BLOCK_RECORD", 2 + extra_paper + d.blocks.len() + dim_defs.len());
+    w.record("BLOCK_RECORD", ms_record, t, "AcDbBlockTableRecord");
+    w.pair(2, "*Model_Space");
+    w.hex(340, model_layout);
+    if paper_layouts.is_empty() {
+        w.record("BLOCK_RECORD", ps_record, t, "AcDbBlockTableRecord");
+        w.pair(2, "*Paper_Space");
+    }
+    for (_, rec, lay, name) in &paper_layouts {
+        w.record("BLOCK_RECORD", *rec, t, "AcDbBlockTableRecord");
         w.pair(2, name);
+        w.hex(340, *lay);
     }
     let mut block_records = vec![];
     for b in d.blocks.values().chain(dim_defs.iter()) {
@@ -1389,6 +1475,38 @@ pub fn write_dxf(d: &Drawing) -> String {
         if paper {
             w.pair(67, 1);
         }
+        w.pair(8, "0");
+        w.pair(100, "AcDbBlockEnd");
+    }
+    // Further layouts' paper space blocks hold their objects.
+    for (id, rec, _, name) in paper_layouts.iter().skip(1) {
+        let h = w.handle();
+        w.pair(0, "BLOCK");
+        w.hex(5, h);
+        w.hex(330, *rec);
+        w.pair(100, "AcDbEntity");
+        w.pair(67, 1);
+        w.pair(8, "0");
+        w.pair(100, "AcDbBlockBegin");
+        w.pair(2, name);
+        w.pair(70, 0);
+        w.point(10, Vec2::ZERO);
+        w.pair(3, name);
+        w.pair(1, "");
+        let mut vp_id = 1;
+        for (&eh, e) in d.entities.iter().filter(|(_, e)| e.space == *id) {
+            if matches!(e.shape, Shape::Viewport { .. }) {
+                vp_id += 1;
+                w.vp_id = vp_id;
+            }
+            write_entity(&mut w, eh, *rec, layer_name(e.layer), e);
+        }
+        let h = w.handle();
+        w.pair(0, "ENDBLK");
+        w.hex(5, h);
+        w.hex(330, *rec);
+        w.pair(100, "AcDbEntity");
+        w.pair(67, 1);
         w.pair(8, "0");
         w.pair(100, "AcDbBlockEnd");
     }
@@ -1432,8 +1550,8 @@ pub fn write_dxf(d: &Drawing) -> String {
     // ---- ENTITIES
     w.pair(0, "SECTION");
     w.pair(2, "ENTITIES");
-    // R2000 has one active paper space in the ENTITIES section: our first layout goes there.
-    // (Further layouts are kept in the native format only.)
+    // R2000 has one active paper space in the ENTITIES section: our first layout goes there;
+    // the others are in their *Paper_SpaceN blocks above.
     let paper = d.layouts.first().map(|l| l.id);
     let mut vp_id = 1;
     for (&h, e) in &d.entities {
@@ -1459,17 +1577,84 @@ pub fn write_dxf(d: &Drawing) -> String {
     w.pair(281, 1);
     w.pair(3, "ACAD_GROUP");
     w.hex(350, group_dict);
+    w.pair(3, "ACAD_LAYOUT");
+    w.hex(350, layout_dict);
     w.pair(0, "DICTIONARY");
     w.hex(5, group_dict);
     w.hex(330, root_dict);
     w.pair(100, "AcDbDictionary");
     w.pair(281, 1);
+    w.pair(0, "DICTIONARY");
+    w.hex(5, layout_dict);
+    w.hex(330, root_dict);
+    w.pair(100, "AcDbDictionary");
+    w.pair(281, 1);
+    w.pair(3, "Model");
+    w.hex(350, model_layout);
+    for ((_, _, lay, _), l) in paper_layouts.iter().zip(&d.layouts) {
+        w.pair(3, &l.name);
+        w.hex(350, *lay);
+    }
+    write_layout(&mut w, model_layout, layout_dict, "Model", 0, (420.0, 297.0), ms_record);
+    for (k, ((_, rec, lay, _), l)) in paper_layouts.iter().zip(&d.layouts).enumerate() {
+        write_layout(&mut w, *lay, layout_dict, &l.name, k + 1, (l.width, l.height), *rec);
+    }
     w.pair(0, "ENDSEC");
     w.pair(0, "EOF");
 
     let seed = format!("  5\n{:X}\n", w.next);
     w.out.replace_range(seed_pos..seed_pos + "  5\nFFFFFFFF\n".len(), &seed);
     w.out
+}
+
+/// A LAYOUT object: plot settings (paper in millimetres, 1:1, layout plot type) and the
+/// layout's name, tab order and block record.
+fn write_layout(w: &mut W, h: Handle, owner: Handle, name: &str, tab: usize, paper: (f64, f64), record: Handle) {
+    w.pair(0, "LAYOUT");
+    w.hex(5, h);
+    w.pair(102, "{ACAD_REACTORS");
+    w.hex(330, owner);
+    w.pair(102, "}");
+    w.hex(330, owner);
+    w.pair(100, "AcDbPlotSettings");
+    w.pair(1, "");
+    w.pair(2, "none_device");
+    w.pair(4, "");
+    w.pair(6, "");
+    for code in [40, 41, 42, 43] {
+        w.real(code, 0.0);
+    }
+    w.real(44, paper.0);
+    w.real(45, paper.1);
+    for code in [46, 47, 48, 49, 140, 141] {
+        w.real(code, 0.0);
+    }
+    w.real(142, 1.0);
+    w.real(143, 1.0);
+    w.pair(70, 0);
+    w.pair(72, 1); // millimetres
+    w.pair(73, 0); // not rotated
+    w.pair(74, 5); // plot the layout
+    w.pair(7, "");
+    w.pair(75, 16); // 1:1
+    w.real(147, 1.0);
+    w.real(148, 0.0);
+    w.real(149, 0.0);
+    w.pair(100, "AcDbLayout");
+    w.pair(1, name);
+    w.pair(70, 1);
+    w.pair(71, tab);
+    w.point(10, Vec2::ZERO);
+    w.point(11, v2(paper.0, paper.1));
+    w.point(12, Vec2::ZERO);
+    w.point(14, Vec2::ZERO);
+    w.point(15, Vec2::ZERO);
+    w.real(146, 0.0);
+    w.point(13, Vec2::ZERO);
+    w.point(16, v2(1.0, 0.0));
+    w.point(17, v2(0.0, 1.0));
+    w.pair(76, 0);
+    w.hex(330, record);
 }
 
 /// The AcDbText part of TEXT/ATTRIB/ATTDEF; returns the vertical alignment code, which each
@@ -1867,7 +2052,7 @@ mod tests {
         let ents = |d: &Drawing| {
             d.entities
                 .values()
-                .map(|e| (e.shape.clone(), e.color, e.lineweight, d.layers[&e.layer].name.clone()))
+                .map(|e| (e.shape.clone(), e.color, e.lineweight, d.layers[&e.layer].name.clone(), e.space))
                 .collect::<Vec<_>>()
         };
         let (a, b) = (ents(&d), ents(&back));
@@ -1882,6 +2067,7 @@ mod tests {
         assert_eq!(back.linetypes, d.linetypes);
         assert_eq!(back.blocks, d.blocks);
         assert_eq!(back.dimstyles, d.dimstyles);
+        assert_eq!(back.layouts, d.layouts, "every layout, in tab order, with its sheet");
         assert_eq!(back.text_styles.len(), d.text_styles.len());
         for (k, s) in &d.text_styles {
             let b = &back.text_styles[k];

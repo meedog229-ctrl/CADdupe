@@ -280,7 +280,8 @@ The two backends:
 
 **DXF.**
 - Read: paper-space objects (`67 1`) go to layout 1. Its name and sheet come from the first non-Model LAYOUT object (paper size `44/45`, inches when `72 = 0`, swapped when rotated). VIEWPORT entities give center, width, height, view center and view height; id 1, the sheet's own overall viewport, is skipped.
-- Write: the first layout is the R2000 paper space (objects with `67 1`, owned by `*Paper_Space`); viewports are written with ids from 2. Further layouts are kept in the native format only.
+- Write: the first layout is the R2000 active paper space (objects with `67 1` in ENTITIES, owned by `*Paper_Space`). Each further layout is a `*Paper_SpaceN` block record and block holding its objects. An `ACAD_LAYOUT` dictionary has a LAYOUT object per tab, Model included: plot settings with the paper in mm at 1:1, the tab order, and the block record, which links back with code 340. Viewports are numbered from 2 within each layout. ezdxf reads every layout back with 0 audit errors.
+- Read (several layouts): LAYOUT objects are sorted by tab order. The one whose block record is `*Paper_Space` takes the paper-space objects from ENTITIES; the others take the objects of their `*Paper_SpaceN` blocks.
 
 ## Phase 5 algorithms (implemented)
 
@@ -405,7 +406,7 @@ GPU batching (wgpu) would only pay off well past 100k entities: tessellation is 
 - MTEXT inline colors (`\C`, `\c`), tracking (`\T`), paragraph indents/tabs (`\p`) and per-paragraph alignment (`\A`) are kept but not displayed; columns aren't supported.
 - Hatches are not associative (they don't follow boundary edits). Fit-point-only spline edges in imported hatches are interpolated by us and may differ slightly from the source program's curve.
 - Dimensions are not associative; ordinate dimensions and multileaders (MLEADER) aren't supported yet. Leaders are straight (no spline path) and always have an arrowhead. Imported dimensions are redrawn with our style rules, so their look may differ while the measurement is the same.
-- Layouts: viewports are views only (model space is edited on the Model tab); there are no per-viewport layer freezes, plot style tables or multi-page plots. DXF export includes the first layout's paper space only.
+- Layouts: viewports are views only (model space is edited on the Model tab); there are no per-viewport layer freezes, plot style tables or multi-page plots.
 - The searchable text layer in PDFs is limited to the Windows-1252 character set (the visible glyphs are not).
 - EXPLODE works one level at a time. Block definitions aren't part of undo (references are).
 - Binary DXF isn't supported.

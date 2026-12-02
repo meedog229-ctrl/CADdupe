@@ -231,6 +231,18 @@ pub fn sample_drawing() -> Drawing {
         view_center: v2(15., 5.),
         scale: 2.5,
     });
+    // A second, portrait A4 layout with its own border and viewport.
+    let l2 = doc.add_layout("Details");
+    doc.update_layout(l2, |l| (l.width, l.height) = (210.0, 297.0));
+    doc.active_space = l2;
+    doc.add_shape(Shape::Line { a: v2(10., 10.), b: v2(200., 10.) });
+    doc.add_shape(Shape::Viewport {
+        center: v2(105., 150.),
+        width: 150.,
+        height: 150.,
+        view_center: v2(50., 50.),
+        scale: 5.0,
+    });
     doc.active_space = 0;
     doc.set_current_layer(w);
     doc.drawing().clone()
