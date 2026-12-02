@@ -1375,3 +1375,212 @@ mod stretch_tests {
         assert_eq!(doc.drawing().entities[&h].shape, Shape::Line { a: v2(0., 5.), b: v2(20., 5.) });
     }
 }
+
+// ------------------------------------------------------------ BREAK / JOIN / LENGTHEN
+
+/// BREAK: pick the object (the pick is the first break point unless First is chosen), then
+/// the second point; `@` (or the same point) splits it there.
+pub struct BreakCmd {
+    target: Option<Handle>,
+    first: Option<Vec2>,
+    asking_first: bool,
+}
+
+impl BreakCmd {
+    pub fn new() -> BreakCmd {
+        BreakCmd { target: None, first: None, asking_first: false }
+    }
+
+    fn prompt(&self) -> Step {
+        Step::Next(match (self.target, self.asking_first) {
+            (None, _) => Prompt::entity("Select object"),
+            (Some(_), true) => Prompt::point("Specify first break point"),
+            (Some(_), false) => {
+                let p = Prompt::point("Specify second break point or [First point] (@ = same point)")
+                    .keywords(&["First point"]);
+                match self.first {
+                    Some(f) => p.base(f),
+                    None => p,
+                }
+            }
+        })
+    }
+}
+
+impl Default for BreakCmd {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Command for BreakCmd {
+    fn start(&mut self, _cx: &mut Ctx) -> Step {
+        self.prompt()
+    }
+
+    fn input(&mut self, input: Input, cx: &mut Ctx) -> Step {
+        match (self.target, input) {
+            (None, Input::Entity { handle, at }) => {
+                if edit::path_info(&cx.doc.drawing().entities[&handle].shape).is_some() {
+                    self.target = Some(handle);
+                    self.first = Some(at);
+                    cx.doc.last_point = Some(at);
+                } else {
+                    cx.message("That object can't be broken.");
+                }
+            }
+            (Some(_), Input::Keyword("First point")) => self.asking_first = true,
+            (Some(_), Input::Point(p)) if self.asking_first => {
+                self.first = Some(p);
+                self.asking_first = false;
+                cx.doc.last_point = Some(p);
+            }
+            (Some(h), Input::Point(p2)) => {
+                let Some(e) = cx.doc.drawing().entities.get(&h).cloned() else { return Step::Done };
+                let p1 = self.first.unwrap_or(p2);
+                match edit::break_between(&e.shape, p1, p2) {
+                    Some(pieces) => {
+                        let mut it = pieces.into_iter();
+                        match it.next() {
+                            Some(first) => cx.doc.replace_entity(h, Entity { shape: first, ..e.clone() }),
+                            None => cx.doc.erase(h),
+                        }
+                        for s in it {
+                            cx.doc.add_entity(Entity { shape: s, ..e.clone() });
+                        }
+                    }
+                    None => cx.message("Can't break there (a closed object needs two different points)."),
+                }
+                return Step::Done;
+            }
+            (_, Input::Enter) => return Step::Done,
+            _ => {}
+        }
+        self.prompt()
+    }
+}
+
+/// JOIN: the selected lines, arcs and open polylines become one object (see `edit::join`).
+pub struct JoinCmd;
+
+impl Command for JoinCmd {
+    fn start(&mut self, cx: &mut Ctx) -> Step {
+        match pickfirst(cx) {
+            Some(sel) => self.join(cx, sel),
+            None => {
+                let mut p = Prompt::selection();
+                p.message = "Select objects to join".into();
+                Step::Next(p)
+            }
+        }
+    }
+
+    fn input(&mut self, input: Input, cx: &mut Ctx) -> Step {
+        match input {
+            Input::Enter => {
+                let sel = cx.doc.take_selection();
+                self.join(cx, sel)
+            }
+            _ => Step::Next(Prompt::selection()),
+        }
+    }
+}
+
+impl JoinCmd {
+    fn join(&mut self, cx: &mut Ctx, sel: Vec<Handle>) -> Step {
+        let ents = entities(cx.doc, &sel);
+        if ents.len() < 2 {
+            cx.message("Select at least two objects.");
+            return Step::Done;
+        }
+        let shapes: Vec<Shape> = ents.iter().map(|(_, e)| e.shape.clone()).collect();
+        let size = shapes.iter().map(|s| s.bbox().size().len()).fold(0.0, f64::max).max(1.0);
+        match edit::join(&shapes, size * 1e-7) {
+            Some(joined) => {
+                let (h0, e0) = ents[0].clone();
+                cx.doc.replace_entity(h0, Entity { shape: joined, ..e0 });
+                for (h, _) in &ents[1..] {
+                    cx.doc.erase(*h);
+                }
+                cx.message(format!("{} objects joined into 1.", ents.len()));
+            }
+            None => {
+                cx.message("These objects can't be joined (they must be collinear, on one circle, or meet end to end).")
+            }
+        }
+        Step::Done
+    }
+}
+
+/// LENGTHEN: pick an object to see its length, or choose DElta/Percent/Total and then pick
+/// the ends to change (the end nearest each pick moves).
+pub struct LengthenCmd {
+    mode: Option<edit::LengthenMode>,
+    asking: Option<&'static str>,
+}
+
+impl LengthenCmd {
+    pub fn new() -> LengthenCmd {
+        LengthenCmd { mode: None, asking: None }
+    }
+
+    fn prompt(&self) -> Step {
+        Step::Next(match (self.asking, self.mode) {
+            (Some("DElta"), _) => Prompt::new_distance_free("Enter delta length (negative shortens)"),
+            (Some("Percent"), _) => Prompt::new_distance_free("Enter percentage length").default_value("100"),
+            (Some(_), _) => Prompt::new_distance_free("Specify total length"),
+            (None, None) => Prompt::entity("Select an object to measure or [DElta/Percent/Total]")
+                .keywords(&["DElta", "Percent", "Total"]),
+            (None, Some(_)) => Prompt::entity("Select an object to change"),
+        })
+    }
+}
+
+impl Default for LengthenCmd {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Command for LengthenCmd {
+    fn start(&mut self, _cx: &mut Ctx) -> Step {
+        self.prompt()
+    }
+
+    fn input(&mut self, input: Input, cx: &mut Ctx) -> Step {
+        match (self.asking, input) {
+            (None, Input::Keyword(k)) => self.asking = Some(k),
+            (Some(k), Input::Distance(v)) => {
+                let ok = match k {
+                    "DElta" => Some(edit::LengthenMode::Delta(v)),
+                    "Percent" if v > 0.0 => Some(edit::LengthenMode::Percent(v)),
+                    "Total" if v > 0.0 => Some(edit::LengthenMode::Total(v)),
+                    _ => None,
+                };
+                match ok {
+                    Some(m) => {
+                        self.mode = Some(m);
+                        self.asking = None;
+                    }
+                    None => cx.message("Enter a positive value."),
+                }
+            }
+            (None, Input::Entity { handle, at }) => {
+                let Some(e) = cx.doc.drawing().entities.get(&handle).cloned() else { return self.prompt() };
+                match self.mode {
+                    None => match edit::path_length(&e.shape) {
+                        Some(l) => cx.message(format!("Current length: {}", fmt_len(l))),
+                        None => cx.message("That object has no length."),
+                    },
+                    Some(m) => match edit::lengthen(&e.shape, at, m) {
+                        Some(s) => cx.doc.replace_entity(handle, Entity { shape: s, ..e }),
+                        None => cx.message("Can't lengthen that object that way."),
+                    },
+                }
+            }
+            (_, Input::Enter) => return Step::Done,
+            _ => {}
+        }
+        self.prompt()
+    }
+}

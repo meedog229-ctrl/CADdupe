@@ -45,6 +45,9 @@ Type a command or its alias at the command line and press Enter or Space. Enter 
 | `ATTDEF (ATT)` | Attribute definition (tag, prompt, default) |
 | `EXPLODE (X)` | Blocks into their objects (one level), polylines into lines/arcs |
 | `MOVE (M), COPY (CO)` | Base point → second point (COPY repeats) |
+| `BREAK (BR)` | Remove the part of an object between two points, or split it at one (@) |
+| `JOIN (J)` | Join collinear lines, arcs of one circle, or touching lines/arcs/polylines into one |
+| `LENGTHEN (LEN)` | Show a length, or change it by DElta, Percent or to a Total at the picked end |
 | `STRETCH (S)` | Crossing window: points inside move, objects fully inside move whole |
 | `MATCHPROP (MA)` | Copy layer, color, linetype, lineweight (and text/dim style, hatch pattern) from one object to others |
 | `ROTATE (RO)` | Angle, Copy, or Reference angle → new angle |
@@ -72,6 +75,7 @@ Type a command or its alias at the command line and press Enter or Space. Enter 
 | `ATT` | `ATTDEF` |
 | `B` | `BLOCK` |
 | `BH` | `HATCH` |
+| `BR` | `BREAK` |
 | `C` | `CIRCLE` |
 | `CHA` | `CHAMFER` |
 | `CO` | `COPY` |
@@ -98,10 +102,12 @@ Type a command or its alias at the command line and press Enter or Space. Enter 
 | `F` | `FILLET` |
 | `H` | `HATCH` |
 | `I` | `INSERT` |
+| `J` | `JOIN` |
 | `L` | `LINE` |
 | `LA` | `LAYER` |
 | `LE` | `QLEADER` |
 | `LEAD` | `QLEADER` |
+| `LEN` | `LENGTHEN` |
 | `LO` | `LAYOUT` |
 | `LTS` | `LTSCALE` |
 | `M` | `MOVE` |

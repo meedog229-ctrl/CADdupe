@@ -245,6 +245,250 @@ pub fn trim(shape: &Shape, pick: Vec2, cutters: &[Prim]) -> TrimResult {
     TrimResult::Replace(pieces.into_iter().filter_map(|(a, b)| sub_shape(shape, a, b)).collect())
 }
 
+// ------------------------------------------------------------- BREAK / JOIN / LENGTHEN
+
+/// BREAK: remove the part of `s` between the points nearest `p1` and `p2`. On a closed
+/// shape the removed part runs from `p1` to `p2` in the drawing direction (counter-clockwise
+/// on circles), as CAD programs do. With `p1 == p2` an open shape is split in two there.
+pub fn break_between(s: &Shape, p1: Vec2, p2: Vec2) -> Option<Vec<Shape>> {
+    let info = path_info(s)?;
+    let (u1, u2) = (param_of(s, p1)?, param_of(s, p2)?);
+    let eps = 1e-9 * info.len().max(1.0);
+    if info.closed {
+        if (u1 - u2).abs() < eps {
+            return None; // a closed shape needs two different points
+        }
+        // Keep from the second point around to the first.
+        let to = if u1 > u2 { u1 } else { u1 + info.len() };
+        return Some(sub_shape(s, u2, to).into_iter().collect());
+    }
+    let (a, b) = if u1 <= u2 { (u1, u2) } else { (u2, u1) };
+    let pieces: Vec<Shape> = [(info.start, a), (b, info.end)]
+        .into_iter()
+        .filter(|(x, y)| y - x > eps)
+        .filter_map(|(x, y)| sub_shape(s, x, y))
+        .collect();
+    (!pieces.is_empty() || b - a > eps).then_some(pieces)
+}
+
+/// Length of a curve (exact for lines, arcs and circles; finely flattened otherwise).
+pub fn path_length(s: &Shape) -> Option<f64> {
+    path_info(s)?;
+    Some(match s {
+        Shape::Line { a, b } => a.dist(*b),
+        Shape::Circle { radius, .. } => TAU * radius,
+        Shape::Arc { radius, start, end, .. } => radius * sweep_between(*start, *end),
+        _ => {
+            let size = s.bbox().size().len().max(1e-12);
+            s.flatten(size * 1e-6).iter().map(|p| p.windows(2).map(|w| w[0].dist(w[1])).sum::<f64>()).sum()
+        }
+    })
+}
+
+/// How LENGTHEN changes a curve.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LengthenMode {
+    /// Add this length (negative shortens).
+    Delta(f64),
+    /// Scale the length by this percentage (100 = unchanged).
+    Percent(f64),
+    /// Make the total length this.
+    Total(f64),
+}
+
+/// LENGTHEN: change the end of a line, arc or open polyline nearest `pick`. Lines grow along
+/// their direction, arcs along their circle, polylines through their end segment (straight
+/// or arc). None if the result would vanish or the shape can't be lengthened.
+pub fn lengthen(s: &Shape, pick: Vec2, mode: LengthenMode) -> Option<Shape> {
+    let len = path_length(s)?;
+    let delta = match mode {
+        LengthenMode::Delta(d) => d,
+        LengthenMode::Percent(p) => len * (p / 100.0 - 1.0),
+        LengthenMode::Total(t) => t - len,
+    };
+    if len + delta <= 1e-12 {
+        return None;
+    }
+    let info = path_info(s)?;
+    if info.closed {
+        return None;
+    }
+    let at_end = param_of(s, pick)? > (info.start + info.end) / 2.0;
+    let out = match s {
+        Shape::Line { a, b } => {
+            let d = (*b - *a).normalized()?;
+            if at_end {
+                Shape::Line { a: *a, b: *b + d * delta }
+            } else {
+                Shape::Line { a: *a - d * delta, b: *b }
+            }
+        }
+        Shape::Arc { center, radius, start, end } => {
+            let da = delta / radius;
+            if sweep_between(*start, *end) + da >= TAU - 1e-9 {
+                return None; // would close on itself
+            }
+            if at_end {
+                Shape::Arc { center: *center, radius: *radius, start: *start, end: normalize_angle(end + da) }
+            } else {
+                Shape::Arc { center: *center, radius: *radius, start: normalize_angle(start - da), end: *end }
+            }
+        }
+        Shape::Polyline { vertices, closed: false, width } => {
+            let mut v = vertices.clone();
+            let n = v.len();
+            // The end segment as (outer vertex index, inner vertex index, bulge owner index).
+            let (outer, inner, owner) = if at_end { (n - 1, n - 2, n - 2) } else { (0, 1, 0) };
+            let (p_in, p_out, bulge) = (v[inner].p, v[outer].p, v[owner].bulge);
+            if bulge == 0.0 {
+                let d = (p_out - p_in).normalized()?;
+                let seg = p_in.dist(p_out);
+                if seg + delta <= 1e-12 {
+                    return None;
+                }
+                v[outer].p = p_out + d * delta;
+            } else {
+                // Arc segment: extend its sweep at the outer end.
+                let (c, r, _, _) = crate::curve::bulge_arc(v[owner].p, v[owner + 1].p, bulge)?;
+                let theta = 4.0 * bulge.atan(); // signed sweep, from v[owner] to v[owner+1]
+                let new_theta = theta + theta.signum() * delta / r;
+                if new_theta.abs() <= 1e-9 || new_theta.abs() >= TAU - 1e-9 {
+                    return None;
+                }
+                // Rotate the outer point about the center by the extra angle (sign follows
+                // the travel direction at that end).
+                let extra = new_theta - theta;
+                let ang = if at_end { extra } else { -extra };
+                let q = p_out - c;
+                let (sn, cs) = ang.sin_cos();
+                v[outer].p = c + v2(q.x * cs - q.y * sn, q.x * sn + q.y * cs);
+                v[owner].bulge = (new_theta / 4.0).tan();
+            }
+            Shape::Polyline { vertices: v, closed: false, width: *width }
+        }
+        _ => return None,
+    };
+    out.is_valid().then_some(out)
+}
+
+/// A curve as polyline vertices in drawing order (lines, arcs, open polylines).
+fn as_chain(s: &Shape) -> Option<Vec<PolyVertex>> {
+    match s {
+        Shape::Line { a, b } => Some(vec![PolyVertex { p: *a, bulge: 0.0 }, PolyVertex { p: *b, bulge: 0.0 }]),
+        Shape::Arc { center, radius, start, end } => {
+            let sw = sweep_between(*start, *end);
+            Some(vec![
+                PolyVertex { p: *center + Vec2::from_polar(*radius, *start), bulge: (sw / 4.0).tan() },
+                PolyVertex { p: *center + Vec2::from_polar(*radius, *end), bulge: 0.0 },
+            ])
+        }
+        Shape::Polyline { vertices, closed: false, .. } if vertices.len() >= 2 => Some(vertices.clone()),
+        _ => None,
+    }
+}
+
+/// JOIN: merge shapes into one. Collinear lines become one line spanning them; arcs on the
+/// same circle become one arc (or the circle when they cover it); otherwise lines, arcs and
+/// open polylines that meet end to end (within `tol`) become one polyline, closed when its
+/// ends meet. None if they can't be joined.
+pub fn join(shapes: &[Shape], tol: f64) -> Option<Shape> {
+    if shapes.len() < 2 {
+        return None;
+    }
+    // Collinear lines.
+    if let Some(Shape::Line { a, b }) = shapes.first() {
+        let d = (*b - *a).normalized()?;
+        let collinear = shapes.iter().all(|s| {
+            matches!(s, Shape::Line { a: p, b: q } if (*p - *a).cross(d).abs() <= tol && (*q - *a).cross(d).abs() <= tol)
+        });
+        if collinear {
+            let ts = shapes.iter().flat_map(|s| match s {
+                Shape::Line { a: p, b: q } => [(*p - *a).dot(d), (*q - *a).dot(d)],
+                _ => unreachable!(),
+            });
+            let (lo, hi) = ts.fold((f64::MAX, f64::MIN), |(lo, hi), t| (lo.min(t), hi.max(t)));
+            return Some(Shape::Line { a: *a + d * lo, b: *a + d * hi });
+        }
+    }
+    // Arcs of one circle: the union of their spans (assumed to touch or overlap).
+    if let Some(Shape::Arc { center, radius, .. }) = shapes.first() {
+        let same = shapes.iter().all(|s| {
+            matches!(s, Shape::Arc { center: c, radius: r, .. } if c.dist(*center) <= tol && (r - radius).abs() <= tol)
+        });
+        if same {
+            let mut spans: Vec<(f64, f64)> = shapes
+                .iter()
+                .map(|s| match s {
+                    Shape::Arc { start, end, .. } => (normalize_angle(*start), sweep_between(*start, *end)),
+                    _ => unreachable!(),
+                })
+                .collect();
+            spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+            // The largest gap between spans (going around) is what stays open.
+            let ang_tol = tol / radius.max(1e-12);
+            let (mut best_gap, mut gap_end) = (-1.0f64, spans[0].0);
+            for i in 0..spans.len() {
+                let (s0, sw) = spans[i];
+                let next = spans[(i + 1) % spans.len()].0 + if i + 1 == spans.len() { TAU } else { 0.0 };
+                let gap = next - (s0 + sw);
+                if gap > best_gap {
+                    best_gap = gap;
+                    gap_end = next;
+                }
+            }
+            if best_gap <= ang_tol {
+                return Some(Shape::Circle { center: *center, radius: *radius });
+            }
+            let start = normalize_angle(gap_end);
+            let end = normalize_angle(gap_end - best_gap);
+            return Some(Shape::Arc { center: *center, radius: *radius, start, end });
+        }
+    }
+    // End-to-end chain.
+    let mut pieces: Vec<Vec<PolyVertex>> = shapes.iter().map(as_chain).collect::<Option<_>>()?;
+    let mut chain = pieces.remove(0);
+    let width = match &shapes[0] {
+        Shape::Polyline { width, .. } => *width,
+        _ => 0.0,
+    };
+    while !pieces.is_empty() {
+        let head = chain[0].p;
+        let tail = chain.last().unwrap().p;
+        let found = pieces.iter().enumerate().find_map(|(i, pc)| {
+            let (s, e) = (pc[0].p, pc.last().unwrap().p);
+            if s.dist(tail) <= tol {
+                Some((i, true, false))
+            } else if e.dist(tail) <= tol {
+                Some((i, true, true))
+            } else if e.dist(head) <= tol {
+                Some((i, false, false))
+            } else if s.dist(head) <= tol {
+                Some((i, false, true))
+            } else {
+                None
+            }
+        });
+        let (i, at_tail, reversed) = found?;
+        let mut pc = pieces.remove(i);
+        if reversed {
+            pc = reverse_polyline(&pc);
+        }
+        if at_tail {
+            chain.pop();
+            chain.extend(pc);
+        } else {
+            pc.pop();
+            pc.extend(chain);
+            chain = pc;
+        }
+    }
+    let closed = chain.len() > 2 && chain[0].p.dist(chain.last().unwrap().p) <= tol;
+    if closed {
+        chain.pop();
+    }
+    Some(Shape::Polyline { vertices: chain, closed, width })
+}
+
 fn reverse_polyline(v: &[PolyVertex]) -> Vec<PolyVertex> {
     let n = v.len();
     (0..n)
@@ -1091,5 +1335,67 @@ mod tests {
         let pr = a2.prims()[0];
         assert!(pr.start_point().dist(v2(4., 7.)) < 1e-9, "arc now starts on the wall: {:?}", pr.start_point());
         assert!(pr.end_point().dist(v2(0., 15.)) < 1e-9);
+    }
+}
+
+#[cfg(test)]
+mod break_join_tests {
+    use super::*;
+    use std::f64::consts::FRAC_PI_2;
+
+    #[test]
+    fn break_join_lengthen() {
+        // BREAK a line in the middle, and at a point.
+        let l = Shape::Line { a: v2(0., 0.), b: v2(10., 0.) };
+        let parts = break_between(&l, v2(3., 0.1), v2(6., -0.1)).unwrap();
+        assert_eq!(
+            parts,
+            vec![Shape::Line { a: v2(0., 0.), b: v2(3., 0.) }, Shape::Line { a: v2(6., 0.), b: v2(10., 0.) }]
+        );
+        assert_eq!(break_between(&l, v2(4., 0.), v2(4., 0.)).unwrap().len(), 2);
+        // A circle loses the CCW part from the first point to the second.
+        let c = Shape::Circle { center: v2(0., 0.), radius: 5.0 };
+        let arc = &break_between(&c, v2(5., 0.), v2(0., 5.)).unwrap()[0];
+        let Shape::Arc { start, end, .. } = *arc else { panic!() };
+        assert!((start - FRAC_PI_2).abs() < 1e-9 && end.abs() < 1e-9, "kept 90°→0° the long way");
+        assert!(break_between(&c, v2(5., 0.), v2(5., 0.)).is_none());
+
+        // JOIN collinear lines, arcs of one circle, and a touching chain.
+        let a = Shape::Line { a: v2(0., 0.), b: v2(4., 0.) };
+        let b = Shape::Line { a: v2(6., 0.), b: v2(9., 0.) };
+        assert_eq!(join(&[a.clone(), b], 1e-9), Some(Shape::Line { a: v2(0., 0.), b: v2(9., 0.) }));
+        let q1 = Shape::Arc { center: v2(0., 0.), radius: 2.0, start: 0.0, end: FRAC_PI_2 };
+        let q2 = Shape::Arc { center: v2(0., 0.), radius: 2.0, start: FRAC_PI_2, end: PI };
+        let Some(Shape::Arc { start, end, .. }) = join(&[q1.clone(), q2.clone()], 1e-9) else { panic!() };
+        assert!(start.abs() < 1e-9 && (end - PI).abs() < 1e-9);
+        let q3 = Shape::Arc { center: v2(0., 0.), radius: 2.0, start: PI, end: 0.0 };
+        assert_eq!(join(&[q1, q2, q3], 1e-9), Some(Shape::Circle { center: v2(0., 0.), radius: 2.0 }));
+        let up = Shape::Line { a: v2(4., 2.), b: v2(4., 0.) }; // touches a's end, reversed
+        let Some(Shape::Polyline { vertices, closed, .. }) = join(&[a, up], 1e-9) else { panic!() };
+        assert!(!closed);
+        assert_eq!(vertices.iter().map(|v| v.p).collect::<Vec<_>>(), vec![v2(0., 0.), v2(4., 0.), v2(4., 2.)]);
+
+        // LENGTHEN: lines, arcs, polyline end segments.
+        assert_eq!(
+            lengthen(&l, v2(9., 0.), LengthenMode::Delta(2.0)),
+            Some(Shape::Line { a: v2(0., 0.), b: v2(12., 0.) })
+        );
+        assert_eq!(
+            lengthen(&l, v2(1., 0.), LengthenMode::Total(4.0)),
+            Some(Shape::Line { a: v2(6., 0.), b: v2(10., 0.) })
+        );
+        let arc = Shape::Arc { center: v2(0., 0.), radius: 2.0, start: 0.0, end: FRAC_PI_2 };
+        let longer = lengthen(&arc, v2(0., 2.), LengthenMode::Percent(200.0)).unwrap();
+        assert!((path_length(&longer).unwrap() - PI * 2.0).abs() < 1e-9, "doubled from π");
+        let pl = Shape::Polyline {
+            vertices: vec![PolyVertex { p: v2(0., 0.), bulge: 0.0 }, PolyVertex { p: v2(5., 0.), bulge: 0.0 }],
+            closed: false,
+            width: 0.0,
+        };
+        let Some(Shape::Polyline { vertices, .. }) = lengthen(&pl, v2(5., 0.), LengthenMode::Delta(-1.0)) else {
+            panic!()
+        };
+        assert_eq!(vertices[1].p, v2(4., 0.));
+        assert!(lengthen(&l, v2(9., 0.), LengthenMode::Delta(-20.0)).is_none(), "can't shorten to nothing");
     }
 }
