@@ -39,6 +39,8 @@ pub struct Document {
     pub active_space: u32,
     /// What the last editing command operated on (`P` at a Select objects prompt).
     pub previous_selection: Vec<Handle>,
+    /// The crossing window that made the current selection (STRETCH uses it).
+    pub last_crossing: Option<Aabb>,
     /// HPNAME / HPSCALE / HPANG: hatch pattern defaults.
     pub hatch_pattern: String,
     pub hatch_scale: f64,
@@ -86,6 +88,7 @@ impl Document {
             circle_radius: 0.0,
             active_space: 0,
             previous_selection: vec![],
+            last_crossing: None,
             last_block: None,
             hatch_pattern: "LINES".into(),
             hatch_scale: 1.0,

@@ -6,7 +6,7 @@
 
 use crate::curve::{normalize_angle, sweep_between};
 use crate::draw_cmds::arc_3p;
-use crate::geom::{v2, Vec2};
+use crate::geom::{v2, Aabb, Vec2};
 use crate::model::{HAlign, Shape, VAlign};
 use crate::nurbs;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
@@ -420,6 +420,149 @@ impl Shape {
             | Shape::Insert { .. }
             | Shape::AttDef { .. }
             | Shape::Hatch { .. } => moved(self),
+        };
+        out.is_valid().then_some(out)
+    }
+}
+
+impl Shape {
+    /// STRETCH: move the definition points that lie inside the crossing window `win` by `d`.
+    /// An object whose points are all inside simply moves. Otherwise:
+    /// - lines, polylines (bulges kept), splines (fit points, else control points), hatch
+    ///   boundary vertices and dimension definition points move individually;
+    /// - an arc's endpoints move and its *sagitta* (chord height) is kept, so it stays an
+    ///   arc of the same bow;
+    /// - circles, ellipses, text, blocks and points move if their center or insertion point
+    ///   is inside, and are left alone otherwise.
+    ///
+    /// Returns None if nothing is affected (or the result would be degenerate).
+    pub fn stretched(&self, win: &Aabb, d: Vec2) -> Option<Shape> {
+        let inside = |p: Vec2| win.contains_point(p);
+        let moved = || self.transformed(&Affine2::translate(d));
+        let out = match self {
+            Shape::Line { a, b } => match (inside(*a), inside(*b)) {
+                (false, false) => return None,
+                (ia, ib) => Shape::Line { a: if ia { *a + d } else { *a }, b: if ib { *b + d } else { *b } },
+            },
+            Shape::Arc { center, radius, start, end } => {
+                let pr = self.prims()[0];
+                let (a, b) = (pr.start_point(), pr.end_point());
+                match (inside(a), inside(b)) {
+                    (false, false) => return None,
+                    (true, true) => moved(),
+                    (ia, ib) => {
+                        let sweep = sweep_between(*start, *end);
+                        let sagitta = radius * (1.0 - (sweep / 2.0).cos());
+                        let (na, nb) = (if ia { a + d } else { a }, if ib { b + d } else { b });
+                        let chord = na.dist(nb);
+                        if chord < 1e-12 {
+                            return None;
+                        }
+                        let (c, r, st, sw) = crate::curve::bulge_arc(na, nb, 2.0 * sagitta / chord)?;
+                        let _ = center;
+                        Shape::Arc { center: c, radius: r, start: st, end: normalize_angle(st + sw) }
+                    }
+                }
+            }
+            Shape::Polyline { vertices, closed, width } => {
+                if !vertices.iter().any(|v| inside(v.p)) {
+                    return None;
+                }
+                let v = vertices
+                    .iter()
+                    .map(|v| crate::model::PolyVertex { p: if inside(v.p) { v.p + d } else { v.p }, bulge: v.bulge })
+                    .collect();
+                Shape::Polyline { vertices: v, closed: *closed, width: *width }
+            }
+            Shape::Spline { .. } => {
+                let g = self.grips();
+                if !g.iter().any(|p| inside(*p)) {
+                    return None;
+                }
+                let mut s = self.clone();
+                for (i, p) in g.iter().enumerate().filter(|(_, p)| inside(**p)) {
+                    s = s.with_grip_moved(i, *p + d)?;
+                }
+                s
+            }
+            Shape::Hatch { loops, solid, pattern, angle, scale, lines } => {
+                let pts: Vec<Vec2> = loops.iter().flatten().map(|v| v.p).collect();
+                if !pts.iter().any(|p| inside(*p)) {
+                    return None;
+                }
+                if pts.iter().all(|p| inside(*p)) {
+                    moved()
+                } else {
+                    let loops = loops
+                        .iter()
+                        .map(|l| {
+                            l.iter()
+                                .map(|v| crate::model::PolyVertex {
+                                    p: if inside(v.p) { v.p + d } else { v.p },
+                                    bulge: v.bulge,
+                                })
+                                .collect()
+                        })
+                        .collect();
+                    Shape::Hatch {
+                        loops,
+                        solid: *solid,
+                        pattern: pattern.clone(),
+                        angle: *angle,
+                        scale: *scale,
+                        lines: lines.clone(),
+                    }
+                }
+            }
+            Shape::Dimension { kind, text, text_pos, style, .. } => {
+                let mut kind = kind.clone();
+                let mut any = false;
+                for p in kind.points_mut() {
+                    if inside(*p) {
+                        *p += d;
+                        any = true;
+                    }
+                }
+                let tp = match text_pos {
+                    Some(t) if inside(*t) => {
+                        any = true;
+                        Some(*t + d)
+                    }
+                    t => *t,
+                };
+                if !any {
+                    return None;
+                }
+                Shape::Dimension { kind, text: text.clone(), text_pos: tp, style: style.clone(), cache: vec![] }
+            }
+            Shape::Viewport { .. } => {
+                if !self.grips().iter().all(|p| inside(*p)) {
+                    return None;
+                }
+                moved()
+            }
+            // Anchored objects: center or insertion point decides.
+            Shape::Circle { center: c, .. } | Shape::Ellipse { center: c, .. } => {
+                if !inside(*c) {
+                    return None;
+                }
+                moved()
+            }
+            Shape::Point { p }
+            | Shape::Text { pos: p, .. }
+            | Shape::MText { pos: p, .. }
+            | Shape::Insert { pos: p, .. } => {
+                if !inside(*p) {
+                    return None;
+                }
+                moved()
+            }
+            Shape::AttDef { text, .. } => {
+                if !text.grips().first().is_some_and(|p| inside(*p)) {
+                    return None;
+                }
+                moved()
+            }
         };
         out.is_valid().then_some(out)
     }

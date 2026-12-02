@@ -891,3 +891,278 @@ mod tests {
         assert_eq!(doc.drawing().entities[&a].shape, Shape::Line { a: v2(0., 0.), b: v2(10., 0.) });
     }
 }
+
+// ------------------------------------------------------------------- STRETCH
+
+#[derive(Clone, Copy)]
+enum StState {
+    Corner1,
+    Corner2(Vec2),
+    Base,
+    Second(Vec2),
+}
+
+/// STRETCH: objects crossing a window have the points inside the window moved; objects
+/// entirely inside move. The window is the crossing window that made the current selection,
+/// or two corners asked for here.
+pub struct StretchCmd {
+    state: StState,
+    win: Aabb,
+    sel: Vec<Handle>,
+}
+
+impl StretchCmd {
+    pub fn new() -> StretchCmd {
+        StretchCmd { state: StState::Corner1, win: Aabb::from_points(Vec2::ZERO, Vec2::ZERO), sel: vec![] }
+    }
+
+    fn prompt(&self) -> Step {
+        Step::Next(match self.state {
+            StState::Corner1 => Prompt::point("Select objects to stretch by crossing-window: specify first corner"),
+            StState::Corner2(a) => Prompt::point("Specify opposite corner").base(a),
+            StState::Base => Prompt::point("Specify base point"),
+            StState::Second(b) => Prompt::point("Specify second point or <use first point as displacement>").base(b),
+        })
+    }
+
+    fn apply(&self, cx: &mut Ctx, d: Vec2) -> Step {
+        let mut n = 0;
+        for (h, mut e) in entities(cx.doc, &self.sel) {
+            if let Some(s) = e.shape.stretched(&self.win, d) {
+                e.shape = s;
+                cx.doc.replace_entity(h, e);
+                n += 1;
+            }
+        }
+        cx.message(format!("{n} object(s) stretched."));
+        Step::Done
+    }
+}
+
+impl Default for StretchCmd {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Command for StretchCmd {
+    fn start(&mut self, cx: &mut Ctx) -> Step {
+        if let (false, Some(w)) = (cx.doc.selection.is_empty(), cx.doc.last_crossing) {
+            self.win = w;
+            self.sel = cx.doc.take_selection();
+            self.state = StState::Base;
+        }
+        self.prompt()
+    }
+
+    fn input(&mut self, input: Input, cx: &mut Ctx) -> Step {
+        self.state = match (self.state, input) {
+            (StState::Corner1, Input::Point(p)) => StState::Corner2(p),
+            (StState::Corner2(a), Input::Point(b)) => {
+                self.win = Aabb::from_points(a, b);
+                self.sel = cx.doc.select_rect(self.win, true);
+                cx.message(format!("{} found", self.sel.len()));
+                if self.sel.is_empty() {
+                    return Step::Done;
+                }
+                StState::Base
+            }
+            (StState::Base, Input::Point(p)) => StState::Second(p),
+            (StState::Second(b), Input::Point(p)) => return self.apply(cx, p - b),
+            (StState::Second(b), Input::Enter) => return self.apply(cx, b),
+            (_, Input::Enter) => return Step::Done,
+            (st, _) => {
+                cx.message("Invalid input.");
+                st
+            }
+        };
+        self.prompt()
+    }
+
+    fn preview(&self, cursor: Vec2, doc: &Document) -> Vec<Shape> {
+        match self.state {
+            StState::Corner2(a) => {
+                let r = Aabb::from_points(a, cursor);
+                let v = |x: f64, y: f64| crate::model::PolyVertex { p: Vec2 { x, y }, bulge: 0.0 };
+                vec![Shape::Polyline {
+                    vertices: vec![v(r.min.x, r.min.y), v(r.max.x, r.min.y), v(r.max.x, r.max.y), v(r.min.x, r.max.y)],
+                    closed: true,
+                    width: 0.0,
+                }]
+            }
+            StState::Second(b) => {
+                let mut out = vec![Shape::Line { a: b, b: cursor }];
+                out.extend(
+                    entities(doc, &self.sel).into_iter().filter_map(|(_, e)| e.shape.stretched(&self.win, cursor - b)),
+                );
+                out
+            }
+            _ => vec![],
+        }
+    }
+}
+
+// ------------------------------------------------------------------- MATCHPROP
+
+/// MATCHPROP: copy a source object's properties to destination objects: layer, color,
+/// linetype, linetype scale and lineweight; plus text style (text), dimension style
+/// (dimensions) and pattern/scale/angle (hatches) between objects of the same kind.
+pub struct MatchPropCmd {
+    source: Option<crate::model::Entity>,
+}
+
+impl MatchPropCmd {
+    pub fn new() -> MatchPropCmd {
+        MatchPropCmd { source: None }
+    }
+}
+
+impl Default for MatchPropCmd {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// `dst` with `src`'s matchable properties.
+pub fn match_properties(src: &crate::model::Entity, dst: &crate::model::Entity) -> crate::model::Entity {
+    let mut e = dst.clone();
+    e.layer = src.layer;
+    e.color = src.color;
+    e.linetype = src.linetype.clone();
+    e.ltscale = src.ltscale;
+    e.lineweight = src.lineweight;
+    match (&src.shape, &mut e.shape) {
+        (
+            Shape::Text { style: s, .. } | Shape::MText { style: s, .. },
+            Shape::Text { style, .. } | Shape::MText { style, .. },
+        ) => {
+            *style = s.clone();
+        }
+        (Shape::Dimension { style: s, .. }, Shape::Dimension { style, cache, .. }) => {
+            *style = s.clone();
+            cache.clear();
+        }
+        (
+            Shape::Hatch { solid: so, pattern: p, angle: a, scale: sc, lines: l, .. },
+            Shape::Hatch { solid, pattern, angle, scale, lines, .. },
+        ) => {
+            (*solid, *pattern, *angle, *scale, *lines) = (*so, p.clone(), *a, *sc, l.clone());
+        }
+        _ => {}
+    }
+    e
+}
+
+impl Command for MatchPropCmd {
+    fn start(&mut self, _cx: &mut Ctx) -> Step {
+        Step::Next(Prompt::entity("Select source object"))
+    }
+
+    fn input(&mut self, input: Input, cx: &mut Ctx) -> Step {
+        match (&self.source, input) {
+            (None, Input::Entity { handle, .. }) => {
+                self.source = cx.doc.drawing().entities.get(&handle).cloned();
+                cx.doc.selection.clear();
+                let mut p = Prompt::selection();
+                p.message = "Select destination object(s)".into();
+                Step::Next(p)
+            }
+            (Some(src), Input::Enter) => {
+                let src = src.clone();
+                let sel = cx.doc.take_selection();
+                for (h, e) in entities(cx.doc, &sel) {
+                    cx.doc.replace_entity(h, match_properties(&src, &e));
+                }
+                cx.message(format!("Properties matched on {} object(s).", sel.len()));
+                Step::Done
+            }
+            (None, Input::Enter) => Step::Done,
+            (None, _) => Step::Next(Prompt::entity("Select source object")),
+            (Some(_), _) => {
+                let mut p = Prompt::selection();
+                p.message = "Select destination object(s)".into();
+                Step::Next(p)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod stretch_tests {
+    use crate::command::Processor;
+    use crate::document::Document;
+    use crate::geom::{v2, Aabb};
+    use crate::model::{Color, PolyVertex, Shape};
+
+    fn run(doc: &mut Document, inputs: &[&str]) -> Processor {
+        let mut p = Processor::default();
+        for t in inputs {
+            p.submit_text(t, doc, None);
+        }
+        p
+    }
+
+    #[test]
+    fn stretch_moves_points_inside_the_window() {
+        let mut doc = Document::default();
+        let v = |x: f64, y: f64| PolyVertex { p: v2(x, y), bulge: 0.0 };
+        let rect = doc.add_shape(Shape::Polyline {
+            vertices: vec![v(0., 0.), v(10., 0.), v(10., 5.), v(0., 5.)],
+            closed: true,
+            width: 0.0,
+        });
+        let line = doc.add_shape(Shape::Line { a: v2(10., 2.), b: v2(20., 2.) });
+        let circle = doc.add_shape(Shape::Circle { center: v2(11., 4.), radius: 0.5 });
+        let far = doc.add_shape(Shape::Circle { center: v2(50., 50.), radius: 1.0 });
+        // Half arc over the chord (10,−1)→(10,−3)… simpler: an arc whose end is inside.
+        let arc = doc.add_shape(Shape::Arc { center: v2(5., -5.), radius: 5.0, start: 0.0, end: std::f64::consts::PI });
+        // Window around the rectangle's right edge (x 8..12), the circle and the arc's start.
+        run(&mut doc, &["stretch", "8,-6", "12,6", "0,0", "@3,0"]);
+        let d = doc.drawing();
+        let Shape::Polyline { vertices, .. } = &d.entities[&rect].shape else { panic!() };
+        let xs: Vec<f64> = vertices.iter().map(|v| v.p.x).collect();
+        assert_eq!(xs, vec![0., 13., 13., 0.], "right edge moved, left edge stayed");
+        assert_eq!(d.entities[&line].shape, Shape::Line { a: v2(13., 2.), b: v2(20., 2.) });
+        assert_eq!(d.entities[&circle].shape, Shape::Circle { center: v2(14., 4.), radius: 0.5 });
+        assert_eq!(d.entities[&far].shape, Shape::Circle { center: v2(50., 50.), radius: 1.0 });
+        // Arc: start (10,−5) moved to (13,−5), end (0,−5) fixed, same sagitta (5).
+        let Shape::Arc { center, radius, .. } = d.entities[&arc].shape else { panic!() };
+        let pr = d.entities[&arc].shape.prims()[0];
+        assert!(pr.start_point().dist(v2(13., -5.)) < 1e-9 && pr.end_point().dist(v2(0., -5.)) < 1e-9);
+        let mid = pr.point(0.5 * (pr.range().0 + pr.range().1));
+        assert!((mid.y - 0.0).abs() < 1e-9, "sagitta kept: {mid:?} (center {center:?}, r {radius})");
+        // One undo step restores everything.
+        doc.undo();
+        assert_eq!(doc.drawing().entities[&line].shape, Shape::Line { a: v2(10., 2.), b: v2(20., 2.) });
+    }
+
+    #[test]
+    fn stretch_uses_a_crossing_preselection() {
+        let mut doc = Document::default();
+        let line = doc.add_shape(Shape::Line { a: v2(0., 0.), b: v2(10., 0.) });
+        let w = Aabb::from_points(v2(8., -1.), v2(12., 1.));
+        doc.selection = doc.select_rect(w, true).into_iter().collect();
+        doc.last_crossing = Some(w);
+        run(&mut doc, &["s", "0,0", "0,5"]);
+        assert_eq!(doc.drawing().entities[&line].shape, Shape::Line { a: v2(0., 0.), b: v2(10., 5.) });
+    }
+
+    #[test]
+    fn matchprop_copies_properties() {
+        let mut doc = Document::default();
+        let src = doc.add_shape(Shape::Line { a: v2(0., 0.), b: v2(1., 0.) });
+        let mut e = doc.drawing().entities[&src].clone();
+        e.color = Color::Aci(3);
+        e.lineweight = 50;
+        e.linetype = Some("DASHED".into());
+        doc.replace_entity(src, e);
+        let dst = doc.add_shape(Shape::Circle { center: v2(5., 5.), radius: 1.0 });
+        let mut p = run(&mut doc, &["ma"]);
+        p.submit_entity(src, v2(0.5, 0.), &mut doc);
+        doc.selection.insert(dst);
+        p.submit_text("", &mut doc, None);
+        let d = &doc.drawing().entities[&dst];
+        assert_eq!((d.color, d.lineweight, d.linetype.as_deref()), (Color::Aci(3), 50, Some("DASHED")));
+        assert!(matches!(d.shape, Shape::Circle { .. }), "geometry untouched");
+    }
+}

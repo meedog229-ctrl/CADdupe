@@ -615,6 +615,7 @@ impl LineWorkApp {
                     ("Copy", "COPY"),
                     ("Rotate", "ROTATE"),
                     ("Scale", "SCALE"),
+                    ("Stretch", "STRETCH"),
                     ("Mirror", "MIRROR"),
                     ("Array", "ARRAY"),
                     ("Offset", "OFFSET"),
@@ -622,6 +623,7 @@ impl LineWorkApp {
                     ("Extend", "EXTEND"),
                     ("Fillet", "FILLET"),
                     ("Chamfer", "CHAMFER"),
+                    ("Match Properties", "MATCHPROP"),
                     ("Erase", "ERASE"),
                 ] {
                     if ui.button(label).clicked() {
@@ -734,6 +736,8 @@ impl LineWorkApp {
                 ("⟳ Rotate", "ROTATE", "ROTATE (RO)"),
                 ("⤢ Scale", "SCALE", "SCALE (SC)"),
                 ("⇋ Mirror", "MIRROR", "MIRROR (MI)"),
+                ("↔ Stretch", "STRETCH", "STRETCH (S): crossing window"),
+                ("🖌 Match", "MATCHPROP", "MATCHPROP (MA): copy properties"),
                 ("▦ Array", "ARRAY", "ARRAY (AR)"),
                 ("⫽ Offset", "OFFSET", "OFFSET (O)"),
                 ("✂ Trim", "TRIM", "TRIM (TR)"),
@@ -1092,6 +1096,7 @@ impl LineWorkApp {
 
     fn finish_window(&mut self, a: Vec2, b: Vec2, remove: bool) {
         let crossing = b.x < a.x; // right-to-left drag = crossing
+        self.doc.last_crossing = (crossing && !remove).then(|| Aabb::from_points(a, b));
         let found = self.doc.select_rect(Aabb::from_points(a, b), crossing);
         for h in found {
             if remove {

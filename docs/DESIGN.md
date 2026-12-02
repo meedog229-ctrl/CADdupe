@@ -342,6 +342,17 @@ Text shapes store only a style name, so a process-wide registry maps style names
 
 A line's geometry is each glyph's points mapped through `origin + dir·((x0 + x + y·tan oblique)·h·w) + up·(y·h)`, giving strokes and triangles in world coordinates. The screen caches it per object version, since it doesn't depend on zoom; text under 2 px tall is drawn as its box. Plots emit the strokes as paths and the outlines as even-odd fills.
 
+## Editing additions (implemented)
+
+**STRETCH.** The window is two corners typed or clicked, or the crossing window that made the current selection. Objects crossing it are collected (they must also be on unlocked layers) and `Shape::stretched(window, d)` is applied to each:
+- An object whose definition points all lie inside moves.
+- Lines, polyline vertices (bulges kept), hatch boundary vertices and dimension definition points move one by one, so dimensions re-measure.
+- Splines move their fit points (then are re-interpolated) or control points, through the same code as grip editing.
+- An arc with one end inside keeps its *sagitta* (chord height): the new arc goes through the new chord with bulge `2·s / c`, as in CAD programs.
+- Circles, ellipses, text, blocks and points move only when their center or insertion point is inside.
+
+**MATCHPROP.** Copies layer, color, linetype, linetype scale and lineweight from a source object to the selected objects. Between objects of the same kind it also copies the text style (text and MTEXT), the dimension style, and the hatch pattern, scale and angle.
+
 ## Algorithms for the next phases
 
 GPU batching (wgpu) would only pay off well past 100k entities: tessellation is already cached per zoom level, and drawing is culled through the R-tree. Incremental `.lwk` saves would write only the entities changed since the last save (from the version stamps). With full saves at about 50 ms for 21k entities, they aren't needed yet.
@@ -359,7 +370,8 @@ GPU batching (wgpu) would only pay off well past 100k entities: tessellation is 
    - MOVE, COPY, ROTATE, SCALE, MIRROR, STRETCH, TRIM, EXTEND, OFFSET, FILLET, CHAMFER, ARRAY.
    - Grips and a properties palette.
    - `Affine2` transforms in the kernel.
-   - Deferred: STRETCH (crossing-window vertex move), a properties palette, MATCHPROP, FILLET/CHAMFER on arcs and curves, EXTEND in edge mode, OFFSET self-intersection cleanup for polylines, and grip modes other than stretch.
+   - STRETCH and MATCHPROP were added later (see *Editing additions*).
+   - Deferred: FILLET/CHAMFER on arcs and curves, EXTEND in edge mode, OFFSET self-intersection cleanup for polylines, and grip modes other than stretch.
 3. **Phase 3 — Annotation and organization (done):**
    - MTEXT (TrueType via rustybuzz), HATCH, dimensions with DIMSTYLE, blocks and attributes.
    - Linetype patterns and lineweight display.
