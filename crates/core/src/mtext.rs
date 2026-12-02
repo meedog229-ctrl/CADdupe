@@ -12,7 +12,6 @@
 use crate::draw_cmds::decode_percent_codes;
 use crate::geom::Vec2;
 use crate::model::{HAlign, Shape, VAlign};
-use crate::shape::TEXT_ADVANCE;
 
 /// Convert raw MTEXT contents to paragraphs of plain text.
 pub fn plain_paragraphs(raw: &str) -> Vec<String> {
@@ -87,27 +86,39 @@ fn vulgar_fraction(f: &str) -> Option<char> {
 
 /// Greedy word wrap to at most `max_chars` per line (words longer than a line are split).
 pub fn wrap(text: &str, max_chars: usize) -> Vec<String> {
-    if max_chars == 0 || text.chars().count() <= max_chars {
+    if max_chars == 0 {
+        return vec![text.to_string()];
+    }
+    wrap_by(text, max_chars as f64, |s| s.chars().count() as f64)
+}
+
+/// Greedy word wrap so that `width(line) <= max` (a word wider than a line is split
+/// between characters; every line holds at least one character).
+pub fn wrap_by(text: &str, max: f64, width: impl Fn(&str) -> f64) -> Vec<String> {
+    if max <= 0.0 || width(text) <= max {
         return vec![text.to_string()];
     }
     let mut lines = vec![];
     let mut cur = String::new();
     for word in text.split(' ') {
-        let wlen = word.chars().count();
-        let clen = cur.chars().count();
-        if clen > 0 && clen + 1 + wlen <= max_chars {
-            cur.push(' ');
-            cur.push_str(word);
-            continue;
-        }
-        if clen > 0 {
+        if !cur.is_empty() {
+            let joined = format!("{cur} {word}");
+            if width(&joined) <= max {
+                cur = joined;
+                continue;
+            }
             lines.push(std::mem::take(&mut cur));
         }
-        let mut w: Vec<char> = word.chars().collect();
-        while w.len() > max_chars {
-            lines.push(w.drain(..max_chars).collect());
+        let mut rest: Vec<char> = word.chars().collect();
+        while width(&rest.iter().collect::<String>()) > max && rest.len() > 1 {
+            // The longest prefix that fits (at least one character).
+            let mut n = 1;
+            while n < rest.len() && width(&rest[..n + 1].iter().collect::<String>()) <= max {
+                n += 1;
+            }
+            lines.push(rest.drain(..n).collect());
         }
-        cur = w.into_iter().collect();
+        cur = rest.into_iter().collect();
     }
     lines.push(cur);
     lines
@@ -124,8 +135,8 @@ pub fn layout(s: &Shape) -> Vec<Shape> {
     let Shape::MText { pos, height, width, rotation, attach, contents, style, line_spacing } = s else {
         return vec![];
     };
-    let max_chars = if *width > 0.0 { (width / (TEXT_ADVANCE * height)).floor().max(1.0) as usize } else { 0 };
-    let lines: Vec<String> = plain_paragraphs(contents).iter().flat_map(|p| wrap(p, max_chars)).collect();
+    let measure = |s: &str| crate::font::text_width(s, style, *height, 1.0);
+    let lines: Vec<String> = plain_paragraphs(contents).iter().flat_map(|p| wrap_by(p, *width, measure)).collect();
     let pitch = height * 5.0 / 3.0 * line_spacing.max(0.25);
     let block_h = (lines.len() as f64 - 1.0) * pitch + height;
     let (row, col) = attach_parts(*attach);

@@ -128,6 +128,10 @@ pub struct Drawing {
     pub dimstyles: BTreeMap<String, crate::dim::DimStyle>,
     /// DIMSTYLE: the style new dimensions use.
     pub current_dimstyle: String,
+    /// Text styles by upper-case name (always contains "STANDARD").
+    pub text_styles: BTreeMap<String, crate::font::TextStyle>,
+    /// TEXTSTYLE: the style new text uses.
+    pub current_text_style: String,
     /// LTSCALE: global linetype scale.
     pub ltscale: f64,
     /// Properties given to new objects (CECOLOR, CELTYPE, CELWEIGHT).
@@ -157,11 +161,22 @@ impl Drawing {
             blocks: BTreeMap::new(),
             dimstyles: BTreeMap::from([("STANDARD".to_string(), crate::dim::DimStyle::default())]),
             current_dimstyle: "Standard".into(),
+            text_styles: BTreeMap::from([("STANDARD".to_string(), crate::font::TextStyle::default())]),
+            current_text_style: "Standard".into(),
             ltscale: 1.0,
             cecolor: Color::ByLayer,
             celtype: None,
             celweight: LW_BYLAYER,
         }
+    }
+
+    /// The current text style (TEXTSTYLE), or STANDARD.
+    pub fn current_style(&self) -> &crate::font::TextStyle {
+        self.text_styles
+            .get(&self.current_text_style.to_uppercase())
+            .or_else(|| self.text_styles.get("STANDARD"))
+            .or_else(|| self.text_styles.values().next())
+            .expect("STANDARD text style always exists")
     }
 
     pub fn alloc_handle(&mut self) -> Handle {

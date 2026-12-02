@@ -140,7 +140,7 @@ The residual is exact even though spline derivatives come from central differenc
 
 Direct distance entry follows the resolved cursor, so typing `25` moves along the active polar ray or ortho axis.
 
-**Text model.** Text boxes use a monospace advance of `0.82 × height × width factor` per character. The renderer sizes its monospace font so the rendered width matches that box exactly, so picking, snapping and drawing agree. Justification offsets the box from the alignment point. Bottom alignment accounts for a descender of 0.3 × height.
+**Text model.** A text box is as wide as the sum of its glyph advances × height × width factor (see *Fonts* below). The renderer draws the same glyphs, so picking, snapping and drawing agree. Justification offsets the box from the alignment point. Bottom alignment accounts for a descender of 0.3 × height.
 
 **DXF details.**
 - Mirrored entities (extrusion −Z) get `x → −x`. Arc angles become `θ → π − θ` with start and end swapped; bulges flip sign; text rotation becomes `π − r`. Ellipse parameters negate, because only the parameter direction depends on the normal.
@@ -249,7 +249,7 @@ Fill and pattern use the even-odd rule, so nested islands alternate.
 
 **MTEXT.** Contents keep their raw inline codes for round trips. Display parses them to paragraphs:
 - `\P` breaks a paragraph; argument codes ending in `;` are dropped; stacks `\S a^b;` become `a/b` or a single-character fraction.
-- Paragraphs word-wrap to the box width in the monospace text model.
+- Paragraphs word-wrap to the box width using the style's real glyph widths.
 - Each displayed line becomes a TEXT shape, so rendering and picking are shared with TEXT.
 
 **Linetypes.** Patterns are applied along the flattened, cached path in world units × LTSCALE × object scale. A pattern whose repeat is under 4 px on screen is drawn continuous.
@@ -272,8 +272,8 @@ Fill and pattern use the even-odd rule, so nested islands alternate.
 Model plots fit the extents into the sheet less 10 mm margins, or use a given scale, centred. Layout plots are 1:1: each viewport emits a clip, model space through its transform, then an end-clip, followed by the layout's own objects. Entities on non-plotting, off or frozen layers are skipped; block contents use the ByBlock and layer-0 rules; dimensions and hatches plot as their generated lines and fills; linetypes are dashed in drawing units.
 
 The two backends:
-- **SVG:** y is flipped; strokes use round caps and joins; fills use `fill-rule="evenodd"`. Text is a monospace face stretched with `textLength` to exactly the model's text-box width. Viewports become `clipPath`s.
-- **PDF:** written directly, with no library. A single page; MediaBox in points (72/25.4 per mm); a Flate-compressed content stream (`miniz_oxide`); built-in Courier font with WinAnsiEncoding; xref offsets computed while writing.
+- **SVG:** y is flipped; strokes use round caps and joins; fills use `fill-rule="evenodd"`. Text is drawn as its glyph paths; a transparent monospace text run stretched over the same box keeps it searchable. Viewports become `clipPath`s.
+- **PDF:** written directly, with no library. A single page; MediaBox in points (72/25.4 per mm); a Flate-compressed content stream (`miniz_oxide`); glyphs drawn as paths, plus an invisible (render mode 3) Courier text layer in WinAnsiEncoding for search and copy; xref offsets computed while writing.
   - Paths: `w RG m l S`. Fills: `rg … h f*`. Dots: zero-length round-cap lines.
   - Text: Courier's 0.6 em advance gives `Tf` from the cap height and `Tz` (horizontal scaling) to hit the model's box width.
   - Viewports: `q … re W n … Q`.
@@ -322,6 +322,26 @@ Measured on the 21,390-entity benchmark (release, `perf_10k`):
 
 Unchanged: MOVE of every object takes 210 ms, window selection of all 92 ms, native save and load 50 ms each, DXF write 210 ms, and opening a document (block/dimension expansion plus the R-tree) 100 ms.
 
+## Fonts (implemented)
+
+CAD drawings name fonts through **text styles** (the STYLE table): a style holds a font file, a fixed height (0 = ask), a width factor and an oblique angle. TEXT and MTEXT use the current style (TEXTSTYLE, chosen on the toolbar or with `STYLE`). Styles are read from and written to DXF (codes 3, 4, 40, 41, 50; a TrueType family named only in the ACAD extended data becomes `family.ttf`) and saved in `.lwk` files.
+
+There are two kinds of font, as in CAD programs:
+
+- **Stroke fonts (`.shx` names).** The classic CAD fonts are single-stroke fonts descended from the public-domain Hershey fonts (1967). We ship the Hershey data (`crates/core/fonts/hershey`, with its required acknowledgement in `NOTICE`) rather than any vendor's font files.
+  - `txt`, `simplex`, `romans` and unknown names use Roman Simplex; `romand` uses Duplex; `romant`/`romanc` Triplex; `italic*` Italic; `greek*` Greek; `script*` Script.
+  - A `.jhf` glyph is a list of strokes on a grid whose capitals span y = −12…9. Scaling by 1/21 about the baseline (y = 9) gives *cap-height units*: the baseline is 0 and capitals reach 1, which is what a CAD text height means. The left and right bearings give the advance.
+  - The CAD symbols °, ± and ⌀ (`%%d %%p %%c`) are drawn in the same stroke style.
+- **TrueType/OpenType fonts (`.ttf`, `.otf`, `.ttc`).** These are loaded from the system font folders (Windows, macOS, Linux, `$LINEWORK_FONTS`) and parsed with `ttf-parser`.
+  - Lookup order: the named file, then a metric-compatible substitute (Arial → Liberation Sans/Arimo, Times New Roman → Liberation Serif/Tinos, Courier New → Liberation Mono, Calibri → Carlito…), then any common sans-serif, then the stroke font. A substitute keeps every line the same width as with the original font, so justification, wrapping and dimension text don't move.
+  - Outlines are scaled by the font's cap height (OS/2, else the height of "H"). Quadratic and cubic segments are flattened to 1/1000 em, closer than a pixel at any practical zoom.
+  - Glyphs are filled using even-odd nesting: a contour inside an odd number of others is a hole of its parent. Each glyph is triangulated once (earcut) and cached.
+  - Characters a stroke font lacks (accents, ½, CJK…) come from the fallback sans-serif.
+
+Text shapes store only a style name, so a process-wide registry maps style names to fonts. It is refreshed when a drawing is loaded and whenever `STYLE` changes a style. A style change also re-records every text-bearing object: their boxes, block contents and dimension graphics follow the new widths, and the edit adds nothing to undo.
+
+A line's geometry is each glyph's points mapped through `origin + dir·((x0 + x + y·tan oblique)·h·w) + up·(y·h)`, giving strokes and triangles in world coordinates. The screen caches it per object version, since it doesn't depend on zoom; text under 2 px tall is drawn as its box. Plots emit the strokes as paths and the outlines as even-odd fills.
+
 ## Algorithms for the next phases
 
 GPU batching (wgpu) would only pay off well past 100k entities: tessellation is already cached per zoom level, and drawing is culled through the R-tree. Incremental `.lwk` saves would write only the entities changed since the last save (from the version stamps). With full saves at about 50 ms for 21k entities, they aren't needed yet.
@@ -353,16 +373,16 @@ GPU batching (wgpu) would only pay off well past 100k entities: tessellation is 
 ## Known limitations
 
 - Polyline widths are stored and exported but not drawn.
-- MTEXT is displayed as plain text in one monospace face: fonts, colors, heights and underlines set by inline codes are ignored, though the codes are kept.
+- MTEXT uses its style's font throughout: fonts, colors, heights and underlines set by inline codes are ignored, though the codes are kept.
 - Hatches are not associative (they don't follow boundary edits). Fit-point-only spline edges in imported hatches are interpolated by us and may differ slightly from the source program's curve.
 - Dimensions are not associative; ordinate dimensions and leaders aren't supported yet. Imported dimensions are redrawn with our style rules, so their look may differ while the measurement is the same.
 - Layouts: viewports are views only (model space is edited on the Model tab); there are no per-viewport layer freezes, plot style tables or multi-page plots. DXF export includes the first layout's paper space only.
-- PDF and SVG plots use one monospace font for all text. PDF text is limited to the Windows-1252 character set, with ⌀ printed as Ø.
+- The searchable text layer in PDFs is limited to the Windows-1252 character set (the visible glyphs are not).
 - EXPLODE works one level at a time. Block definitions aren't part of undo (references are).
 - Binary DXF isn't supported.
 - DWG needs LibreDWG installed (its `dwg2dxf` and `dxf2dwg` programs). DWGOUT writes R2000 only, and LibreDWG calls its DWG writer experimental, so check important files in the program that will receive them. Opening a large DWG blocks the window while it converts.
 - A HATCH pick that encloses nothing, in the middle of a large dense drawing, still builds the whole drawing's planar graph (1.6 s at 21k objects).
-- Text uses one built-in monospace font for every style.
+- Text has no kerning, as in CAD programs. Big fonts (Asian `.shx`) are kept in styles but drawn with the fallback TrueType font. Per-text oblique angles and backwards/upside-down flags aren't modelled; the style's oblique angle applies.
 - Typed angles for ELLIPSE arcs are measured from the X axis, not from the major axis.
 - DXF output is validated with ezdxf's auditor, not yet in other CAD programs.
 - FILLET and CHAMFER work on lines and polyline corners only, not on arcs, circles or splines.

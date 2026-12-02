@@ -683,7 +683,11 @@ impl Command for TextCmd {
         use TextState::*;
         self.state = match (self.state, input) {
             (Start, Input::Keyword("Justify")) => Justify,
-            (Start, Input::Point(p)) => Height(p),
+            // A style with a fixed height doesn't ask for one.
+            (Start, Input::Point(p)) => match cx.doc.drawing().current_style().height {
+                h if h > 0.0 => Rotation { pos: p, height: h },
+                _ => Height(p),
+            },
             (Justify, Input::Keyword(k)) => {
                 let j = JUSTIFY.iter().find(|j| j.0 == k).unwrap();
                 (self.halign, self.valign) = (j.1, j.2);
@@ -705,8 +709,8 @@ impl Command for TextCmd {
                     height,
                     rotation,
                     value: decode_percent_codes(&t),
-                    style: "Standard".into(),
-                    width_factor: 1.0,
+                    style: cx.doc.drawing().current_style().name.clone(),
+                    width_factor: cx.doc.drawing().current_style().width,
                     halign: self.halign,
                     valign: self.valign,
                 });
@@ -980,7 +984,7 @@ impl Command for MTextCmd {
                         rotation: self.rotation,
                         attach: self.attach,
                         contents: self.paragraphs.join("\\P"),
-                        style: "Standard".into(),
+                        style: cx.doc.drawing().current_style().name.clone(),
                         line_spacing: 1.0,
                     });
                 }
@@ -1102,5 +1106,154 @@ impl Command for TextEditCmd {
             _ => {}
         }
         self.prompt(cx.doc)
+    }
+}
+
+/// STYLE (command-line form): create or change a text style and make it current.
+/// `?` lists the styles; the font may be a TrueType file (`arial.ttf`) or a stroke font
+/// (`simplex.shx`, `romand.shx`, `txt` …).
+pub struct StyleCmd {
+    state: StyleState,
+    style: crate::font::TextStyle,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum StyleState {
+    Name,
+    Font,
+    Height,
+    Width,
+    Oblique,
+}
+
+impl StyleCmd {
+    pub fn new() -> StyleCmd {
+        StyleCmd { state: StyleState::Name, style: crate::font::TextStyle::default() }
+    }
+
+    fn prompt(&self, doc: &Document) -> Step {
+        let s = &self.style;
+        Step::Next(match self.state {
+            StyleState::Name => Prompt::text("Enter name of text style or [?]")
+                .default_value(doc.drawing().current_style().name.clone()),
+            StyleState::Font => Prompt::text("Specify font file name (TrueType or SHX, e.g. arial.ttf, simplex.shx)")
+                .default_value(s.font.clone()),
+            StyleState::Height => {
+                Prompt::new_distance_free("Specify height of text (0 = ask each time)").default_value(fmt_len(s.height))
+            }
+            StyleState::Width => Prompt::new_distance_free("Specify width factor").default_value(fmt_len(s.width)),
+            StyleState::Oblique => Prompt::new_distance_free("Specify obliquing angle (degrees)")
+                .default_value(crate::commands::fmt_deg(s.oblique)),
+        })
+    }
+
+    fn finish(&mut self, cx: &mut Ctx) -> Step {
+        let st = self.style.clone();
+        let font = crate::font::resolve_font(&st.font);
+        cx.doc.set_text_style(st.clone());
+        cx.doc.set_current_text_style(&st.name);
+        cx.message(format!("{} is now the current text style ({}).", st.name, font.label));
+        Step::Done
+    }
+}
+
+impl Default for StyleCmd {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Command for StyleCmd {
+    fn start(&mut self, cx: &mut Ctx) -> Step {
+        self.prompt(cx.doc)
+    }
+
+    fn input(&mut self, input: Input, cx: &mut Ctx) -> Step {
+        use StyleState::*;
+        match (self.state, input) {
+            (Name, Input::Text(t)) if t.trim() == "?" => {
+                let list: Vec<String> =
+                    cx.doc.drawing().text_styles.values().map(|s| format!("{} ({})", s.name, s.font)).collect();
+                cx.message(format!("Text styles: {}", list.join(", ")));
+            }
+            (Name, input @ (Input::Text(_) | Input::Enter)) => {
+                let name = match input {
+                    Input::Text(t) if !t.trim().is_empty() => t.trim().to_string(),
+                    _ => cx.doc.drawing().current_style().name.clone(),
+                };
+                self.style = match cx.doc.drawing().text_styles.get(&name.to_ascii_uppercase()) {
+                    Some(s) => s.clone(),
+                    None => {
+                        cx.message(format!("New style {name}."));
+                        crate::font::TextStyle { name, ..cx.doc.drawing().current_style().clone() }
+                    }
+                };
+                self.state = Font;
+            }
+            (Font, Input::Text(t)) if !t.trim().is_empty() => {
+                self.style.font = t.trim().trim_matches('"').to_string();
+                self.state = Height;
+            }
+            (Font, _) => self.state = Height,
+            (Height, Input::Distance(h)) if h >= 0.0 => {
+                self.style.height = h;
+                self.state = Width;
+            }
+            (Height, Input::Enter) => self.state = Width,
+            (Width, Input::Distance(w)) if w > 0.0 => {
+                self.style.width = w;
+                self.state = Oblique;
+            }
+            (Width, Input::Enter) => self.state = Oblique,
+            (Oblique, Input::Distance(a)) if a.abs() <= 85.0 => {
+                self.style.oblique = a.to_radians();
+                return self.finish(cx);
+            }
+            (Oblique, Input::Enter) => return self.finish(cx),
+            _ => cx.message("Invalid value."),
+        }
+        self.prompt(cx.doc)
+    }
+
+    fn transactional(&self) -> bool {
+        false // the style change makes its own (refresh-only) transaction
+    }
+}
+
+#[cfg(test)]
+mod style_tests {
+    use crate::command::Processor;
+    use crate::document::Document;
+    use crate::model::Shape;
+
+    #[test]
+    fn style_command_creates_style_and_text_uses_it() {
+        let mut doc = Document::default();
+        let mut p = Processor::default();
+        for t in ["style", "Notes", "romans.shx", "0", "0.8", "15"] {
+            p.submit_text(t, &mut doc, None);
+        }
+        let st = doc.drawing().current_style().clone();
+        assert_eq!((st.name.as_str(), st.font.as_str(), st.width), ("Notes", "romans.shx", 0.8));
+        assert!((st.oblique - 15f64.to_radians()).abs() < 1e-12);
+        assert!(p.log.iter().any(|l| l.contains("Roman Simplex")), "{:?}", p.log);
+        for t in ["text", "0,0", "2", "0", "HELLO", ""] {
+            p.submit_text(t, &mut doc, None);
+        }
+        let t = doc.drawing().entities.values().last().unwrap();
+        let Shape::Text { style, width_factor, .. } = &t.shape else { panic!() };
+        assert_eq!((style.as_str(), *width_factor), ("Notes", 0.8));
+        let g = t.shape.text_geometry().unwrap();
+        assert!(!g.strokes.is_empty() && g.tri_indices.is_empty(), "stroke font: lines, no fill");
+        // Changing the style's width factor default doesn't touch existing text; changing
+        // the font refreshes its box.
+        let before = t.shape.bbox();
+        for t in ["style", "Notes", "romant.shx", "", "", ""] {
+            p.submit_text(t, &mut doc, None);
+        }
+        let after = doc.drawing().entities.values().last().unwrap().shape.bbox();
+        let h = *doc.drawing().entities.keys().last().unwrap();
+        assert_eq!(doc.index().box_of(h), Some(after));
+        assert!(after != before, "triplex is wider than simplex");
     }
 }

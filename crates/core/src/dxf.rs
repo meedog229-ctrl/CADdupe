@@ -240,6 +240,7 @@ pub fn read_dxf(bytes: &[u8]) -> Result<(Drawing, DxfReport), DxfError> {
                             (1, "$ACADVER") => rep.version = Some(p.value.to_string()),
                             (8, "$CLAYER") => current_layer_name = Some(p.value.to_string()),
                             (2, "$DIMSTYLE") => d.current_dimstyle = p.value.to_string(),
+                            (7, "$TEXTSTYLE") => d.current_text_style = p.value.to_string(),
                             (40, "$LTSCALE") => d.ltscale = parse_f64(p)?,
                             (62, "$CECOLOR") => d.cecolor = Color::from_dxf(parse_f64(p)? as i16),
                             (6, "$CELTYPE") => {
@@ -278,6 +279,28 @@ pub fn read_dxf(bytes: &[u8]) -> Result<(Drawing, DxfReport), DxfError> {
                     if w > 1.0 && h > 1.0 {
                         (l.width, l.height) = (w.max(h), w.min(h));
                     }
+                }
+            }
+            // Text styles; entries flagged as shape files (70 bit 1) define no style.
+            "TABLES" if r.kind == "STYLE" && r.int(70)?.unwrap_or(0) & 1 == 0 => {
+                if let Some(name) = r.str(2).filter(|n| !n.is_empty()) {
+                    // TrueType styles may name only the family (extended data, code 1000).
+                    let font = match r.str(3).filter(|f| !f.trim().is_empty()) {
+                        Some(f) => f.to_string(),
+                        None => match r.str(1000).filter(|f| !f.trim().is_empty()) {
+                            Some(family) => format!("{}.ttf", family.to_ascii_lowercase().replace(' ', "")),
+                            None => "txt".into(),
+                        },
+                    };
+                    let ts = crate::font::TextStyle {
+                        name: name.to_string(),
+                        font,
+                        bigfont: r.str(4).unwrap_or("").to_string(),
+                        height: r.f64(40)?.filter(|v| *v > 0.0).unwrap_or(0.0),
+                        width: r.f64(41)?.filter(|v| *v > 0.0).unwrap_or(1.0),
+                        oblique: r.f64(50)?.unwrap_or(0.0).to_radians(),
+                    };
+                    d.text_styles.insert(name.to_ascii_uppercase(), ts);
                 }
             }
             "TABLES" if r.kind == "DIMSTYLE" => {
@@ -1111,7 +1134,8 @@ pub fn write_dxf(d: &Drawing) -> String {
             ltypes.insert(key, Linetype::new(&name, "", &[]));
         }
     }
-    let mut styles: BTreeSet<String> = BTreeSet::from(["Standard".to_string()]);
+    let mut styles: BTreeSet<String> = d.text_styles.values().map(|s| s.name.clone()).collect();
+    styles.insert(d.current_style().name.clone());
     // Every shape that can carry a text style: model space, block contents, attributes.
     let mut all: Vec<&Shape> =
         d.entities.values().chain(d.blocks.values().flat_map(|b| b.entities.iter())).map(|e| &e.shape).collect();
@@ -1149,6 +1173,8 @@ pub fn write_dxf(d: &Drawing) -> String {
     }
     w.pair(9, "$DIMSTYLE");
     w.pair(2, &d.current_dimstyle);
+    w.pair(9, "$TEXTSTYLE");
+    w.pair(7, &d.current_style().name);
     w.pair(9, "$CLAYER");
     w.pair(8, layer_name(d.current_layer));
     w.pair(9, "$LTSCALE");
@@ -1226,15 +1252,21 @@ pub fn write_dxf(d: &Drawing) -> String {
     for s in &styles {
         let h = w.handle();
         w.record("STYLE", h, t, "AcDbTextStyleTableRecord");
+        // Styles only referenced by text get the STANDARD style's font.
+        let ts = d
+            .text_styles
+            .get(&s.to_ascii_uppercase())
+            .cloned()
+            .unwrap_or_else(|| crate::font::TextStyle { name: s.clone(), ..d.current_style().clone() });
         w.pair(2, s);
         w.pair(70, 0);
-        w.real(40, 0.0);
-        w.real(41, 1.0);
-        w.real(50, 0.0);
+        w.real(40, ts.height);
+        w.real(41, ts.width);
+        w.real(50, (ts.oblique.to_degrees() * 1e9).round() / 1e9);
         w.pair(71, 0);
         w.real(42, 2.5);
-        w.pair(3, "DejaVuSans.ttf");
-        w.pair(4, "");
+        w.pair(3, &ts.font);
+        w.pair(4, &ts.bigfont);
     }
     w.pair(0, "ENDTAB");
 
@@ -1776,6 +1808,12 @@ mod tests {
         assert_eq!(back.linetypes, d.linetypes);
         assert_eq!(back.blocks, d.blocks);
         assert_eq!(back.dimstyles, d.dimstyles);
+        assert_eq!(back.text_styles.len(), d.text_styles.len());
+        for (k, s) in &d.text_styles {
+            let b = &back.text_styles[k];
+            assert_eq!((&b.name, &b.font, b.width), (&s.name, &s.font, s.width));
+            assert!((b.oblique - s.oblique).abs() < 1e-12);
+        }
         assert_eq!(back.ltscale, d.ltscale);
         // $HANDSEED is above every handle in the file.
         let seed = text.split("$HANDSEED\n  5\n").nth(1).unwrap().lines().next().unwrap();

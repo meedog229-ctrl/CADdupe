@@ -10,6 +10,8 @@ use std::f64::consts::{FRAC_PI_2, TAU};
 
 /// Character advance as a fraction of text height (monospace text model). The renderer fits
 /// its font to this width, so picking, snapping and drawing all agree on the text box.
+/// Average advance of a character, as a multiple of the text height: only for estimates
+/// where no text exists yet (real widths come from `font::text_width`).
 pub const TEXT_ADVANCE: f64 = 0.82;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -384,13 +386,21 @@ impl Shape {
         }
     }
 
+    /// The glyphs of a single-line text, in world coordinates (strokes for stroke fonts,
+    /// filled outlines for TrueType fonts).
+    pub fn text_geometry(&self) -> Option<crate::font::TextGeometry> {
+        let Shape::Text { height, value, width_factor, style, .. } = self else { return None };
+        let f = self.text_frame()?;
+        Some(crate::font::layout_line(value, style).geometry(f.origin, f.dir, f.up, *height, *width_factor))
+    }
+
     pub fn text_frame(&self) -> Option<TextFrame> {
-        let Shape::Text { pos, height, rotation, value, width_factor, halign, valign, .. } = self else {
+        let Shape::Text { pos, height, rotation, value, width_factor, halign, valign, style } = self else {
             return None;
         };
         let dir = Vec2::from_polar(1.0, *rotation);
         let up = dir.perp();
-        let width = value.chars().count() as f64 * TEXT_ADVANCE * height * width_factor;
+        let width = crate::font::text_width(value, style, *height, *width_factor);
         let dx = match halign {
             HAlign::Left => 0.0,
             HAlign::Center => -width / 2.0,
@@ -699,7 +709,8 @@ mod tests {
             valign: VAlign::Baseline,
         };
         let f = t.text_frame().unwrap();
-        let w = 4.0 * TEXT_ADVANCE * 2.0;
+        let w = crate::font::text_width("ABCD", "Standard", 2.0, 1.0);
+        assert!(w > 4.0 && w < 12.0, "{w}");
         assert!(f.origin.dist(v2(10., -w)) < 1e-9, "right-aligned, rotated 90°");
         assert_eq!(t.distance_to(v2(9.0, -1.0)), 0.0);
         assert!(t.touches_rect(&Aabb::from_points(v2(9.5, -1.), v2(20., -0.5))));

@@ -2,8 +2,8 @@
 
 use crate::view::View;
 use eframe::egui::{
-    self, epaint::TextShape, pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, Event, FontId, Key, Modifiers,
-    PointerButton, Pos2, Rect, Sense, Shape as EShape, Stroke, StrokeKind,
+    self, pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, Event, FontId, Key, Modifiers, PointerButton, Pos2,
+    Rect, Sense, Shape as EShape, Stroke, StrokeKind,
 };
 use linework_core::command::{Processor, PromptKind, Request};
 use linework_core::draw_cmds::TextEditCmd;
@@ -11,6 +11,7 @@ use linework_core::model::{
     aci_rgb, Color, Drawing, Entity, Handle, Layer, Shape, SnapKind, LW_BYBLOCK, LW_BYLAYER, LW_DEFAULT,
 };
 use linework_core::modify_cmds::GripCmd;
+use linework_core::shape::TextFrame;
 use linework_core::snap::{resolve_cursor, PolarTrack, Resolved, SnapModes};
 use linework_core::{dwg, dxf, store, Aabb, Document, Vec2};
 use std::collections::HashMap;
@@ -674,6 +675,9 @@ impl LineWorkApp {
                 if ui.button("Properties   Ctrl+1").clicked() {
                     self.show_props = true;
                 }
+                if ui.button("Text Style…").clicked() {
+                    self.command("STYLE");
+                }
                 if ui.button("Drafting Settings…").clicked() {
                     self.show_settings = true;
                 }
@@ -719,6 +723,9 @@ impl LineWorkApp {
             if ui.button("Layers…").on_hover_text("Layer manager (LA)").clicked() {
                 self.show_layers = true;
             }
+            ui.separator();
+            ui.label("Text style:");
+            self.text_style_combo(ui);
         });
         ui.horizontal(|ui| {
             for (label, cmd, tip) in [
@@ -757,6 +764,29 @@ impl LineWorkApp {
                 }
             }
         });
+    }
+
+    /// TEXTSTYLE: the style new text uses; the hover text names the font behind it.
+    fn text_style_combo(&mut self, ui: &mut egui::Ui) {
+        let d = self.doc.drawing();
+        let current = d.current_style().name.clone();
+        let names: Vec<String> = d.text_styles.values().map(|s| s.name.clone()).collect();
+        let font = d.current_style().font.clone();
+        let label = linework_core::font::font_of_style(&current).label.clone();
+        let mut chosen = current.clone();
+        egui::ComboBox::from_id_salt("current-text-style")
+            .width(110.0)
+            .selected_text(&current)
+            .show_ui(ui, |ui| {
+                for n in &names {
+                    ui.selectable_value(&mut chosen, n.clone(), n);
+                }
+            })
+            .response
+            .on_hover_text(format!("Font: {font} → {label}\nSTYLE (ST) creates or changes styles"));
+        if chosen != current {
+            self.doc.set_current_text_style(&chosen);
+        }
     }
 
     fn layer_combo(&mut self, ui: &mut egui::Ui) {
@@ -1188,7 +1218,10 @@ impl LineWorkApp {
                                 tess.get_with((h, i as u32 + 1), version, || triangulate(&child.hatch_polygons()));
                             painter.add(mesh_of(tris, &view, rect, color));
                         }
-                        Shape::Text { .. } => draw_shape(painter, &view, rect, child, stroke, false),
+                        Shape::Text { .. } => {
+                            let lines = tess.text((h, i as u32 + 1), version, child);
+                            draw_text_cached(painter, &view, rect, &lines, stroke, false);
+                        }
                         _ => {
                             let paths = tess.get((h, i as u32 + 1), version, child, &(vec![], 1.0), &view);
                             draw_paths(painter, &view, rect, paths, stroke, selected);
@@ -1200,7 +1233,10 @@ impl LineWorkApp {
                 for (i, child) in cache.iter().enumerate() {
                     let Some(color) = d.child_color(e, child) else { continue };
                     let st = Stroke::new(width, ink(color, light));
-                    if matches!(child.shape, Shape::Text { .. } | Shape::MText { .. } | Shape::Point { .. }) {
+                    if matches!(child.shape, Shape::Text { .. } | Shape::MText { .. }) {
+                        let lines = tess.text((h, i as u32 + 1), version, &child.shape);
+                        draw_text_cached(painter, &view, rect, &lines, st, selected);
+                    } else if matches!(child.shape, Shape::Point { .. }) {
                         draw_shape(painter, &view, rect, &child.shape, st, selected);
                     } else {
                         let pattern = match child.linetype.as_deref() {
@@ -1211,13 +1247,21 @@ impl LineWorkApp {
                         draw_paths(painter, &view, rect, paths, st, selected);
                     }
                 }
-                for a in attribs.iter().filter(|a| !a.invisible) {
-                    draw_shape(painter, &view, rect, &a.text, stroke, selected);
+                for (j, a) in attribs.iter().enumerate().filter(|(_, a)| !a.invisible) {
+                    let lines = tess.text((h, 1_000_000 + j as u32), version, &a.text);
+                    draw_text_cached(painter, &view, rect, &lines, stroke, selected);
                 }
-            } else if matches!(
-                e.shape,
-                Shape::Text { .. } | Shape::MText { .. } | Shape::Point { .. } | Shape::AttDef { .. }
-            ) {
+            } else if matches!(e.shape, Shape::Text { .. } | Shape::MText { .. } | Shape::AttDef { .. }) {
+                let lines = tess.text((h, 0), self.doc.version_of(h), &e.shape);
+                // MTEXT lines show the paragraph's box when selected, not each line's.
+                let line_sel = selected && !matches!(e.shape, Shape::MText { .. });
+                draw_text_cached(painter, &view, rect, &lines, stroke, line_sel);
+                if let (true, Shape::MText { .. }, Some(f)) = (selected, &e.shape, e.shape.box_frame()) {
+                    let mut ring: Vec<Pos2> = f.corners().iter().map(|p| view.to_screen(*p, rect)).collect();
+                    ring.push(ring[0]);
+                    painter.extend(EShape::dashed_line(&ring, stroke, 4.0, 3.0));
+                }
+            } else if matches!(e.shape, Shape::Point { .. }) {
                 draw_shape(painter, &view, rect, &e.shape, stroke, selected);
             } else {
                 let pattern = d.effective_pattern(e);
@@ -1666,6 +1710,29 @@ struct TessCache {
     map: HashMap<(Handle, u32), CachedPaths>,
     /// Zoom-independent entries (see `get_with`).
     fixed: HashMap<(Handle, u32), (u64, Paths)>,
+    /// Text lines with their glyph geometry (built on first readable draw).
+    text: HashMap<(Handle, u32), (u64, std::rc::Rc<TextLines>)>,
+}
+
+/// One displayed line of text: the single-line shape, its box, and its glyphs in world
+/// coordinates (zoom-independent, so built once per edit).
+type TextLines = Vec<(Shape, TextFrame, std::cell::OnceCell<linework_core::font::TextGeometry>)>;
+
+/// The single-line texts a text-like shape displays.
+fn text_lines(s: &Shape) -> TextLines {
+    let lines = match s {
+        Shape::Text { .. } => vec![s.clone()],
+        Shape::MText { .. } => linework_core::mtext::layout(s),
+        Shape::AttDef { .. } => s.attdef_display().into_iter().collect(),
+        _ => vec![],
+    };
+    lines
+        .into_iter()
+        .filter_map(|l| {
+            let f = l.text_frame()?;
+            Some((l, f, std::cell::OnceCell::new()))
+        })
+        .collect()
 }
 
 type Paths = Vec<Vec<Vec2>>;
@@ -1673,6 +1740,14 @@ type Paths = Vec<Vec<Vec2>>;
 type CachedPaths = (u64, u64, Paths);
 
 impl TessCache {
+    fn text(&mut self, h: (Handle, u32), version: u64, s: &Shape) -> std::rc::Rc<TextLines> {
+        let entry = self.text.entry(h).or_insert_with(|| (u64::MAX, Default::default()));
+        if entry.0 != version {
+            *entry = (version, std::rc::Rc::new(text_lines(s)));
+        }
+        entry.1.clone()
+    }
+
     /// Cached zoom-independent geometry (hatch patterns, fills), rebuilt when the entity changes.
     fn get_with(&mut self, h: (Handle, u32), version: u64, build: impl FnOnce() -> Vec<Vec<Vec2>>) -> &Vec<Vec<Vec2>> {
         // Stored under a key no zoom bucket can produce, so zooming never discards it.
@@ -1783,10 +1858,42 @@ fn draw_shape(painter: &egui::Painter, view: &View, rect: Rect, s: &Shape, strok
     }
 }
 
-/// Text is laid out in a monospace font sized so its width matches the model's text box
-/// exactly, so what you see is what picking and snapping use.
+/// Text is drawn from its font's glyphs (see `linework_core::font`): the same geometry the
+/// plotter writes and the same box picking and snapping use.
 fn draw_text(painter: &egui::Painter, view: &View, rect: Rect, s: &Shape, stroke: Stroke, selected: bool) {
-    let (Some(frame), Shape::Text { value, .. }) = (s.text_frame(), s) else { return };
+    for (line, frame, geom) in text_lines(s) {
+        draw_text_line(painter, view, rect, &line, &frame, &geom, stroke, selected);
+    }
+}
+
+/// Draw cached text lines; a selected MTEXT also shows its whole box.
+fn draw_text_cached(
+    painter: &egui::Painter,
+    view: &View,
+    rect: Rect,
+    lines: &TextLines,
+    stroke: Stroke,
+    selected: bool,
+) {
+    for (line, frame, geom) in lines {
+        draw_text_line(painter, view, rect, line, frame, geom, stroke, selected);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_text_line(
+    painter: &egui::Painter,
+    view: &View,
+    rect: Rect,
+    s: &Shape,
+    frame: &TextFrame,
+    geom: &std::cell::OnceCell<linework_core::font::TextGeometry>,
+    stroke: Stroke,
+    selected: bool,
+) {
+    if !view.visible(rect).intersects(&frame_box(frame)) {
+        return;
+    }
     let c = frame.corners().map(|p| view.to_screen(p, rect));
     let screen_h = frame.height * view.scale;
     if selected || screen_h < 2.0 {
@@ -1802,20 +1909,25 @@ fn draw_text(painter: &egui::Painter, view: &View, rect: Rect, s: &Shape, stroke
             return;
         }
     }
-    let probe = painter.layout_no_wrap(value.clone(), FontId::monospace(100.0), stroke.color);
-    if probe.size().x <= 0.0 {
-        return;
+    let g = geom.get_or_init(|| s.text_geometry().unwrap_or_default());
+    // Stroke fonts: polylines in the entity's pen; TrueType fonts: filled glyphs.
+    if !g.strokes.is_empty() {
+        draw_paths(painter, view, rect, &g.strokes, stroke, false);
     }
-    let size = (100.0 * frame.width * view.scale / probe.size().x as f64) as f32;
-    if !(1.0..=2000.0).contains(&size) {
-        return;
+    if !g.tri_indices.is_empty() {
+        let mut mesh = egui::epaint::Mesh::default();
+        mesh.vertices.reserve(g.tri_vertices.len());
+        for p in &g.tri_vertices {
+            mesh.colored_vertex(view.to_screen(*p, rect), stroke.color);
+        }
+        mesh.indices = g.tri_indices.clone();
+        painter.add(EShape::mesh(mesh));
     }
-    let galley = painter.layout_no_wrap(value.clone(), FontId::monospace(size), stroke.color);
-    let center = view.to_screen(frame.origin + frame.dir * (frame.width / 2.0) + frame.up * (frame.height / 2.0), rect);
-    let angle = -(frame.dir.angle() as f32); // world CCW → screen clockwise
-                                             // The galley box includes descenders; nudge so the cap height is centred in the frame.
-    let pos = center - galley.size() / 2.0 + vec2(0.0, galley.size().y * 0.06);
-    painter.add(TextShape::new(pos, galley, stroke.color).with_angle_and_anchor(angle, Align2::CENTER_CENTER));
+}
+
+fn frame_box(f: &TextFrame) -> Aabb {
+    let c = f.corners();
+    c.iter().fold(Aabb::from_points(c[0], c[0]), |b, p| b.union(Aabb::from_points(*p, *p)))
 }
 
 fn draw_polar_track(painter: &egui::Painter, view: &View, rect: Rect, t: &PolarTrack) {
@@ -2070,33 +2182,8 @@ type EntityEdit = Box<dyn Fn(&mut Entity)>;
 /// Triangulate even-odd polygons (outer loop + holes) into triangles (3-point paths).
 /// Each loop that lies inside an odd number of others is a hole of its container.
 fn triangulate(polys: &[Vec<Vec2>]) -> Vec<Vec<Vec2>> {
-    let inside = |p: Vec2, poly: &Vec<Vec2>| linework_core::hatch::inside(std::slice::from_ref(poly), p);
-    let depth: Vec<usize> = polys
-        .iter()
-        .enumerate()
-        .map(|(i, p)| polys.iter().enumerate().filter(|(j, q)| *j != i && !p.is_empty() && inside(p[0], q)).count())
-        .collect();
-    let mut out = vec![];
-    for (i, outer) in polys.iter().enumerate().filter(|(i, _)| depth[*i].is_multiple_of(2)) {
-        // Holes: loops one level deeper that sit inside this outer loop.
-        let holes: Vec<&Vec<Vec2>> = polys
-            .iter()
-            .enumerate()
-            .filter(|(j, h)| depth[*j] == depth[i] + 1 && !h.is_empty() && inside(h[0], outer))
-            .map(|(_, h)| h)
-            .collect();
-        let mut data: Vec<f64> = outer.iter().flat_map(|p| [p.x, p.y]).collect();
-        let mut hole_idx = vec![];
-        for h in &holes {
-            hole_idx.push(data.len() / 2);
-            data.extend(h.iter().flat_map(|p| [p.x, p.y]));
-        }
-        if let Ok(idx) = earcutr::earcut(&data, &hole_idx, 2) {
-            let pt = |k: usize| Vec2 { x: data[2 * k], y: data[2 * k + 1] };
-            out.extend(idx.chunks_exact(3).map(|t| vec![pt(t[0]), pt(t[1]), pt(t[2])]));
-        }
-    }
-    out
+    let (v, idx) = linework_core::font::triangulate(polys);
+    idx.chunks_exact(3).map(|t| t.iter().map(|&i| v[i as usize]).collect()).collect()
 }
 
 fn mesh_of(tris: &[Vec<Vec2>], view: &View, rect: Rect, color: Color32) -> EShape {

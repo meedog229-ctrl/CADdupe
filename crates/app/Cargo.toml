@@ -12,5 +12,4 @@ native-dialogs = ["dep:rfd"]
 [dependencies]
 linework-core = { path = "../core" }
 eframe = "0.38"
-earcutr = "0.5"
 rfd = { version = "0.18", optional = true }

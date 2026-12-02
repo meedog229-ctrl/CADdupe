@@ -74,6 +74,9 @@ pub fn sample_drawing() -> Drawing {
         valign: VAlign::Top,
     };
 
+    let mut notes = crate::font::TextStyle::new("Notes", "simplex.shx");
+    (notes.width, notes.oblique) = (0.8, 15f64.to_radians());
+    doc.drawing_mut_for_tests().text_styles.insert("NOTES".into(), notes);
     doc.drawing_mut_for_tests().dimstyles.insert(
         "ARCH".into(),
         crate::dim::DimStyle { name: "Arch".into(), scale: 2.0, decimals: 0, arrow: 3.0, ..Default::default() },
@@ -258,6 +261,24 @@ fn perf_10k() {
         pts += e.shape.flatten(0.01).iter().map(Vec::len).sum::<usize>();
     }
     println!("{n} entities: flatten all at 0.01 tolerance in {:?} ({pts} points)", t.elapsed());
+    let t = Instant::now();
+    let (mut texts, mut gpts) = (0, 0);
+    for e in doc.drawing().entities.values() {
+        let lines: Vec<Shape> = match &e.shape {
+            Shape::Text { .. } => vec![e.shape.clone()],
+            Shape::MText { .. } => crate::mtext::layout(&e.shape),
+            Shape::Dimension { cache, .. } => {
+                cache.iter().filter(|s| matches!(s, Shape::Text { .. })).cloned().collect()
+            }
+            _ => vec![],
+        };
+        for l in lines {
+            let g = l.text_geometry().unwrap();
+            texts += 1;
+            gpts += g.strokes.iter().map(Vec::len).sum::<usize>() + g.tri_vertices.len();
+        }
+    }
+    println!("glyph geometry for {texts} text lines in {:?} ({gpts} points)", t.elapsed());
     let t = Instant::now();
     let mut hits = 0;
     for i in 0..1000 {

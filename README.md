@@ -2,7 +2,7 @@
 
 A clean-room, open-source 2D CAD application written in Rust. It is command-line driven with precision input, object snaps and DXF interchange. Licensed GPL-3.0-or-later.
 
-Built only from public documentation (the DXF reference), open standards and textbook geometry. It contains no third-party CAD code, assets, fonts, hatch patterns or linetype files.
+Built only from public documentation (the DXF reference), open standards and textbook geometry. It contains no third-party CAD code, assets, hatch patterns or linetype files. Its stroke fonts are built from the public-domain Hershey font data (see `crates/core/fonts/hershey/NOTICE`); TrueType fonts come from the operating system.
 
 ![An office plan in model space: brick-hatched walls, partition, table, desk, door swing and dimensions](docs/img/office-model.png)
 
@@ -18,6 +18,7 @@ Built only from public documentation (the DXF reference), open standards and tex
 | Draw | `LINE`, `CIRCLE` (radius, Diameter, 2P, 3P), `ARC` (3-point, Start-Center-End/Angle, Center-Start-End/Angle, Start-End-Center/Angle/Radius), `PLINE` (lines and tangent arcs, Close, Undo), `ELLIPSE` (axis or Center; elliptical Arc), `SPLINE` (through fit points, or by control vertices via Method; Close), `POINT`, `TEXT` (13 justifications, multi-line, `%%d %%p %%c`) |
 | Modify | `MOVE`, `COPY` (multiple), `ROTATE` and `SCALE` (Copy, Reference), `MIRROR` (keep or erase the source; text stays readable), `ARRAY` (Rectangular, Polar), `OFFSET` (distance or Through; lines, arcs, circles, polylines with arcs, and ellipses/splines as fitted splines), `TRIM` and `EXTEND` (quick mode or chosen edges; work on every curve type; Undo inside the command), `FILLET` and `CHAMFER` (two lines, or every corner of a Polyline), `ERASE` |
 | Annotation | `MTEXT` (wrapping paragraph text, 9 attachment points; inline format codes understood), `TEXTEDIT`/double-click editing, `HATCH` (pick internal points with automatic island detection, or select closed objects; solid or pattern; Pattern/sCale/Angle), dimensions `DIMLINEAR` (automatic horizontal/vertical or rotated), `DIMALIGNED`, `DIMANGULAR` (two lines, arc, circle or three points), `DIMRADIUS`, `DIMDIAMETER`, dimension styles (`DIMSTYLE`, `DIMSCALE`, `DIMASZ`, `DIMTXT`, `DIMDEC`…; changing a style updates its dimensions) |
+| Fonts and text styles | `STYLE` and a toolbar style list. **Stroke fonts** named like the classic CAD `.shx` fonts (`txt`, `simplex`, `romans`, `romand`, `romant`, `italic`, `greeks`, `scripts`…) are built from the Hershey fonts those fonts descend from. **TrueType fonts** (`arial.ttf`, `times.ttf`…) are loaded from the system, with metric-compatible substitutes (Liberation, Arimo/Tinos, Carlito) when the original isn't installed. Width factor, oblique angle and fixed height work. Text is drawn and plotted as its real glyphs; PDFs keep an invisible text layer so they stay searchable. |
 | Blocks | `BLOCK` (selection becomes a reference; redefining updates all references), `INSERT` with preview and attribute prompts, `ATTDEF`, `EXPLODE`, attribute editing; nested blocks; non-uniform scale (circles become ellipses exactly); snapping and picking inside block references |
 | Linetypes and properties | Built-in linetypes (own definitions) and DXF-loaded patterns, per-object linetype and scale, `LTSCALE`, lineweight display (LWT), Properties palette (Ctrl+1) for layer, color, linetype, lineweight and scale of the selection or of new objects |
 | Layouts and plotting | Model / layout tabs (right-click to rename or delete, + to add), paper sizes A4–A0, Letter, Tabloid; `MVIEW` viewports showing model space at a scale (`VPSCALE` 1:50 style, `VPCENTER`); `PLOT` model space (paper, orientation, scale or Fit) or a layout 1:1 to **PDF** or **SVG**, with lineweights, linetypes, fills, text and per-viewport clipping; monochrome option |
@@ -39,6 +40,8 @@ Built only from public documentation (the DXF reference), open standards and tex
 | ![Dimensions](docs/img/dimensions.png) | ![Hatch](docs/img/hatch.png) |
 | **Block references, non-uniform scale and attributes** | **Linetypes and the Properties palette** |
 | ![Blocks](docs/img/blocks.png) | ![Linetypes](docs/img/linetypes-properties.png) |
+| **Fonts: TrueType (filled) and stroke fonts, width factor and oblique** | |
+| ![Fonts](docs/img/fonts.png) | |
 | **A layout with a viewport** | **The same layout plotted to PDF (rendered by poppler)** |
 | ![Layout](docs/img/layout.png) | ![PDF plot](docs/img/plot-pdf.png) |
 

@@ -289,7 +289,7 @@ pub fn geometry(kind: &DimKind, style: &DimStyle, text_override: Option<&str>, t
                 Some(tp) if tp.dist(*center) > r => {
                     let end = *center + u * tp.dist(*center);
                     out.push(Shape::Line { a: *point, b: end });
-                    let tw = label.chars().count() as f64 * crate::shape::TEXT_ADVANCE * th;
+                    let tw = crate::font::text_width(&label, "Standard", th, 1.0);
                     let side = if Vec2::from_polar(1.0, rot).dot(u) >= 0.0 { 1.0 } else { -1.0 };
                     let pos = end + Vec2::from_polar(1.0, rot) * (side * (tw / 2.0 + gap)) - up * (th / 2.0);
                     out.push(text(pos, rot, label, th, VAlign::Bottom));

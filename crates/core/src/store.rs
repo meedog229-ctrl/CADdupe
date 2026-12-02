@@ -91,6 +91,9 @@ pub fn save(d: &Drawing, settings: &DraftSettings, path: &Path) -> Result<(), St
             for b in d.blocks.values() {
                 ts.execute(params!["block", b.name, json(b)?])?;
             }
+            for st in d.text_styles.values() {
+                ts.execute(params!["textstyle", st.name, json(st)?])?;
+            }
             for ds in d.dimstyles.values() {
                 ts.execute(params!["dimstyle", ds.name, json(ds)?])?;
             }
@@ -223,6 +226,11 @@ pub fn load(path: &Path) -> Result<(Drawing, Option<DraftSettings>), StoreError>
                 }
                 d.layouts.push(l);
             }
+            if kind == "textstyle" {
+                let st: crate::font::TextStyle =
+                    serde_json::from_str(&data).map_err(|e| StoreError::Corrupt(e.to_string()))?;
+                d.text_styles.insert(st.name.to_ascii_uppercase(), st);
+            }
             if kind == "dimstyle" {
                 let ds: crate::dim::DimStyle =
                     serde_json::from_str(&data).map_err(|e| StoreError::Corrupt(e.to_string()))?;
@@ -264,6 +272,7 @@ struct Header {
     celtype: Option<String>,
     celweight: Option<i16>,
     dimstyle: Option<String>,
+    textstyle: Option<String>,
 }
 
 impl Header {
@@ -274,6 +283,7 @@ impl Header {
             celtype: d.celtype.clone(),
             celweight: Some(d.celweight),
             dimstyle: Some(d.current_dimstyle.clone()),
+            textstyle: Some(d.current_text_style.clone()),
         }
     }
     fn apply(self, d: &mut Drawing) {
@@ -283,6 +293,9 @@ impl Header {
         d.celweight = self.celweight.unwrap_or(crate::model::LW_BYLAYER);
         if let Some(s) = self.dimstyle {
             d.current_dimstyle = s;
+        }
+        if let Some(s) = self.textstyle {
+            d.current_text_style = s;
         }
     }
 }
@@ -354,6 +367,7 @@ mod tests {
         back.resolve_all();
         assert_eq!(back.blocks, all.blocks);
         assert_eq!(back.dimstyles, all.dimstyles);
+        assert_eq!(back.text_styles, all.text_styles);
         let mut ls = back.layouts.clone();
         ls.sort_by_key(|l| l.id);
         assert_eq!(ls, all.layouts);

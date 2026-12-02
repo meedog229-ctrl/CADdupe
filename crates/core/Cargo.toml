@@ -12,3 +12,5 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 thiserror = "2"
 miniz_oxide = "0.8"
+earcutr = "0.5"
+ttf-parser = "0.25"

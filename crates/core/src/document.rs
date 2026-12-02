@@ -356,6 +356,43 @@ impl Document {
         }
     }
 
+    /// Add or change a text style. Everything that shows text is refreshed (boxes, block
+    /// and dimension graphics), since glyph widths may have changed.
+    pub fn set_text_style(&mut self, ts: crate::font::TextStyle) {
+        let key = ts.name.to_ascii_uppercase();
+        self.drawing.text_styles.insert(key, ts);
+        crate::font::register_styles(self.drawing.text_styles.values());
+        self.revision += 1;
+        let users: Vec<(Handle, Entity)> = self
+            .drawing
+            .entities
+            .iter()
+            .filter(|(_, e)| {
+                matches!(
+                    e.shape,
+                    Shape::Text { .. }
+                        | Shape::MText { .. }
+                        | Shape::AttDef { .. }
+                        | Shape::Insert { .. }
+                        | Shape::Dimension { .. }
+                )
+            })
+            .map(|(h, e)| (*h, e.clone()))
+            .collect();
+        // Unchanged entities: `record` refreshes their index boxes and versions, and the
+        // commit drops them from undo (before == after).
+        self.begin("STYLE");
+        for (h, e) in users {
+            self.record(h, Some(Object::Entity(e)));
+        }
+        self.commit();
+    }
+
+    pub fn set_current_text_style(&mut self, name: &str) {
+        self.drawing.current_text_style = name.to_string();
+        self.revision += 1;
+    }
+
     pub fn set_current_dimstyle(&mut self, name: &str) {
         self.drawing.current_dimstyle = name.to_string();
         self.revision += 1;

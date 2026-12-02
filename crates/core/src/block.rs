@@ -293,6 +293,8 @@ impl Drawing {
 
     /// Resolve every Insert (after loading, or after a block was redefined).
     pub fn resolve_all(&mut self) {
+        self.text_styles.entry("STANDARD".into()).or_default();
+        crate::font::register_styles(self.text_styles.values());
         let mut ents = std::mem::take(&mut self.entities);
         for e in ents.values_mut() {
             self.resolve(&mut e.shape);

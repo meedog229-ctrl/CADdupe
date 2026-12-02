@@ -26,7 +26,8 @@ pub enum Item {
         loops: Vec<Vec<Vec2>>,
         rgb: [u8; 3],
     },
-    /// `origin` is the baseline-left corner; `width` the text box width (monospace model).
+    /// Invisible text (for search and copy) over the visible glyphs: `origin` is the
+    /// baseline-left corner, `width` the text box width.
     Text {
         origin: Vec2,
         angle: f64,
@@ -89,7 +90,7 @@ impl Emitter<'_> {
                     self.entity(c, cc, clw);
                 }
                 for a in attribs.iter().filter(|a| !a.invisible) {
-                    self.text(&a.text, rgb);
+                    self.text(&a.text, rgb, lw_mm);
                 }
             }
             Shape::Dimension { cache, .. } => {
@@ -108,15 +109,15 @@ impl Emitter<'_> {
     fn shape(&mut self, s: &Shape, rgb: [u8; 3], lw: f64, pattern: &(Vec<f64>, f64)) {
         let m = self.m;
         match s {
-            Shape::Text { .. } => self.text(s, rgb),
+            Shape::Text { .. } => self.text(s, rgb, lw),
             Shape::MText { .. } => {
                 for line in crate::mtext::layout(s) {
-                    self.text(&line, rgb);
+                    self.text(&line, rgb, lw);
                 }
             }
             Shape::AttDef { .. } => {
                 if let Some(t) = s.attdef_display() {
-                    self.text(&t, rgb);
+                    self.text(&t, rgb, lw);
                 }
             }
             Shape::Point { p } => self.out.push(Item::Dot { p: m.apply(*p), width: lw.max(0.25), rgb }),
@@ -157,10 +158,23 @@ impl Emitter<'_> {
         }
     }
 
-    fn text(&mut self, s: &Shape, rgb: [u8; 3]) {
+    /// Text plots as its glyphs (stroked or filled, exactly as on screen), followed by an
+    /// invisible text run over the same box so the words stay searchable and copyable.
+    fn text(&mut self, s: &Shape, rgb: [u8; 3], lw: f64) {
         let Some(f) = s.text_frame() else { return };
         let Shape::Text { value, .. } = s else { return };
         let m = self.m;
+        if let Some(g) = s.text_geometry() {
+            for stroke in g.strokes {
+                self.path(stroke, lw, rgb);
+            }
+            if !g.contours.is_empty() {
+                self.out.push(Item::Fill {
+                    loops: g.contours.iter().map(|l| l.iter().map(|p| m.apply(*p)).collect()).collect(),
+                    rgb,
+                });
+            }
+        }
         self.out.push(Item::Text {
             origin: m.apply(f.origin),
             angle: m.apply_vec(f.dir).angle(),
@@ -292,10 +306,11 @@ pub fn to_svg(job: &PlotJob) -> String {
                 let _ = writeln!(s, "<path d=\"{d}\" fill=\"{}\" fill-rule=\"evenodd\" stroke=\"none\"/>", hex(*rgb));
             }
             Item::Text { origin, angle, height, width, value, rgb } => {
-                // A monospace face at ~1.4× the cap height, stretched to the model's box width.
+                // Transparent: the visible glyphs are paths. A monospace face stretched to the
+                // box keeps selection highlights where the words are.
                 let _ = writeln!(
                     s,
-                    "<text x=\"{x}\" y=\"{y}\" transform=\"rotate({r} {x} {y})\" font-family=\"monospace\" font-size=\"{fs}\" textLength=\"{tl}\" lengthAdjust=\"spacingAndGlyphs\" fill=\"{c}\" xml:space=\"preserve\">{t}</text>",
+                    "<text x=\"{x}\" y=\"{y}\" transform=\"rotate({r} {x} {y})\" font-family=\"monospace\" font-size=\"{fs}\" textLength=\"{tl}\" lengthAdjust=\"spacingAndGlyphs\" fill=\"{c}\" fill-opacity=\"0\" xml:space=\"preserve\">{t}</text>",
                     x = f(origin.x),
                     y = f(h - origin.y),
                     r = f(-angle.to_degrees()),
@@ -394,15 +409,15 @@ pub fn to_pdf(job: &PlotJob) -> Vec<u8> {
                 c.extend_from_slice(s.as_bytes());
             }
             Item::Text { origin, angle, height, width, value, rgb } => {
-                // Courier: advance 0.6 em. Size from the cap height, horizontal scaling (Tz)
-                // to land exactly on the model's box width.
+                // Invisible (render mode 3) Courier over the glyphs: advance 0.6 em, size from
+                // the cap height, horizontal scaling (Tz) to span the model's box width.
                 let size = height / 0.6 * PT;
                 let count = value.chars().count().max(1) as f64;
                 let tz = 100.0 * (width * PT) / (0.6 * size * count);
                 let (sn, cs) = angle.sin_cos();
                 c.extend_from_slice(
                     format!(
-                        "BT {} rg /F1 {} Tf {} Tz {} {} {} {} {} {} Tm ",
+                        "BT 3 Tr {} rg /F1 {} Tf {} Tz {} {} {} {} {} {} Tm ",
                         col(*rgb),
                         n(size),
                         n(tz),

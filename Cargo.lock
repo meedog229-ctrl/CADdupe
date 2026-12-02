@@ -1817,7 +1817,6 @@ checksum = "d4a5ff6bcca6c4867b1c4fd4ef63e4db7436ef363e0ad7531d1558856bae64f4"
 name = "linework"
 version = "0.1.0"
 dependencies = [
- "earcutr",
  "eframe",
  "linework-core",
  "rfd",
@@ -1827,12 +1826,14 @@ dependencies = [
 name = "linework-core"
 version = "0.1.0"
 dependencies = [
+ "earcutr",
  "miniz_oxide 0.8.9",
  "rstar",
  "rusqlite",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "ttf-parser",
 ]
 
 [[package]]
