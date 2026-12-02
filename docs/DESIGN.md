@@ -410,7 +410,7 @@ GPU batching (wgpu) would only pay off well past 100k entities: tessellation is 
 - The searchable text layer in PDFs is limited to the Windows-1252 character set (the visible glyphs are not).
 - EXPLODE works one level at a time. Block definitions aren't part of undo (references are).
 - Binary DXF isn't supported.
-- DWG needs LibreDWG installed (its `dwg2dxf` and `dxf2dwg` programs). DWGOUT writes R2000 only, and LibreDWG calls its DWG writer experimental, so check important files in the program that will receive them. Opening a large DWG blocks the window while it converts.
+- DWG needs LibreDWG installed (its `dwg2dxf` and `dxf2dwg` programs). DWGOUT writes R2000 only, and LibreDWG calls its DWG writer experimental, so check important files in the program that will receive them. Conversion runs on a worker thread (the window stays usable and shows a spinner).
 - A HATCH pick that encloses nothing, in the middle of a large dense drawing, still builds the whole drawing's planar graph (1.6 s at 21k objects).
 - Text has no kerning, as in CAD programs. Big fonts (Asian `.shx`) are kept in styles but drawn with the fallback TrueType font. Per-text oblique angles and backwards/upside-down flags aren't modelled; the style's oblique angle applies.
 - Typed angles for ELLIPSE arcs are measured from the X axis, not from the major axis.

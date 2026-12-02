@@ -60,6 +60,8 @@ pub struct LineWorkApp {
     /// Object snap tracking: acquired points, and the snap point being hovered (point,
     /// since when, already toggled).
     acquired: Vec<Vec2>,
+    /// A DWG being converted on a worker thread.
+    converting: Option<(PathBuf, std::sync::mpsc::Receiver<Result<(Drawing, dxf::DxfReport), String>>)>,
     snap_hover: Option<(Vec2, f64, bool)>,
     show_layers: bool,
     layer_names: HashMap<Handle, String>,
@@ -90,6 +92,7 @@ impl LineWorkApp {
             cursor_world: None,
             window_start: None,
             acquired: vec![],
+            converting: None,
             snap_hover: None,
             show_layers: false,
             layer_names: HashMap::new(),
@@ -128,18 +131,35 @@ impl LineWorkApp {
                 .and_then(|bytes| dxf::read_dxf(&bytes).map_err(|e| e.to_string()));
             imported(r, &mut self.proc.log)
         } else if ext.as_deref() == Some("dwg") {
-            self.proc.log.push("Converting DWG with LibreDWG…".into());
-            imported(dwg::Converter::find().read(path).map_err(|e| e.to_string()), &mut self.proc.log)
+            // Converting can take a while: do it on a worker thread; `poll_background_open`
+            // finishes the job when the result arrives.
+            let (tx, rx) = std::sync::mpsc::channel();
+            let p = path.to_path_buf();
+            std::thread::spawn(move || {
+                let _ = tx.send(dwg::Converter::find().read(&p).map_err(|e| e.to_string()));
+            });
+            self.log(format!("Converting {} with LibreDWG…", path.display()));
+            self.converting = Some((path.to_path_buf(), rx));
+            return;
         } else {
             store::load(path).map_err(|e| e.to_string()).map(|(d, settings)| {
                 pending_settings = settings;
                 d
             })
         };
+        self.finish_open(path, result, pending_settings);
+    }
+
+    fn finish_open(
+        &mut self,
+        path: &Path,
+        result: Result<Drawing, String>,
+        settings: Option<linework_core::snap::DraftSettings>,
+    ) {
         match result {
             Ok(d) => {
                 self.replace_document(d);
-                if let Some(s) = pending_settings {
+                if let Some(s) = settings {
                     self.doc.settings = s;
                 }
                 self.doc.path = Some(path.to_path_buf());
@@ -147,6 +167,33 @@ impl LineWorkApp {
                 self.zoom_extents();
             }
             Err(e) => self.log(format!("Cannot open {}: {e}", path.display())),
+        }
+    }
+
+    /// A DWG conversion running in the background: open its drawing when it is done.
+    fn poll_background_open(&mut self, ctx: &egui::Context) {
+        let Some((path, rx)) = &self.converting else { return };
+        match rx.try_recv() {
+            Ok(result) => {
+                let path = path.clone();
+                self.converting = None;
+                let r = result.map(|(d, rep)| {
+                    self.proc.log.push(rep.summary());
+                    for w in rep.warnings.iter().take(5) {
+                        self.proc.log.push(format!("  warning: {w}"));
+                    }
+                    d
+                });
+                self.finish_open(&path, r, None);
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100))
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                let path = path.clone();
+                self.converting = None;
+                self.log(format!("Cannot open {}: the converter thread stopped", path.display()));
+            }
         }
     }
 
@@ -920,6 +967,14 @@ impl LineWorkApp {
                 .response
                 .on_hover_text("Object snap modes");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if let Some((p, _)) = &self.converting {
+                    ui.spinner();
+                    ui.label(format!(
+                        "Converting {}…",
+                        p.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+                    ));
+                    ui.separator();
+                }
                 let d = self.doc.drawing();
                 ui.label(format!("{} objects", d.entities.len()));
                 ui.separator();
@@ -1685,6 +1740,7 @@ impl eframe::App for LineWorkApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.confirm = Some(PendingAction::Quit);
         }
+        self.poll_background_open(&ctx);
         self.handle_global_keys(&ctx);
 
         egui::Panel::top("menu").show(ui, |ui| {
