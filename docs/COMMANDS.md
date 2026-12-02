@@ -159,7 +159,7 @@ Type a command or its alias at the command line and press Enter or Space. Enter 
 | Tab | Cycle overlapping object snaps |
 | Esc | Cancel the command, or clear the selection |
 | Delete | Erase the selection |
-| Ctrl+Z / Ctrl+Y / Ctrl+S / Ctrl+1 | Undo / redo / save / Properties |
+| Ctrl+Z / Ctrl+Y / Ctrl+S / Ctrl+P / Ctrl+1 | Undo / redo / save / Plot dialog / Properties |
 | Wheel / middle drag / middle double-click | Zoom about the cursor / pan / zoom extents |
 | Drag left→right / right→left | Window / crossing selection (Shift removes) |
 | Click a grip | Stretch it; Enter or Space cycles MOVE, ROTATE, SCALE, MIRROR |

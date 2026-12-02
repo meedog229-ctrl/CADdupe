@@ -67,6 +67,8 @@ pub struct LineWorkApp {
     autosaved_revision: u64,
     /// Drawings recovered from autosaves of earlier sessions that ended abnormally.
     recoveries: Vec<crate::autosave::Recovery>,
+    /// The Plot dialog's settings while it is open.
+    plot_dialog: Option<PlotDialog>,
     /// QP: show Quick Properties beside the selection.
     quick_props: bool,
     /// Print preview: the plot and where it would be written.
@@ -110,6 +112,7 @@ impl LineWorkApp {
             converting: None,
             preview: None,
             quick_props: true,
+            plot_dialog: None,
             autosaved_at: 0.0,
             autosaved_revision: 0,
             recoveries: crate::autosave::orphans(),
@@ -189,6 +192,166 @@ impl LineWorkApp {
                 self.zoom_extents();
             }
             Err(e) => self.log(format!("Cannot open {}: {e}", path.display())),
+        }
+    }
+
+    fn open_plot_dialog(&mut self) {
+        let path = self.doc.path.as_ref().map(|p| p.with_extension("pdf")).unwrap_or_else(|| PathBuf::from("plot.pdf"));
+        let styles = if self.doc.drawing().pens.is_empty() {
+            linework_core::plot::PlotStyles::None
+        } else {
+            linework_core::plot::PlotStyles::Pens
+        };
+        self.plot_dialog = Some(PlotDialog {
+            path: path.display().to_string(),
+            paper: 1,
+            landscape: true,
+            scale: "Fit".into(),
+            styles,
+        });
+    }
+
+    /// Build the plot the dialog describes (model space with paper/scale, or the current
+    /// layout 1:1).
+    fn plot_job(&mut self, pd: &PlotDialog) -> Option<linework_core::plot::PlotJob> {
+        use linework_core::layout::{paper_size, parse_scale, scale_label, PAPER_SIZES};
+        use linework_core::plot::{plot_layout, plot_model, PlotOptions};
+        let opts = PlotOptions { styles: pd.styles };
+        let d = self.doc.drawing();
+        let space = self.mspace.map_or(self.doc.active_space, |m| m.0);
+        if space != 0 {
+            return plot_layout(d, space, opts);
+        }
+        let Some(area) = d.extents_in(0) else {
+            self.log("Nothing to plot.");
+            return None;
+        };
+        let scale = if pd.scale.trim().eq_ignore_ascii_case("fit") {
+            None
+        } else {
+            match parse_scale(&pd.scale) {
+                Some(k) => Some(k),
+                None => {
+                    self.log("Enter a scale like 1:50, 2:1, 0.5, or Fit.");
+                    return None;
+                }
+            }
+        };
+        let size = paper_size(PAPER_SIZES[pd.paper].0, pd.landscape)?;
+        let (job, k) = plot_model(d, area, size, scale, opts);
+        self.log(format!("Model space at {} on {}", scale_label(k), PAPER_SIZES[pd.paper].0));
+        Some(job)
+    }
+
+    /// File > Plot: output file, paper, orientation, scale and plot style in one dialog, with
+    /// Preview and Plot.
+    fn plot_dialog_window(&mut self, ctx: &egui::Context) {
+        let Some(mut pd) = self.plot_dialog.take() else { return };
+        let layout = self.mspace.map_or(self.doc.active_space, |m| m.0);
+        let layout_name = self.doc.drawing().layouts.iter().find(|l| l.id == layout).map(|l| l.name.clone());
+        let mut open = true;
+        let mut action = None;
+        egui::Window::new("Plot").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+            egui::Grid::new("plot-dialog").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                ui.label("What");
+                ui.label(match &layout_name {
+                    Some(n) => format!("Layout \"{n}\" at 1:1 on its sheet"),
+                    None => "Model space".to_string(),
+                });
+                ui.end_row();
+                ui.label("File (.pdf or .svg)");
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut pd.path).desired_width(260.0));
+                    #[cfg(feature = "native-dialogs")]
+                    if ui.button("Browse…").clicked() {
+                        if let Some(p) =
+                            rfd::FileDialog::new().add_filter("PDF", &["pdf"]).add_filter("SVG", &["svg"]).save_file()
+                        {
+                            pd.path = p.display().to_string();
+                        }
+                    }
+                });
+                ui.end_row();
+                if layout_name.is_none() {
+                    use linework_core::layout::PAPER_SIZES;
+                    ui.label("Paper");
+                    egui::ComboBox::from_id_salt("plot-paper").selected_text(PAPER_SIZES[pd.paper].0).show_ui(
+                        ui,
+                        |ui| {
+                            for (i, (name, w, h)) in PAPER_SIZES.iter().enumerate() {
+                                ui.selectable_value(&mut pd.paper, i, format!("{name}  ({w} × {h} mm)"));
+                            }
+                        },
+                    );
+                    ui.end_row();
+                    ui.label("Orientation");
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut pd.landscape, true, "Landscape");
+                        ui.radio_value(&mut pd.landscape, false, "Portrait");
+                    });
+                    ui.end_row();
+                    ui.label("Scale");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut pd.scale).desired_width(80.0));
+                        for s in ["Fit", "1:1", "1:10", "1:50", "1:100"] {
+                            if ui.small_button(s).clicked() {
+                                pd.scale = s.into();
+                            }
+                        }
+                    });
+                    ui.end_row();
+                }
+                ui.label("Plot style");
+                use linework_core::plot::PlotStyles as S;
+                egui::ComboBox::from_id_salt("plot-style").selected_text(format!("{:?}", pd.styles)).show_ui(
+                    ui,
+                    |ui| {
+                        for s in [S::None, S::Monochrome, S::Grayscale, S::Pens] {
+                            ui.selectable_value(&mut pd.styles, s, format!("{s:?}"));
+                        }
+                    },
+                );
+                ui.end_row();
+            });
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("Preview").clicked() {
+                    action = Some(false);
+                }
+                if ui.button("Plot").clicked() {
+                    action = Some(true);
+                }
+            });
+        });
+        if !open {
+            return;
+        }
+        let mut path = PathBuf::from(pd.path.trim().trim_matches('"'));
+        if path.extension().is_none() {
+            path.set_extension("pdf");
+        }
+        match action {
+            Some(write) => {
+                if let Some(job) = self.plot_job(&pd) {
+                    if write {
+                        let svg = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg"));
+                        let bytes = if svg {
+                            linework_core::plot::to_svg(&job).into_bytes()
+                        } else {
+                            linework_core::plot::to_pdf(&job)
+                        };
+                        let msg = match std::fs::write(&path, bytes) {
+                            Ok(()) => format!("Plot written to {}", path.display()),
+                            Err(e) => format!("Cannot write {}: {e}", path.display()),
+                        };
+                        self.log(msg);
+                        return; // done: the dialog closes
+                    }
+                    self.preview = Some((job, path));
+                }
+                self.plot_dialog = Some(pd);
+            }
+            None => self.plot_dialog = Some(pd),
         }
     }
 
@@ -700,6 +863,9 @@ impl LineWorkApp {
             if i.consume_key(Modifiers::COMMAND, Key::S) {
                 run.push("SAVE");
             }
+            if i.consume_key(Modifiers::COMMAND, Key::P) {
+                run.push("PLOTDIALOG");
+            }
             if i.consume_key(Modifiers::COMMAND, Key::Num1) {
                 run.push("PROPERTIES");
             }
@@ -741,6 +907,7 @@ impl LineWorkApp {
         });
         for r in run {
             match r {
+                "PLOTDIALOG" => self.open_plot_dialog(),
                 "ESC" => {
                     self.cmd_text.clear();
                     self.window_start = None;
@@ -781,8 +948,8 @@ impl LineWorkApp {
                 if ui.button("Save     Ctrl+S").clicked() {
                     self.command("SAVE");
                 }
-                if ui.button("Plot (PDF/SVG)…").clicked() {
-                    self.command("PLOT");
+                if ui.button("Plot…   Ctrl+P").clicked() {
+                    self.open_plot_dialog();
                 }
                 if ui.button("Save As…").clicked() {
                     self.save_as_dialog();
@@ -2185,6 +2352,7 @@ impl eframe::App for LineWorkApp {
         self.autosave(&ctx);
         self.recovery_window(&ctx);
         self.preview_window(&ctx);
+        self.plot_dialog_window(&ctx);
         self.handle_global_keys(&ctx);
 
         egui::Panel::top("menu").show(ui, |ui| {
@@ -2289,6 +2457,16 @@ struct TessCache {
     fixed: HashMap<(Handle, u32), (u64, Paths)>,
     /// Text lines with their glyph geometry (built on first readable draw).
     text: HashMap<(Handle, u32), (u64, std::rc::Rc<TextLines>)>,
+}
+
+/// Plot dialog settings.
+struct PlotDialog {
+    path: String,
+    /// Index into `PAPER_SIZES`.
+    paper: usize,
+    landscape: bool,
+    scale: String,
+    styles: linework_core::plot::PlotStyles,
 }
 
 /// What a background import delivers.

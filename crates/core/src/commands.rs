@@ -716,7 +716,7 @@ pub fn command_reference_markdown() -> String {
          | Tab | Cycle overlapping object snaps |\n\
          | Esc | Cancel the command, or clear the selection |\n\
          | Delete | Erase the selection |\n\
-         | Ctrl+Z / Ctrl+Y / Ctrl+S / Ctrl+1 | Undo / redo / save / Properties |\n\
+         | Ctrl+Z / Ctrl+Y / Ctrl+S / Ctrl+P / Ctrl+1 | Undo / redo / save / Plot dialog / Properties |\n\
          | Wheel / middle drag / middle double-click | Zoom about the cursor / pan / zoom extents |\n\
          | Drag left→right / right→left | Window / crossing selection (Shift removes) |\n\
          | Click a grip | Stretch it; Enter or Space cycles MOVE, ROTATE, SCALE, MIRROR |\n\
