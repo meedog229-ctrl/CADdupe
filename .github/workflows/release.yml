@@ -1,13 +1,22 @@
 name: Release
 
-# Push a tag like v0.6.0 to build LineWork for Linux, Windows and macOS and publish a
-# GitHub release with the archives.
+# Push a tag like v0.6.0 — or use "Run workflow" on the Actions tab and type the version —
+# to build LineWork for Linux, Windows and macOS and publish a GitHub release with the
+# archives (the workflow creates the tag when run by hand).
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version tag to create and release, e.g. v0.6.0"
+        required: true
 
 permissions:
   contents: write
+
+env:
+  VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}
 
 jobs:
   build:
@@ -33,7 +42,7 @@ jobs:
       - name: Package
         shell: bash
         run: |
-          name="linework-${GITHUB_REF_NAME}-${RUNNER_OS,,}-${RUNNER_ARCH,,}"
+          name="linework-${VERSION}-${RUNNER_OS,,}-${RUNNER_ARCH,,}"
           mkdir "$name"
           cp README.md LICENSE "$name/"
           cp crates/core/fonts/hershey/NOTICE "$name/NOTICE-hershey-fonts.txt"
@@ -61,5 +70,8 @@ jobs:
           merge-multiple: true
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ env.VERSION }}
+          target_commitish: ${{ github.sha }}
+          name: LineWork ${{ env.VERSION }}
           files: dist/*
           generate_release_notes: true

@@ -53,7 +53,7 @@ Built only from public documentation (the DXF reference), open standards and tex
 
 Ready-to-run builds for Linux, Windows and macOS are attached to each [GitHub release](../../releases). Unpack the archive and run `linework` (`linework.exe` on Windows). On Linux the usual windowing libraries are needed (see below).
 
-Maintainers: pushing a tag such as `v0.6.0` runs the release workflow, which tests, builds and publishes the archives.
+Maintainers: push a tag such as `v0.6.0`, or open the repository's Actions tab, choose **Release**, then **Run workflow** and type the version. The workflow tests, builds and publishes the archives.
 
 ## Build and run
 
