@@ -155,7 +155,7 @@ Type a command or its alias at the command line and press Enter or Space. Enter 
 
 | Key / action | Effect |
 |---|---|
-| F3 / F7 / F8 / F9 / F10 / F11 | Object snap / grid / ortho / grid snap / polar tracking / object snap tracking |
+| F3 / F7 / F8 / F9 / F10 / F11 / F12 | Object snap / grid / ortho / grid snap / polar tracking / object snap tracking / dynamic input |
 | Tab | Cycle overlapping object snaps |
 | Esc | Cancel the command, or clear the selection |
 | Delete | Erase the selection |

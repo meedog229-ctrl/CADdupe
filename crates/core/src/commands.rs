@@ -712,7 +712,7 @@ pub fn command_reference_markdown() -> String {
          | keywords | The capital letters shown in `[...]` (for example `C` for `Close`) or any unambiguous prefix |\n\
          \n## Keys and mouse\n\n\
          | Key / action | Effect |\n|---|---|\n\
-         | F3 / F7 / F8 / F9 / F10 / F11 | Object snap / grid / ortho / grid snap / polar tracking / object snap tracking |\n\
+         | F3 / F7 / F8 / F9 / F10 / F11 / F12 | Object snap / grid / ortho / grid snap / polar tracking / object snap tracking / dynamic input |\n\
          | Tab | Cycle overlapping object snaps |\n\
          | Esc | Cancel the command, or clear the selection |\n\
          | Delete | Erase the selection |\n\

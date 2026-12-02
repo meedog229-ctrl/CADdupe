@@ -77,6 +77,8 @@ pub struct DraftSettings {
     pub lwdisplay: bool,
     /// F11: object snap tracking (alignment paths through acquired snap points).
     pub otrack: bool,
+    /// F12: dynamic input (prompt, typing and distance/angle at the cursor).
+    pub dyn_input: bool,
 }
 
 impl Default for DraftSettings {
@@ -92,6 +94,7 @@ impl Default for DraftSettings {
             grid: true,
             lwdisplay: false,
             otrack: true,
+            dyn_input: true,
         }
     }
 }

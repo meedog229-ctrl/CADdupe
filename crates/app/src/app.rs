@@ -722,6 +722,9 @@ impl LineWorkApp {
             if i.consume_key(Modifiers::NONE, Key::F11) {
                 s.otrack = !s.otrack;
             }
+            if i.consume_key(Modifiers::NONE, Key::F12) {
+                s.dyn_input = !s.dyn_input;
+            }
             if !other_focus && i.consume_key(Modifiers::NONE, Key::Escape) {
                 run.push("ESC");
             }
@@ -1141,6 +1144,7 @@ impl LineWorkApp {
             }
             toggle(ui, &mut s.osnap, "OSNAP", "Object snap (F3)");
             toggle(ui, &mut s.otrack, "OTRACK", "Object snap tracking (F11): hover a snap point to acquire it");
+            toggle(ui, &mut s.dyn_input, "DYN", "Dynamic input (F12): prompt, typing and distance/angle at the cursor");
             toggle(ui, &mut s.lwdisplay, "LWT", "Show lineweights");
             ui.menu_button("▾", |ui| snap_mode_checkboxes(ui, &mut s.modes))
                 .response
@@ -1470,6 +1474,13 @@ impl LineWorkApp {
             draw_crosshair(&painter, h, !wants_point);
             if let Some(s) = resolved.and_then(|r| r.snap) {
                 draw_snap_marker(&painter, at, s.kind);
+            }
+            if self.doc.settings.dyn_input {
+                if let Some(p) = &prompt {
+                    let rel =
+                        p.base.zip(point).map(|(b, q)| (b.dist(q), (q - b).angle().to_degrees().rem_euclid(360.0)));
+                    draw_dynamic_input(&painter, h, &p.display(), &self.cmd_text, point.filter(|_| wants_point), rel);
+                }
             }
         }
     }
@@ -2470,6 +2481,53 @@ fn draw_polar_track(painter: &egui::Painter, view: &View, rect: Rect, t: &PolarT
         Color32::from_rgb(170, 230, 170),
     );
     painter.galley(at, galley, Color32::BLACK);
+}
+
+/// Dynamic input: the prompt and what is being typed beside the cursor, plus the cursor's
+/// coordinates, or its distance and angle from the base point, while a point is wanted.
+fn draw_dynamic_input(
+    painter: &egui::Painter,
+    cursor: Pos2,
+    prompt: &str,
+    typed: &str,
+    point: Option<Vec2>,
+    rel: Option<(f64, f64)>,
+) {
+    let mut lines = vec![(prompt.trim_end_matches(':').to_string(), Color32::from_gray(225))];
+    let field = match (typed.is_empty(), point, rel) {
+        (false, _, _) => format!("{typed}▏"),
+        (true, Some(_), Some((d, a))) => format!("{d:.4}  <  {a:.0}°"),
+        (true, Some(q), None) => format!("{:.4}, {:.4}", q.x, q.y),
+        _ => "▏".into(),
+    };
+    lines.push((field, Color32::WHITE));
+    let font = FontId::proportional(12.0);
+    let galleys: Vec<_> = lines.into_iter().map(|(t, c)| painter.layout_no_wrap(t, font.clone(), c)).collect();
+    let w = galleys.iter().map(|g| g.size().x).fold(0.0, f32::max) + 12.0;
+    let h: f32 = galleys.iter().map(|g| g.size().y + 4.0).sum::<f32>() + 6.0;
+    // Below-right of the cursor, flipped to stay inside the canvas.
+    let clip = painter.clip_rect();
+    let mut origin = cursor + vec2(22.0, 22.0);
+    if origin.x + w > clip.max.x {
+        origin.x = cursor.x - 22.0 - w;
+    }
+    if origin.y + h > clip.max.y {
+        origin.y = cursor.y - 22.0 - h;
+    }
+    let bg = Rect::from_min_size(origin, vec2(w, h));
+    painter.rect_filled(bg, CornerRadius::same(3), Color32::from_rgba_unmultiplied(30, 34, 40, 235));
+    painter.rect_stroke(bg, CornerRadius::same(3), Stroke::new(1.0, Color32::from_gray(90)), StrokeKind::Inside);
+    let mut y = origin.y + 4.0;
+    for (i, g) in galleys.into_iter().enumerate() {
+        if i == 1 {
+            // The input field.
+            let field = Rect::from_min_size(pos2(origin.x + 4.0, y - 1.0), vec2(w - 8.0, g.size().y + 2.0));
+            painter.rect_filled(field, CornerRadius::same(2), Color32::from_rgb(52, 58, 68));
+        }
+        let gh = g.size().y;
+        painter.galley(pos2(origin.x + 6.0, y), g, Color32::WHITE);
+        y += gh + 4.0;
+    }
 }
 
 fn draw_crosshair(painter: &egui::Painter, at: Pos2, pickbox: bool) {
