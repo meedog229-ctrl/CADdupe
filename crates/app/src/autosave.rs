@@ -108,7 +108,7 @@ pub fn orphans() -> Vec<Recovery> {
             pid.is_none_or(|p| p != std::process::id() && !process_alive(p))
         })
         .collect();
-    v.sort_by(|a, b| b.modified.cmp(&a.modified));
+    v.sort_by_key(|r| std::cmp::Reverse(r.modified));
     v
 }
 
