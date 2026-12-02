@@ -73,6 +73,8 @@ pub struct DraftSettings {
     pub snap_spacing: f64,
     /// F7: grid display.
     pub grid: bool,
+    /// LWDISPLAY: draw lineweights at their real width.
+    pub lwdisplay: bool,
 }
 
 impl Default for DraftSettings {
@@ -86,6 +88,7 @@ impl Default for DraftSettings {
             grid_snap: false,
             snap_spacing: 10.0,
             grid: true,
+            lwdisplay: false,
         }
     }
 }

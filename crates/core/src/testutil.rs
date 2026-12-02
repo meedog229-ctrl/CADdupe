@@ -18,6 +18,10 @@ pub fn sample_drawing() -> Drawing {
     hidden.on = false;
     hidden.plot = false;
     hidden.linetype = "DASHED".into();
+    doc.drawing_mut_for_tests().ltscale = 2.5;
+    doc.drawing_mut_for_tests()
+        .linetypes
+        .insert("MYDOTS".into(), crate::model::Linetype::new("MyDots", "Custom °", &[0.0, -1.25, 4.0, -1.25]));
     let hid = doc.add_layer(hidden);
 
     let shapes = vec![
@@ -70,7 +74,11 @@ pub fn sample_drawing() -> Drawing {
         let h = doc.add_shape(s);
         let mut e = doc.drawing().entities[&h].clone();
         match i % 3 {
-            1 => e.color = Color::Aci(3),
+            1 => {
+                e.color = Color::Aci(3);
+                e.linetype = Some("MyDots".into());
+                e.ltscale = 0.5;
+            }
             2 => {
                 e.layer = hid;
                 e.lineweight = 50;

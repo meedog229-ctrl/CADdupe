@@ -13,6 +13,7 @@ pub mod draw_cmds;
 pub mod dxf;
 pub mod edit;
 pub mod geom;
+pub mod linetype;
 pub mod model;
 pub mod modify_cmds;
 pub mod nurbs;

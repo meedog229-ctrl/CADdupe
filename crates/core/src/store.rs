@@ -16,7 +16,8 @@ use std::path::Path;
 pub const EXTENSION: &str = "lwk";
 /// `PRAGMA application_id` — 'LNWK'.
 const APP_ID: i32 = 0x4C4E574B;
-const SCHEMA_VERSION: i32 = 1;
+/// 1: Phase 0–2. 2: entity linetype/ltscale columns, `tables`, `header` meta.
+const SCHEMA_VERSION: i32 = 2;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -50,7 +51,16 @@ CREATE TABLE entities(
     layer      INTEGER NOT NULL REFERENCES layers(handle),
     color      INTEGER NOT NULL,   -- DXF group 62 encoding: 0 ByBlock, 256 ByLayer
     lineweight INTEGER NOT NULL,
+    linetype   TEXT,               -- NULL = ByLayer
+    ltscale    REAL NOT NULL DEFAULT 1,
     geom       TEXT NOT NULL);     -- JSON
+-- Named drawing-level objects (linetypes, and later blocks, dimension styles, layouts) as
+-- JSON, so new kinds need no schema migration.
+CREATE TABLE tables(
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL COLLATE NOCASE,
+    data TEXT NOT NULL,
+    PRIMARY KEY(kind, name));
 ";
 
 /// Save the drawing and its drafting settings.
@@ -71,6 +81,11 @@ pub fn save(d: &Drawing, settings: &DraftSettings, path: &Path) -> Result<(), St
             let settings = serde_json::to_string(settings).map_err(|x| StoreError::Corrupt(x.to_string()))?;
             meta.execute(params!["draft_settings", settings])?;
             meta.execute(params!["writer", concat!("LineWork ", env!("CARGO_PKG_VERSION"))])?;
+            meta.execute(params!["header", json(&Header::of(d))?])?;
+            let mut ts = tx.prepare("INSERT INTO tables VALUES (?1, ?2, ?3)")?;
+            for lt in d.linetypes.values() {
+                ts.execute(params!["linetype", lt.name, json(lt)?])?;
+            }
 
             let mut ls = tx.prepare("INSERT INTO layers VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)")?;
             for (h, l) in &d.layers {
@@ -86,11 +101,18 @@ pub fn save(d: &Drawing, settings: &DraftSettings, path: &Path) -> Result<(), St
                     l.plot
                 ])?;
             }
-            let mut es = tx.prepare("INSERT INTO entities VALUES (?1,?2,?3,?4,?5,?6)")?;
+            let mut es = tx.prepare("INSERT INTO entities VALUES (?1,?2,?3,?4,?5,?6,?7,?8)")?;
             for (h, e) in &d.entities {
-                let kind = e.shape.kind_name();
-                let geom = serde_json::to_string(&e.shape).map_err(|x| StoreError::Corrupt(x.to_string()))?;
-                es.execute(params![*h as i64, kind, e.layer as i64, e.color.to_dxf(), e.lineweight, geom])?;
+                es.execute(params![
+                    *h as i64,
+                    e.shape.kind_name(),
+                    e.layer as i64,
+                    e.color.to_dxf(),
+                    e.lineweight,
+                    e.linetype,
+                    e.ltscale,
+                    json(&e.shape)?
+                ])?;
             }
         }
         tx.commit()?;
@@ -141,7 +163,12 @@ pub fn load(path: &Path) -> Result<(Drawing, Option<DraftSettings>), StoreError>
         return Err(StoreError::Corrupt("layer 0 missing".into()));
     }
 
-    let mut st = db.prepare("SELECT handle,layer,color,lineweight,geom FROM entities ORDER BY handle")?;
+    let sql = if ver >= 2 {
+        "SELECT handle,layer,color,lineweight,geom,linetype,ltscale FROM entities ORDER BY handle"
+    } else {
+        "SELECT handle,layer,color,lineweight,geom,NULL,1.0 FROM entities ORDER BY handle"
+    };
+    let mut st = db.prepare(sql)?;
     let rows = st.query_map([], |r| {
         Ok((
             r.get::<_, i64>(0)? as Handle,
@@ -149,26 +176,75 @@ pub fn load(path: &Path) -> Result<(Drawing, Option<DraftSettings>), StoreError>
             r.get::<_, i16>(2)?,
             r.get(3)?,
             r.get::<_, String>(4)?,
+            r.get::<_, Option<String>>(5)?,
+            r.get::<_, f64>(6)?,
         ))
     })?;
     for row in rows {
-        let (h, layer, color, lineweight, geom) = row?;
+        let (h, layer, color, lineweight, geom, linetype, ltscale) = row?;
         let shape: Shape =
             serde_json::from_str(&geom).map_err(|e| StoreError::Corrupt(format!("entity {h:X}: {e}")))?;
         if !d.layers.contains_key(&layer) {
             return Err(StoreError::Corrupt(format!("entity {h:X} references a missing layer")));
         }
-        d.entities.insert(h, Entity { layer, color: Color::from_dxf(color), lineweight, shape });
+        d.entities.insert(h, Entity { layer, color: Color::from_dxf(color), lineweight, linetype, ltscale, shape });
     }
     let max_used = d.layers.keys().chain(d.entities.keys()).max().copied().unwrap_or(0);
     d.next_handle = meta("next_handle")?.max(max_used + 1);
     let cur = meta("current_layer")?;
     d.current_layer = if d.layers.contains_key(&cur) { cur } else { d.layer_zero() };
-    let settings = db
-        .query_row("SELECT value FROM meta WHERE key='draft_settings'", [], |r| r.get::<_, String>(0))
-        .ok()
-        .and_then(|v| serde_json::from_str(&v).ok());
+    let meta_json = |k: &str| db.query_row("SELECT value FROM meta WHERE key=?1", [k], |r| r.get::<_, String>(0)).ok();
+    if let Some(h) = meta_json("header").and_then(|v| serde_json::from_str::<Header>(&v).ok()) {
+        h.apply(&mut d);
+    }
+    if ver >= 2 {
+        for (kind, data) in read_tables(&db)? {
+            if kind == "linetype" {
+                let lt: crate::model::Linetype =
+                    serde_json::from_str(&data).map_err(|e| StoreError::Corrupt(e.to_string()))?;
+                d.linetypes.insert(lt.name.to_ascii_uppercase(), lt);
+            }
+        }
+    }
+    let settings = meta_json("draft_settings").and_then(|v| serde_json::from_str(&v).ok());
     Ok((d, settings))
+}
+
+fn read_tables(db: &Connection) -> Result<Vec<(String, String)>, StoreError> {
+    let mut st = db.prepare("SELECT kind, data FROM tables ORDER BY kind, name")?;
+    let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+fn json<T: serde::Serialize>(v: &T) -> Result<String, StoreError> {
+    serde_json::to_string(v).map_err(|e| StoreError::Corrupt(e.to_string()))
+}
+
+/// Drawing-wide variables stored as one JSON object (missing keys keep their defaults).
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+#[serde(default)]
+struct Header {
+    ltscale: Option<f64>,
+    cecolor: Option<Color>,
+    celtype: Option<String>,
+    celweight: Option<i16>,
+}
+
+impl Header {
+    fn of(d: &Drawing) -> Header {
+        Header {
+            ltscale: Some(d.ltscale),
+            cecolor: Some(d.cecolor),
+            celtype: d.celtype.clone(),
+            celweight: Some(d.celweight),
+        }
+    }
+    fn apply(self, d: &mut Drawing) {
+        d.ltscale = self.ltscale.unwrap_or(1.0);
+        d.cecolor = self.cecolor.unwrap_or(Color::ByLayer);
+        d.celtype = self.celtype;
+        d.celweight = self.celweight.unwrap_or(crate::model::LW_BYLAYER);
+    }
 }
 
 #[cfg(test)]
@@ -176,6 +252,33 @@ mod tests {
     use super::*;
     use crate::document::Document;
     use crate::geom::v2;
+
+    #[test]
+    fn opens_schema_v1_files() {
+        let path = std::env::temp_dir().join(format!("lwk-v1-{}.lwk", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Connection::open(&path).unwrap();
+        db.pragma_update(None, "application_id", APP_ID).unwrap();
+        db.pragma_update(None, "user_version", 1).unwrap();
+        db.execute_batch(
+            "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE layers(handle INTEGER PRIMARY KEY, name TEXT, color INTEGER, linetype TEXT,
+                 lineweight INTEGER, is_on INTEGER, frozen INTEGER, locked INTEGER, plot INTEGER);
+             CREATE TABLE entities(handle INTEGER PRIMARY KEY, kind TEXT, layer INTEGER, color INTEGER,
+                 lineweight INTEGER, geom TEXT);
+             INSERT INTO meta VALUES ('next_handle','33'), ('current_layer','16');
+             INSERT INTO layers VALUES (16,'0',7,'Continuous',-3,1,0,0,1);
+             INSERT INTO entities VALUES (32,'LINE',16,256,-1,'{\"type\":\"Line\",\"a\":{\"x\":0.0,\"y\":0.0},\"b\":{\"x\":1.0,\"y\":2.0}}');",
+        )
+        .unwrap();
+        drop(db);
+        let (d, settings) = load(&path).unwrap();
+        assert!(settings.is_none());
+        let e = &d.entities[&32];
+        assert_eq!((e.linetype.clone(), e.ltscale), (None, 1.0));
+        assert!(d.linetypes.contains_key("DASHED"), "built-in linetypes present");
+        std::fs::remove_file(&path).unwrap();
+    }
 
     #[test]
     fn save_load_round_trip() {
@@ -210,6 +313,8 @@ mod tests {
         let (back, _) = load(&path).unwrap();
         assert_eq!(back.entities, all.entities);
         assert_eq!(back.layers, all.layers);
+        assert_eq!(back.linetypes, all.linetypes);
+        assert_eq!(back.ltscale, 2.5);
 
         std::fs::write(dir.join("junk.lwk"), b"not a database at all, definitely not").unwrap();
         assert!(load(&dir.join("junk.lwk")).is_err());

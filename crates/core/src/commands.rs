@@ -30,6 +30,8 @@ const ALIASES: &[(&str, &str)] = &[
     ("F", "FILLET"),
     ("CHA", "CHAMFER"),
     ("OS", "OSNAP"),
+    ("PR", "PROPERTIES"),
+    ("LTS", "LTSCALE"),
     ("DS", "OSNAP"),
     ("DSETTINGS", "OSNAP"),
     ("C", "CIRCLE"),
@@ -52,6 +54,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("SNAP (SN)", "Grid snap spacing / ON / OFF (F9)"),
     ("POLARANG", "Polar tracking increment in degrees (F10 toggles)"),
     ("OSNAP (OS)", "Drafting settings: object snap modes (F3 toggles)"),
+    ("PROPERTIES (PR)", "Properties palette (Ctrl+1): layer, color, linetype, lineweight"),
+    ("LTSCALE (LTS)", "Global linetype scale"),
     ("ERASE (E)", "Delete selected objects"),
     ("MOVE (M), COPY (CO)", "Base point → second point (COPY repeats)"),
     ("ROTATE (RO)", "Angle, Copy, or Reference angle → new angle"),
@@ -105,6 +109,8 @@ pub fn create(name: &str) -> Option<Box<dyn Command>> {
         "CHAMFER" => Box::new(FilletCmd::new(true)),
         "POLARANG" => Box::new(PolarAngCmd),
         "OSNAP" => Box::new(Immediate(Request::ShowDraftSettings)),
+        "PROPERTIES" => Box::new(Immediate(Request::ShowProperties)),
+        "LTSCALE" => Box::new(LtScaleCmd),
         "CIRCLE" => Box::new(CircleCmd::default()),
         "ERASE" => Box::new(EraseCmd),
         "ZOOM" => Box::new(ZoomCmd { first: None }),
@@ -525,6 +531,29 @@ impl Command for PolarAngCmd {
             }
             Input::Enter => {}
             _ => cx.message("Requires an angle between 0 and 180."),
+        }
+        Step::Done
+    }
+    fn transactional(&self) -> bool {
+        false
+    }
+}
+
+struct LtScaleCmd;
+
+impl Command for LtScaleCmd {
+    fn start(&mut self, cx: &mut Ctx) -> Step {
+        let mut p = Prompt::new_distance_free("Enter new linetype scale factor");
+        p.default = Some(format!("{}", cx.doc.drawing().ltscale));
+        Step::Next(p)
+    }
+    fn input(&mut self, input: Input, cx: &mut Ctx) -> Step {
+        if let Input::Distance(d) = input {
+            if d > 0.0 {
+                cx.doc.set_ltscale(d);
+            } else {
+                cx.message("Requires a positive number.");
+            }
         }
         Step::Done
     }

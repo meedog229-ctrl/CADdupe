@@ -18,7 +18,9 @@
 use crate::curve::normalize_angle;
 use crate::draw_cmds::decode_percent_codes;
 use crate::geom::{v2, Vec2};
-use crate::model::{Color, Drawing, Entity, HAlign, Handle, Layer, PolyVertex, Shape, VAlign, LW_BYLAYER, LW_DEFAULT};
+use crate::model::{
+    Color, Drawing, Entity, HAlign, Handle, Layer, Linetype, PolyVertex, Shape, VAlign, LW_BYLAYER, LW_DEFAULT,
+};
 use crate::nurbs::{self, Nurbs};
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{PI, TAU};
@@ -232,6 +234,12 @@ pub fn read_dxf(bytes: &[u8]) -> Result<(Drawing, DxfReport), DxfError> {
                             (9, _) => var = p.value,
                             (1, "$ACADVER") => rep.version = Some(p.value.to_string()),
                             (8, "$CLAYER") => current_layer_name = Some(p.value.to_string()),
+                            (40, "$LTSCALE") => d.ltscale = parse_f64(p)?,
+                            (62, "$CECOLOR") => d.cecolor = Color::from_dxf(parse_f64(p)? as i16),
+                            (6, "$CELTYPE") => {
+                                d.celtype = (!p.value.eq_ignore_ascii_case("ByLayer")).then(|| p.value.to_string())
+                            }
+                            (370, "$CELWEIGHT") => d.celweight = parse_f64(p)? as i16,
                             _ => {}
                         }
                     }
@@ -246,6 +254,13 @@ pub fn read_dxf(bytes: &[u8]) -> Result<(Drawing, DxfReport), DxfError> {
         }
         match section {
             "TABLES" if r.kind == "LAYER" => read_layer(r, &mut d)?,
+            "TABLES" if r.kind == "LTYPE" => {
+                let name = r.str(2).unwrap_or("");
+                if !name.is_empty() && !["BYLAYER", "BYBLOCK"].contains(&name.to_ascii_uppercase().as_str()) {
+                    let lt = Linetype::new(name, &decode_text(r.str(3).unwrap_or("")), &r.all_f64(49)?);
+                    d.linetypes.insert(name.to_ascii_uppercase(), lt);
+                }
+            }
             "ENTITIES" => {
                 // Classic polyline sequence.
                 if let Some(pp) = poly.as_mut() {
@@ -384,7 +399,9 @@ fn common(r: &Record, d: &mut Drawing, shape: Shape) -> Result<Entity, DxfError>
     };
     let color = r.int(62)?.map_or(Color::ByLayer, |c| Color::from_dxf(c as i16));
     let lineweight = r.int(370)?.map_or(LW_BYLAYER, |v| v as i16);
-    Ok(Entity { layer, color, lineweight, shape })
+    let linetype = r.str(6).filter(|n| !n.eq_ignore_ascii_case("ByLayer")).map(str::to_string);
+    let ltscale = r.f64(48)?.unwrap_or(1.0);
+    Ok(Entity { layer, color, lineweight, linetype, ltscale, shape })
 }
 
 fn read_entity(r: &Record, d: &mut Drawing, rep: &mut DxfReport) -> Result<Option<Entity>, DxfError> {
@@ -622,10 +639,15 @@ pub fn write_dxf(d: &Drawing) -> String {
     let root_dict = w.handle();
     let group_dict = w.handle();
 
-    let mut ltypes: BTreeSet<String> = BTreeSet::new();
-    for l in d.layers.values() {
-        if !["BYLAYER", "BYBLOCK", "CONTINUOUS"].contains(&l.linetype.to_ascii_uppercase().as_str()) {
-            ltypes.insert(l.linetype.clone());
+    // Every loaded linetype, plus placeholders for any name referenced but not loaded.
+    let mut ltypes: BTreeMap<String, Linetype> =
+        d.linetypes.iter().filter(|(k, _)| k.as_str() != "CONTINUOUS").map(|(k, v)| (k.clone(), v.clone())).collect();
+    let referenced =
+        d.layers.values().map(|l| l.linetype.clone()).chain(d.entities.values().filter_map(|e| e.linetype.clone()));
+    for name in referenced {
+        let key = name.to_ascii_uppercase();
+        if !["BYLAYER", "BYBLOCK", "CONTINUOUS"].contains(&key.as_str()) && !ltypes.contains_key(&key) {
+            ltypes.insert(key, Linetype::new(&name, "", &[]));
         }
     }
     let mut styles: BTreeSet<String> = BTreeSet::from(["Standard".to_string()]);
@@ -654,6 +676,14 @@ pub fn write_dxf(d: &Drawing) -> String {
     }
     w.pair(9, "$CLAYER");
     w.pair(8, layer_name(d.current_layer));
+    w.pair(9, "$LTSCALE");
+    w.real(40, d.ltscale);
+    w.pair(9, "$CECOLOR");
+    w.pair(62, d.cecolor.to_dxf());
+    w.pair(9, "$CELTYPE");
+    w.pair(6, d.celtype.as_deref().unwrap_or("ByLayer"));
+    w.pair(9, "$CELWEIGHT");
+    w.pair(370, d.celweight);
     w.pair(9, "$HANDSEED");
     let seed_pos = w.out.len();
     w.pair(5, "FFFFFFFF"); // patched at the end, once every handle is allocated
@@ -684,18 +714,24 @@ pub fn write_dxf(d: &Drawing) -> String {
     w.pair(0, "ENDTAB");
 
     let t = w.table("LTYPE", 3 + ltypes.len());
-    for (name, desc) in [("ByBlock", ""), ("ByLayer", ""), ("Continuous", "Solid line")]
-        .into_iter()
-        .chain(ltypes.iter().map(|s| (s.as_str(), "")))
-    {
+    let fixed = [
+        Linetype::new("ByBlock", "", &[]),
+        Linetype::new("ByLayer", "", &[]),
+        Linetype::new("Continuous", "Solid line", &[]),
+    ];
+    for lt in fixed.iter().chain(ltypes.values()) {
         let h = w.handle();
         w.record("LTYPE", h, t, "AcDbLinetypeTableRecord");
-        w.pair(2, name);
+        w.pair(2, &lt.name);
         w.pair(70, 0);
-        w.pair(3, desc);
+        w.pair(3, encode_text(&lt.description));
         w.pair(72, 65);
-        w.pair(73, 0);
-        w.real(40, 0.0);
+        w.pair(73, lt.pattern.len());
+        w.real(40, lt.period());
+        for el in &lt.pattern {
+            w.real(49, *el);
+            w.pair(74, 0);
+        }
     }
     w.pair(0, "ENDTAB");
 
@@ -830,6 +866,12 @@ fn write_entity(w: &mut W, h: Handle, owner: Handle, layer: &str, e: &Entity) {
     }
     if e.lineweight != LW_BYLAYER {
         w.pair(370, e.lineweight);
+    }
+    if let Some(lt) = &e.linetype {
+        w.pair(6, lt);
+    }
+    if e.ltscale != 1.0 {
+        w.real(48, e.ltscale);
     }
     match s {
         Shape::Line { a, b } => {
@@ -976,6 +1018,8 @@ mod tests {
             assert_eq!(&back.layers[&bh], l, "layer {h:X}");
         }
         assert_eq!(back.layers[&back.current_layer].name, d.layers[&d.current_layer].name);
+        assert_eq!(back.linetypes, d.linetypes);
+        assert_eq!(back.ltscale, d.ltscale);
         // $HANDSEED is above every handle in the file.
         let seed = text.split("$HANDSEED\n  5\n").nth(1).unwrap().lines().next().unwrap();
         assert!(u64::from_str_radix(seed, 16).unwrap() > d.next_handle);

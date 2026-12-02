@@ -1,6 +1,7 @@
 //! Entity model and drawing database (pure data — no index, no undo).
 
 use crate::geom::Aabb;
+pub use crate::linetype::Linetype;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -77,8 +78,28 @@ pub struct Entity {
     pub layer: Handle,
     pub color: Color,
     pub lineweight: i16,
+    /// Linetype name; None = ByLayer.
+    #[serde(default)]
+    pub linetype: Option<String>,
+    /// Per-object linetype scale (CELTSCALE), multiplied by the drawing's LTSCALE.
+    #[serde(default = "one")]
+    pub ltscale: f64,
     pub shape: Shape,
 }
+
+fn one() -> f64 {
+    1.0
+}
+
+impl Entity {
+    /// A new entity with ByLayer properties.
+    pub fn new(layer: Handle, shape: Shape) -> Entity {
+        Entity { layer, color: Color::ByLayer, lineweight: LW_BYLAYER, linetype: None, ltscale: 1.0, shape }
+    }
+}
+
+/// Lineweight used for "Default" (LWDEFAULT), in hundredths of a millimetre.
+pub const LW_DEFAULT_VALUE: i16 = 25;
 
 /// Anything with a handle that undo can snapshot.
 #[derive(Debug, Clone, PartialEq)]
@@ -94,6 +115,14 @@ pub struct Drawing {
     pub entities: BTreeMap<Handle, Entity>,
     pub next_handle: Handle,
     pub current_layer: Handle,
+    /// Loaded linetypes by upper-case name.
+    pub linetypes: BTreeMap<String, Linetype>,
+    /// LTSCALE: global linetype scale.
+    pub ltscale: f64,
+    /// Properties given to new objects (CECOLOR, CELTYPE, CELWEIGHT).
+    pub cecolor: Color,
+    pub celtype: Option<String>,
+    pub celweight: i16,
 }
 
 impl Default for Drawing {
@@ -107,7 +136,17 @@ impl Drawing {
         let mut layers = BTreeMap::new();
         // Handle 0x10 for layer "0"; lower handles are reserved for future table/dictionary objects.
         layers.insert(0x10, Layer::new("0"));
-        Drawing { layers, entities: BTreeMap::new(), next_handle: 0x20, current_layer: 0x10 }
+        Drawing {
+            layers,
+            entities: BTreeMap::new(),
+            next_handle: 0x20,
+            current_layer: 0x10,
+            linetypes: crate::linetype::builtin().into_iter().map(|l| (l.name.to_ascii_uppercase(), l)).collect(),
+            ltscale: 1.0,
+            cecolor: Color::ByLayer,
+            celtype: None,
+            celweight: LW_BYLAYER,
+        }
     }
 
     pub fn alloc_handle(&mut self) -> Handle {
@@ -155,6 +194,41 @@ impl Drawing {
             Color::ByBlock => 7,
             Color::ByLayer => self.entity_layer(e).map_or(7, |l| l.color),
         }
+    }
+
+    /// The dash pattern an entity is drawn with (empty = continuous), already scaled.
+    pub fn effective_pattern(&self, e: &Entity) -> (Vec<f64>, f64) {
+        let name = match e.linetype.as_deref() {
+            None => self.entity_layer(e).map_or("Continuous", |l| l.linetype.as_str()),
+            Some(n) if n.eq_ignore_ascii_case("ByLayer") => {
+                self.entity_layer(e).map_or("Continuous", |l| l.linetype.as_str())
+            }
+            Some(n) if n.eq_ignore_ascii_case("ByBlock") => "Continuous",
+            Some(n) => n,
+        };
+        match self.linetypes.get(&name.to_ascii_uppercase()) {
+            Some(lt) if !lt.is_continuous() => (lt.pattern.clone(), self.ltscale * e.ltscale),
+            _ => (vec![], 1.0),
+        }
+    }
+
+    /// Lineweight in hundredths of a millimetre after resolving ByLayer/ByBlock/Default.
+    pub fn effective_lineweight(&self, e: &Entity) -> i16 {
+        let lw = match e.lineweight {
+            LW_BYLAYER => self.entity_layer(e).map_or(LW_DEFAULT, |l| l.lineweight),
+            LW_BYBLOCK => LW_DEFAULT,
+            w => w,
+        };
+        if lw < 0 {
+            LW_DEFAULT_VALUE
+        } else {
+            lw
+        }
+    }
+
+    /// Add a linetype if one with that name isn't loaded yet.
+    pub fn ensure_linetype(&mut self, lt: Linetype) {
+        self.linetypes.entry(lt.name.to_ascii_uppercase()).or_insert(lt);
     }
 
     pub fn object(&self, h: Handle) -> Option<Object> {

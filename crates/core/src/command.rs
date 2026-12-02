@@ -132,6 +132,7 @@ pub enum Request {
     ShowLayers,
     /// Open the drafting settings (object snap modes, polar increment, snap spacing).
     ShowDraftSettings,
+    ShowProperties,
 }
 
 pub struct Ctx<'a> {

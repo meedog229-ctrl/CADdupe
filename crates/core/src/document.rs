@@ -5,7 +5,7 @@
 //! committing coalesces changes per handle so "add then erase" inside LINE's Undo nets out.
 
 use crate::geom::{Aabb, Vec2};
-use crate::model::{Color, Drawing, Entity, Handle, Layer, Object, Shape, LW_BYLAYER};
+use crate::model::{Color, Drawing, Entity, Handle, Layer, Object, Shape};
 use crate::snap::DraftSettings;
 use crate::spatial::SpatialIndex;
 use std::collections::{BTreeSet, HashMap};
@@ -93,6 +93,11 @@ impl Document {
     pub fn drawing(&self) -> &Drawing {
         &self.drawing
     }
+    #[cfg(test)]
+    pub(crate) fn drawing_mut_for_tests(&mut self) -> &mut Drawing {
+        &mut self.drawing
+    }
+
     pub fn index(&self) -> &SpatialIndex {
         &self.index
     }
@@ -201,7 +206,13 @@ impl Document {
 
     /// Add an entity on the current layer with ByLayer color/lineweight.
     pub fn add_shape(&mut self, shape: Shape) -> Handle {
-        let e = Entity { layer: self.drawing.current_layer, color: Color::ByLayer, lineweight: LW_BYLAYER, shape };
+        let d = &self.drawing;
+        let e = Entity {
+            color: d.cecolor,
+            lineweight: d.celweight,
+            linetype: d.celtype.clone(),
+            ..Entity::new(d.current_layer, shape)
+        };
         self.add_entity(e)
     }
 
@@ -248,6 +259,21 @@ impl Document {
     pub fn set_layer(&mut self, h: Handle, layer: Layer) {
         if self.drawing.layers.get(&h).is_some_and(|old| *old != layer) {
             self.record(h, Some(Object::Layer(layer)));
+        }
+    }
+
+    /// Drawing-wide properties for new objects and LTSCALE (not undoable, but they mark the
+    /// drawing modified).
+    pub fn set_current_properties(&mut self, color: Color, linetype: Option<String>, lineweight: i16) {
+        let d = &mut self.drawing;
+        (d.cecolor, d.celtype, d.celweight) = (color, linetype, lineweight);
+        self.revision += 1;
+    }
+
+    pub fn set_ltscale(&mut self, s: f64) {
+        if s > 0.0 && s.is_finite() {
+            self.drawing.ltscale = s;
+            self.revision += 1;
         }
     }
 

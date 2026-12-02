@@ -6,7 +6,9 @@ use eframe::egui::{
     PointerButton, Pos2, Rect, Sense, Shape as EShape, Stroke, StrokeKind,
 };
 use linework_core::command::{Processor, PromptKind, Request};
-use linework_core::model::{aci_rgb, Drawing, Handle, Layer, Shape, SnapKind, LW_DEFAULT};
+use linework_core::model::{
+    aci_rgb, Color, Drawing, Entity, Handle, Layer, Shape, SnapKind, LW_BYBLOCK, LW_BYLAYER, LW_DEFAULT,
+};
 use linework_core::modify_cmds::GripCmd;
 use linework_core::snap::{resolve_cursor, PolarTrack, Resolved, SnapModes};
 use linework_core::{dxf, store, Aabb, Document, Vec2};
@@ -33,6 +35,7 @@ pub struct LineWorkApp {
     proc: Processor,
     view: View,
     show_settings: bool,
+    show_props: bool,
     /// Flattened curves per entity, valid for one tolerance bucket and one entity version.
     tess: TessCache,
     /// Resolved cursor (after snaps/ortho/polar) — direct distance entry aims at it.
@@ -61,6 +64,7 @@ impl LineWorkApp {
             proc: Processor::default(),
             view: View::default(),
             show_settings: false,
+            show_props: false,
             tess: TessCache::default(),
             cursor_point: None,
             cmd_text: String::new(),
@@ -170,6 +174,7 @@ impl LineWorkApp {
                 Request::ZoomWindow(r) => self.view.fit(r, self.canvas_rect),
                 Request::ShowLayers => self.show_layers = true,
                 Request::ShowDraftSettings => self.show_settings = true,
+                Request::ShowProperties => self.show_props = true,
                 Request::New => self.guard(PendingAction::New, ctx),
                 Request::Open(p) => self.guard(PendingAction::Open(p), ctx),
                 Request::Save => match self.doc.path.clone() {
@@ -279,6 +284,9 @@ impl LineWorkApp {
             }
             if i.consume_key(Modifiers::COMMAND, Key::S) {
                 run.push("SAVE");
+            }
+            if i.consume_key(Modifiers::COMMAND, Key::Num1) {
+                run.push("PROPERTIES");
             }
             if i.consume_key(Modifiers::COMMAND, Key::O) {
                 run.push("OPEN_DIALOG");
@@ -428,6 +436,9 @@ impl LineWorkApp {
             ui.menu_button("Format", |ui| {
                 if ui.button("Layers…").clicked() {
                     self.show_layers = true;
+                }
+                if ui.button("Properties   Ctrl+1").clicked() {
+                    self.show_props = true;
                 }
                 if ui.button("Drafting Settings…").clicked() {
                     self.show_settings = true;
@@ -603,6 +614,7 @@ impl LineWorkApp {
                 s.set_polar(polar);
             }
             toggle(ui, &mut s.osnap, "OSNAP", "Object snap (F3)");
+            toggle(ui, &mut s.lwdisplay, "LWT", "Show lineweights");
             ui.menu_button("▾", |ui| snap_mode_checkboxes(ui, &mut s.modes))
                 .response
                 .on_hover_text("Object snap modes");
@@ -838,12 +850,19 @@ impl LineWorkApp {
             }
             let color = rgb(aci_rgb(d.effective_color(e)));
             let selected = self.doc.selection.contains(&h);
-            let width = if hovered == Some(h) { 2.5 } else { 1.0 };
+            // Lineweights at true size (mm → px at 96 dpi) when LWT is on; thin lines stay 1 px.
+            let lw = if self.doc.settings.lwdisplay {
+                (d.effective_lineweight(e) as f32 / 100.0 * 96.0 / 25.4).max(1.0)
+            } else {
+                1.0
+            };
+            let width = if hovered == Some(h) { lw.max(2.5) } else { lw };
             let stroke = Stroke::new(width, color);
             if matches!(e.shape, Shape::Text { .. } | Shape::Point { .. }) {
                 draw_shape(painter, &self.view, rect, &e.shape, stroke, selected);
             } else {
-                let paths = self.tess.get(h, self.doc.version_of(h), &e.shape, &self.view);
+                let pattern = d.effective_pattern(e);
+                let paths = self.tess.get(h, self.doc.version_of(h), &e.shape, &pattern, &self.view);
                 draw_paths(painter, &self.view, rect, paths, stroke, selected);
             }
         }
@@ -907,7 +926,12 @@ impl LineWorkApp {
                     p.rect_filled(r.rect, CornerRadius::same(2), rgb(aci_rgb(l.color)));
                     ui.add(egui::DragValue::new(&mut l.color).range(1..=255).speed(0.2));
                 });
-                ui.label(&l.linetype);
+                let ltnames: Vec<String> = self.doc.drawing().linetypes.values().map(|lt| lt.name.clone()).collect();
+                egui::ComboBox::from_id_salt(("lt", h)).width(100.0).selected_text(&l.linetype).show_ui(ui, |ui| {
+                    for n in ltnames {
+                        ui.selectable_value(&mut l.linetype, n.clone(), n);
+                    }
+                });
                 egui::ComboBox::from_id_salt(("lw", h))
                     .width(80.0)
                     .selected_text(lineweight_label(l.lineweight))
@@ -996,6 +1020,126 @@ impl LineWorkApp {
         self.show_settings = open;
     }
 
+    /// Properties palette: edits the selection, or the properties for new objects when
+    /// nothing is selected. Each change is one undoable step.
+    fn properties_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_props;
+        egui::Window::new("Properties").open(&mut open).default_width(280.0).default_pos([16.0, 120.0]).show(
+            ctx,
+            |ui| {
+                ui.add_enabled_ui(!self.proc.is_active(), |ui| self.properties_ui(ui));
+            },
+        );
+        self.show_props = open;
+    }
+
+    fn properties_ui(&mut self, ui: &mut egui::Ui) {
+        let d = self.doc.drawing();
+        let ltnames: Vec<String> = d.linetypes.values().map(|lt| lt.name.clone()).collect();
+        let sel: Vec<Handle> = self.doc.selection.iter().copied().filter(|h| d.entities.contains_key(h)).collect();
+        if sel.is_empty() {
+            ui.label(egui::RichText::new("No selection — properties for new objects").italics());
+            let (mut color, mut lt, mut lw) = (d.cecolor, d.celtype.clone(), d.celweight);
+            let mut ltscale = d.ltscale;
+            let changed = egui::Grid::new("cur-props").num_columns(2).show(ui, |ui| {
+                ui.label("Color");
+                let a = color_combo(ui, "cur-color", &mut Some(color)).inspect(|c| color = *c).is_some();
+                ui.end_row();
+                ui.label("Linetype");
+                let b =
+                    linetype_combo(ui, "cur-lt", &mut Some(lt.clone()), &ltnames).inspect(|v| lt = v.clone()).is_some();
+                ui.end_row();
+                ui.label("Lineweight");
+                let c = lineweight_combo(ui, "cur-lw", &mut Some(lw)).inspect(|v| lw = *v).is_some();
+                ui.end_row();
+                ui.label("Global LT scale");
+                let e = ui.add(egui::DragValue::new(&mut ltscale).range(1e-6..=1e6).speed(0.05)).changed();
+                ui.end_row();
+                (a || b || c, e)
+            });
+            let (props, scale) = changed.inner;
+            if props {
+                self.doc.set_current_properties(color, lt, lw);
+            }
+            if scale {
+                self.doc.set_ltscale(ltscale);
+            }
+            return;
+        }
+        let ents: Vec<Entity> = sel.iter().map(|h| d.entities[h].clone()).collect();
+        let mut kinds: std::collections::BTreeMap<&str, usize> = Default::default();
+        for e in &ents {
+            *kinds.entry(e.shape.kind_name()).or_default() += 1;
+        }
+        ui.strong(kinds.iter().map(|(k, n)| format!("{k} ×{n}")).collect::<Vec<_>>().join(", "));
+        // A field shows its common value, or blank ("*VARIES*") when the selection differs.
+        fn common<T: PartialEq + Clone>(v: impl Iterator<Item = T>) -> Option<T> {
+            let mut it = v;
+            let first = it.next()?;
+            it.all(|x| x == first).then_some(first)
+        }
+        let mut layer = common(ents.iter().map(|e| e.layer));
+        let mut color = common(ents.iter().map(|e| e.color));
+        let mut lt = common(ents.iter().map(|e| e.linetype.clone()));
+        let mut lw = common(ents.iter().map(|e| e.lineweight));
+        let mut lts = common(ents.iter().map(|e| e.ltscale.to_bits())).map(f64::from_bits);
+        let layers: Vec<(Handle, String)> = d.layers.iter().map(|(h, l)| (*h, l.name.clone())).collect();
+        let mut edit: Option<EntityEdit> = None;
+        egui::Grid::new("sel-props").num_columns(2).show(ui, |ui| {
+            ui.label("Layer");
+            let text =
+                layer.and_then(|h| layers.iter().find(|l| l.0 == h)).map_or("*VARIES*".to_string(), |l| l.1.clone());
+            egui::ComboBox::from_id_salt("sel-layer").selected_text(text).show_ui(ui, |ui| {
+                for (h, n) in &layers {
+                    if ui.selectable_value(&mut layer, Some(*h), n).clicked() {
+                        let h = *h;
+                        edit = Some(Box::new(move |e: &mut Entity| e.layer = h));
+                    }
+                }
+            });
+            ui.end_row();
+            ui.label("Color");
+            if let Some(c) = color_combo(ui, "sel-color", &mut color) {
+                edit = Some(Box::new(move |e: &mut Entity| e.color = c));
+            }
+            ui.end_row();
+            ui.label("Linetype");
+            if let Some(v) = linetype_combo(ui, "sel-lt", &mut lt, &ltnames) {
+                edit = Some(Box::new(move |e: &mut Entity| e.linetype = v.clone()));
+            }
+            ui.end_row();
+            ui.label("Lineweight");
+            if let Some(v) = lineweight_combo(ui, "sel-lw", &mut lw) {
+                edit = Some(Box::new(move |e: &mut Entity| e.lineweight = v));
+            }
+            ui.end_row();
+            ui.label("Linetype scale");
+            let mut v = lts.unwrap_or(1.0);
+            if ui.add(egui::DragValue::new(&mut v).range(1e-6..=1e6).speed(0.05)).changed() {
+                lts = Some(v);
+                edit = Some(Box::new(move |e: &mut Entity| e.ltscale = v));
+            }
+            ui.end_row();
+        });
+        if ents.len() == 1 {
+            ui.separator();
+            for (k, v) in geometry_info(&ents[0].shape) {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(k).weak());
+                    ui.label(egui::RichText::new(v).monospace());
+                });
+            }
+        }
+        if let Some(f) = edit {
+            self.doc.begin("PROPERTIES");
+            for (h, mut e) in sel.into_iter().zip(ents) {
+                f(&mut e);
+                self.doc.replace_entity(h, e);
+            }
+            self.doc.commit();
+        }
+    }
+
     fn confirm_dialog(&mut self, ctx: &egui::Context) {
         let Some(action) = self.confirm.clone() else { return };
         let mut choice = None;
@@ -1075,6 +1219,7 @@ impl eframe::App for LineWorkApp {
 
         self.layer_window(&ctx);
         self.settings_window(&ctx);
+        self.properties_window(&ctx);
         self.confirm_dialog(&ctx);
         self.handle_requests(&ctx);
         self.update_title(&ctx);
@@ -1154,28 +1299,57 @@ fn snap_mode_checkboxes(ui: &mut egui::Ui, modes: &mut SnapModes) {
 #[derive(Default)]
 struct TessCache {
     bucket: i32,
-    map: HashMap<Handle, (u64, Vec<Vec<Vec2>>)>,
+    /// handle → (entity version, linetype key, dashed paths)
+    map: HashMap<Handle, (u64, u64, Vec<Vec<Vec2>>)>,
 }
 
 impl TessCache {
-    fn get(&mut self, h: Handle, version: u64, shape: &Shape, view: &View) -> &Vec<Vec<Vec2>> {
+    /// Flattened (and dashed) paths for an entity. Linetype patterns whose repeat would be
+    /// under 4 px on screen are drawn continuous, as CAD programs do.
+    fn get(
+        &mut self,
+        h: Handle,
+        version: u64,
+        shape: &Shape,
+        pattern: &(Vec<f64>, f64),
+        view: &View,
+    ) -> &Vec<Vec<Vec2>> {
         let bucket = view.px(0.3).log2().floor() as i32;
         if bucket != self.bucket {
             self.map.clear();
             self.bucket = bucket;
         }
-        let entry = self.map.entry(h).or_insert_with(|| (u64::MAX, vec![]));
-        if entry.0 != version {
-            *entry = (version, shape.flatten(2f64.powi(bucket)));
+        let (pat, scale) = pattern;
+        let period = pat.iter().map(|x| x.abs()).sum::<f64>() * scale;
+        let dashed = !pat.is_empty() && period * view.scale >= 4.0;
+        let key = if dashed {
+            use std::hash::{Hash, Hasher};
+            let mut hs = std::collections::hash_map::DefaultHasher::new();
+            pat.iter().for_each(|x| x.to_bits().hash(&mut hs));
+            scale.to_bits().hash(&mut hs);
+            hs.finish() | 1
+        } else {
+            0
+        };
+        let entry = self.map.entry(h).or_insert_with(|| (u64::MAX, 0, vec![]));
+        if entry.0 != version || entry.1 != key {
+            let paths = shape.flatten(2f64.powi(bucket));
+            let paths = if dashed {
+                paths.iter().flat_map(|p| linework_core::linetype::apply_pattern(p, pat, *scale)).collect()
+            } else {
+                paths
+            };
+            *entry = (version, key, paths);
         }
-        &entry.1
+        &entry.2
     }
 }
 
 fn draw_paths(painter: &egui::Painter, view: &View, rect: Rect, paths: &[Vec<Vec2>], stroke: Stroke, dashed: bool) {
     for path in paths {
         let pts: Vec<Pos2> = path.iter().map(|p| view.to_screen(*p, rect)).collect();
-        if pts.len() < 2 {
+        if pts.len() == 1 {
+            painter.circle_filled(pts[0], (stroke.width * 0.5).max(1.0), stroke.color); // linetype dot
             continue;
         }
         if dashed {
@@ -1351,3 +1525,136 @@ fn draw_selection_window(painter: &egui::Painter, a: Pos2, b: Pos2) {
         painter.add(EShape::line(corners.to_vec(), Stroke::new(1.0, edge)));
     }
 }
+
+fn color_label(c: Color) -> String {
+    const NAMES: [&str; 8] = ["", "Red", "Yellow", "Green", "Cyan", "Blue", "Magenta", "White"];
+    match c {
+        Color::ByLayer => "ByLayer".into(),
+        Color::ByBlock => "ByBlock".into(),
+        Color::Aci(i @ 1..=7) => NAMES[i as usize].into(),
+        Color::Aci(i) => format!("Color {i}"),
+    }
+}
+
+/// Returns the new value when the user picks one.
+fn color_combo(ui: &mut egui::Ui, id: &str, cur: &mut Option<Color>) -> Option<Color> {
+    let mut picked = None;
+    ui.horizontal(|ui| {
+        if let Some(Color::Aci(i)) = cur {
+            let (r, p) = ui.allocate_painter(vec2(14.0, 14.0), Sense::hover());
+            p.rect_filled(r.rect, CornerRadius::same(2), rgb(aci_rgb(*i)));
+        }
+        let text = cur.map_or("*VARIES*".into(), color_label);
+        egui::ComboBox::from_id_salt(id).selected_text(text).show_ui(ui, |ui| {
+            let mut opts = vec![Color::ByLayer, Color::ByBlock];
+            opts.extend((1..=9).map(Color::Aci));
+            for c in opts {
+                if ui.selectable_label(*cur == Some(c), color_label(c)).clicked() {
+                    picked = Some(c);
+                }
+            }
+        });
+        if let Some(Color::Aci(i)) = cur {
+            let mut v = *i;
+            if ui.add(egui::DragValue::new(&mut v).range(1..=255).speed(0.2)).changed() {
+                picked = Some(Color::Aci(v));
+            }
+        }
+    });
+    if picked.is_some() {
+        *cur = picked;
+    }
+    picked
+}
+
+fn linetype_combo(
+    ui: &mut egui::Ui,
+    id: &str,
+    cur: &mut Option<Option<String>>,
+    names: &[String],
+) -> Option<Option<String>> {
+    let mut picked = None;
+    let label = |v: &Option<String>| v.clone().unwrap_or_else(|| "ByLayer".into());
+    let text = cur.as_ref().map_or("*VARIES*".into(), label);
+    egui::ComboBox::from_id_salt(id).selected_text(text).show_ui(ui, |ui| {
+        let opts = std::iter::once(None)
+            .chain(std::iter::once(Some("ByBlock".to_string())))
+            .chain(names.iter().cloned().map(Some));
+        for v in opts {
+            if ui.selectable_label(cur.as_ref() == Some(&v), label(&v)).clicked() {
+                picked = Some(v);
+            }
+        }
+    });
+    if let Some(v) = &picked {
+        *cur = Some(v.clone());
+    }
+    picked
+}
+
+fn lineweight_combo(ui: &mut egui::Ui, id: &str, cur: &mut Option<i16>) -> Option<i16> {
+    let mut picked = None;
+    let label = |w: i16| match w {
+        LW_BYLAYER => "ByLayer".to_string(),
+        LW_BYBLOCK => "ByBlock".to_string(),
+        w => lineweight_label(w),
+    };
+    egui::ComboBox::from_id_salt(id).selected_text(cur.map_or("*VARIES*".into(), label)).show_ui(ui, |ui| {
+        for &w in [LW_BYLAYER, LW_BYBLOCK].iter().chain(LINEWEIGHTS) {
+            if ui.selectable_label(*cur == Some(w), label(w)).clicked() {
+                picked = Some(w);
+            }
+        }
+    });
+    if picked.is_some() {
+        *cur = picked;
+    }
+    picked
+}
+
+/// Read-only geometry figures for the Properties palette.
+fn geometry_info(s: &Shape) -> Vec<(&'static str, String)> {
+    let f = |v: f64| format!("{v:.4}");
+    let len: f64 = s
+        .flatten(1e-6 * s.bbox().size().len().max(1e-9))
+        .iter()
+        .map(|p| p.windows(2).map(|w| w[0].dist(w[1])).sum::<f64>())
+        .sum();
+    match s {
+        Shape::Line { a, b } => vec![
+            ("Start", format!("{}, {}", f(a.x), f(a.y))),
+            ("End", format!("{}, {}", f(b.x), f(b.y))),
+            ("Length", f(a.dist(*b))),
+            ("Angle", format!("{:.4}°", (*b - *a).angle().to_degrees().rem_euclid(360.0))),
+        ],
+        Shape::Circle { center, radius } => vec![
+            ("Center", format!("{}, {}", f(center.x), f(center.y))),
+            ("Radius", f(*radius)),
+            ("Circumference", f(std::f64::consts::TAU * radius)),
+            ("Area", f(std::f64::consts::PI * radius * radius)),
+        ],
+        Shape::Arc { center, radius, start, end } => vec![
+            ("Center", format!("{}, {}", f(center.x), f(center.y))),
+            ("Radius", f(*radius)),
+            ("Start angle", format!("{:.4}°", start.to_degrees())),
+            ("End angle", format!("{:.4}°", end.to_degrees())),
+            ("Arc length", f(len)),
+        ],
+        Shape::Polyline { vertices, closed, .. } => {
+            let mut v = vec![("Vertices", vertices.len().to_string()), ("Length", f(len))];
+            if *closed {
+                // Shoelace on the flattened outline (arcs included).
+                let pts = &s.flatten(1e-6 * s.bbox().size().len().max(1e-9))[0];
+                let a: f64 = pts.windows(2).map(|w| w[0].cross(w[1])).sum::<f64>() / 2.0;
+                v.push(("Area", f(a.abs())));
+            }
+            v
+        }
+        Shape::Text { value, height, .. } => vec![("Contents", value.clone()), ("Height", f(*height))],
+        Shape::Point { p } => vec![("Position", format!("{}, {}", f(p.x), f(p.y)))],
+        _ => vec![("Length", f(len))],
+    }
+}
+
+/// A property change applied to every selected entity.
+type EntityEdit = Box<dyn Fn(&mut Entity)>;
