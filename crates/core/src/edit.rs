@@ -657,6 +657,160 @@ pub fn chamfer_lines(
     Ok((retarget(l1, c.keep[0], t[0]), retarget(l2, c.keep[1], t[1]), link))
 }
 
+/// A curve FILLET can work on: an infinite line through a segment, or a circle (arcs and
+/// circles).
+#[derive(Clone, Copy, Debug)]
+enum FCurve {
+    Line(Vec2, Vec2),
+    Circle(Vec2, f64),
+}
+
+impl FCurve {
+    fn of(s: &Shape) -> Option<FCurve> {
+        match s {
+            Shape::Line { a, b } if a != b => Some(FCurve::Line(*a, *b)),
+            Shape::Arc { center, radius, .. } | Shape::Circle { center, radius } => {
+                Some(FCurve::Circle(*center, *radius))
+            }
+            _ => None,
+        }
+    }
+    /// The two offsets at distance r (for a circle smaller than r, only the outer one).
+    fn offsets(self, r: f64) -> Vec<FCurve> {
+        match self {
+            FCurve::Line(a, b) => {
+                let n = (b - a).perp().normalized().unwrap_or(Vec2::ZERO) * r;
+                vec![FCurve::Line(a + n, b + n), FCurve::Line(a - n, b - n)]
+            }
+            FCurve::Circle(c, rr) => {
+                let mut v = vec![FCurve::Circle(c, rr + r)];
+                if rr - r > 1e-12 {
+                    v.push(FCurve::Circle(c, rr - r));
+                } else if r - rr > 1e-12 {
+                    v.push(FCurve::Circle(c, r - rr));
+                }
+                v
+            }
+        }
+    }
+    fn foot(self, p: Vec2) -> Option<Vec2> {
+        match self {
+            FCurve::Line(a, b) => {
+                let d = (b - a).normalized()?;
+                Some(a + d * (p - a).dot(d))
+            }
+            FCurve::Circle(c, r) => Some(c + (p - c).normalized()? * r),
+        }
+    }
+}
+
+fn fcurve_cross(a: FCurve, b: FCurve) -> Vec<Vec2> {
+    match (a, b) {
+        (FCurve::Line(p0, p1), FCurve::Line(q0, q1)) => match line_line(p0, p1, q0, q1) {
+            LineLine::Point { t, .. } => vec![p0.lerp(p1, t)],
+            _ => vec![],
+        },
+        (FCurve::Line(p0, p1), FCurve::Circle(c, r)) | (FCurve::Circle(c, r), FCurve::Line(p0, p1)) => {
+            line_circle(p0, p1, c, r).into_iter().map(|t| p0.lerp(p1, t)).collect()
+        }
+        (FCurve::Circle(c1, r1), FCurve::Circle(c2, r2)) => circle_circle(c1, r1, c2, r2),
+    }
+}
+
+/// `s` (line or arc) shortened or extended so it ends at `t`, keeping the part on the side
+/// of the pick `q`. Circles are returned unchanged (CAD programs don't trim them).
+fn trim_to(s: &Shape, t: Vec2, q: Vec2) -> Option<Shape> {
+    match s {
+        Shape::Line { a, b } => {
+            let d = (*b - *a).normalized()?;
+            // Keep the endpoint on the pick's side of t.
+            let side = (q - t).dot(d);
+            let keep = if side >= 0.0 {
+                if (*b - t).dot(d) >= (*a - t).dot(d) {
+                    *b
+                } else {
+                    *a
+                }
+            } else if (*a - t).dot(d) <= (*b - t).dot(d) {
+                *a
+            } else {
+                *b
+            };
+            if keep.dist(t) < 1e-12 {
+                return None;
+            }
+            Some(if keep == *a { Shape::Line { a: *a, b: t } } else { Shape::Line { a: t, b: *b } })
+        }
+        Shape::Arc { center, radius, start, end } => {
+            let at = (t - *center).angle();
+            let aq = (q - *center).angle();
+            let within = |s0: f64, e0: f64, x: f64| normalize_angle(x - s0) <= sweep_between(s0, e0) + 1e-12;
+            let (s0, e0) = (*start, *end);
+            let (ns, ne) = if within(s0, e0, at) {
+                // t lies on the arc: keep the side holding the pick.
+                if within(s0, at, aq) {
+                    (s0, at)
+                } else {
+                    (at, e0)
+                }
+            } else {
+                // Extend: move whichever end is angularly closer to t.
+                let to_start = normalize_angle(s0 - at);
+                let to_end = normalize_angle(at - e0);
+                if to_end <= to_start {
+                    (s0, at)
+                } else {
+                    (at, e0)
+                }
+            };
+            if sweep_between(ns, ne) < 1e-9 || sweep_between(ns, ne) >= TAU - 1e-9 {
+                return None;
+            }
+            Some(Shape::Arc { center: *center, radius: *radius, start: normalize_angle(ns), end: normalize_angle(ne) })
+        }
+        Shape::Circle { .. } => Some(s.clone()),
+        _ => None,
+    }
+}
+
+/// FILLET between any two of line, arc and circle, picked at `q1` and `q2`: the center is
+/// where offsets of both curves (by `r`) cross; of all candidates, the one whose tangent
+/// points lie nearest the picks wins. Lines and arcs are trimmed or extended to the tangent
+/// points on their picked side; circles stay whole. `r = 0` joins them at their crossing.
+pub fn fillet_curves(s1: &Shape, q1: Vec2, s2: &Shape, q2: Vec2, r: f64) -> Result<CornerEdit, &'static str> {
+    let (c1, c2) = (
+        FCurve::of(s1).ok_or("Select a line, arc or circle.")?,
+        FCurve::of(s2).ok_or("Select a line, arc or circle.")?,
+    );
+    if r <= 0.0 {
+        let x = fcurve_cross(c1, c2)
+            .into_iter()
+            .min_by(|a, b| (a.dist(q1) + a.dist(q2)).total_cmp(&(b.dist(q1) + b.dist(q2))))
+            .ok_or("The objects don't meet.")?;
+        let a = trim_to(s1, x, q1).ok_or("Nothing left of the first object.")?;
+        let b = trim_to(s2, x, q2).ok_or("Nothing left of the second object.")?;
+        return Ok((a, b, None));
+    }
+    let mut best: Option<(f64, Vec2, Vec2, Vec2)> = None;
+    for o1 in c1.offsets(r) {
+        for o2 in c2.offsets(r) {
+            for center in fcurve_cross(o1, o2) {
+                let (Some(t1), Some(t2)) = (c1.foot(center), c2.foot(center)) else { continue };
+                let cost = t1.dist(q1) + t2.dist(q2);
+                if best.is_none_or(|b| cost < b.0) {
+                    best = Some((cost, center, t1, t2));
+                }
+            }
+        }
+    }
+    let (_, center, t1, t2) = best.ok_or("Radius is too large.")?;
+    let a = trim_to(s1, t1, q1).ok_or("Radius is too large.")?;
+    let b = trim_to(s2, t2, q2).ok_or("Radius is too large.")?;
+    let (a0, a1) = ((t1 - center).angle(), (t2 - center).angle());
+    let (s, e) = if sweep_between(a0, a1) <= PI { (a0, a1) } else { (a1, a0) };
+    Ok((a, b, Some(Shape::Arc { center, radius: r, start: s, end: e })))
+}
+
 /// Fillet (r > 0) or chamfer (`chamfer = Some((d1, d2))`) every corner of a polyline that is
 /// formed by two straight segments. Returns the new vertices and how many corners changed.
 pub fn round_polyline(v: &[PolyVertex], closed: bool, r: f64, chamfer: Option<(f64, f64)>) -> (Vec<PolyVertex>, usize) {
@@ -909,5 +1063,33 @@ mod tests {
         assert!((s.bbox().max.x - 10.0).abs() < 1e-9);
         let (_, n) = round_polyline(&sq, true, 6.0, None);
         assert_eq!(n, 0, "radius too big for 10-unit sides");
+    }
+
+    #[test]
+    fn fillet_with_arcs_and_circles() {
+        use std::f64::consts::FRAC_PI_2;
+        // Line y = 0 (x 0..20) and a circle of radius 5 at (10, 10): fillet r = 3 on the left
+        // (r = 2 can't reach: the gap is 5).
+        let line = Shape::Line { a: v2(0., 0.), b: v2(20., 0.) };
+        let circle = Shape::Circle { center: v2(10., 10.), radius: 5.0 };
+        assert!(fillet_curves(&line, v2(2., 0.), &circle, v2(5.5, 8.), 2.0).is_err());
+        let (l, c, arc) = fillet_curves(&line, v2(2., 0.), &circle, v2(5.5, 8.), 3.0).unwrap();
+        let Some(Shape::Arc { center, radius, .. }) = arc else { panic!() };
+        assert_eq!(radius, 3.0);
+        assert!((center.y - 3.0).abs() < 1e-9, "tangent to the line from above");
+        assert!((center.dist(v2(10., 10.)) - 8.0).abs() < 1e-9, "outside tangent to the circle");
+        assert!(center.x < 10.0, "on the picked (left) side");
+        let Shape::Line { a, b } = l else { panic!() };
+        assert_eq!(a, v2(0., 0.));
+        assert!((b.x - center.x).abs() < 1e-9 && b.y == 0.0, "line trimmed to the tangent point");
+        assert_eq!(c, circle, "circles stay whole");
+        // Arc + line, radius 0: the arc is extended to meet the line.
+        let arc = Shape::Arc { center: v2(0., 10.), radius: 5.0, start: 0.0, end: FRAC_PI_2 };
+        let wall = Shape::Line { a: v2(-20., 7.), b: v2(20., 7.) };
+        let (a2, _, link) = fillet_curves(&arc, v2(5., 10.), &wall, v2(10., 7.), 0.0).unwrap();
+        assert!(link.is_none());
+        let pr = a2.prims()[0];
+        assert!(pr.start_point().dist(v2(4., 7.)) < 1e-9, "arc now starts on the wall: {:?}", pr.start_point());
+        assert!(pr.end_point().dist(v2(0., 15.)) < 1e-9);
     }
 }

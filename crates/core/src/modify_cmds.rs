@@ -597,7 +597,7 @@ impl FilletCmd {
     fn prompt(&self, doc: &Document) -> Step {
         let (d1, d2) = doc.chamfer;
         Step::Next(match (self.state, self.chamfer) {
-            (FilState::First, false) => Prompt::entity("Select first line").keywords(&["Polyline", "Radius"]),
+            (FilState::First, false) => Prompt::entity("Select first object").keywords(&["Polyline", "Radius"]),
             (FilState::First, true) => Prompt::entity("Select first line").keywords(&["Polyline", "Distance"]),
             (FilState::Param1, false) => {
                 Prompt::new_distance_free("Specify fillet radius").default_value(fmt_len(doc.fillet_radius))
@@ -608,9 +608,15 @@ impl FilletCmd {
             (FilState::Param2, _) => {
                 Prompt::new_distance_free("Specify second chamfer distance").default_value(fmt_len(d2))
             }
-            (FilState::Second(..), _) => Prompt::entity("Select second line"),
+            (FilState::Second(..), false) => Prompt::entity("Select second object"),
+            (FilState::Second(..), true) => Prompt::entity("Select second line"),
             (FilState::Poly, _) => Prompt::entity("Select 2D polyline"),
         })
+    }
+
+    fn curve_of(doc: &Document, h: Handle) -> Option<Shape> {
+        let s = &doc.drawing().entities.get(&h)?.shape;
+        matches!(s, Shape::Line { .. } | Shape::Arc { .. } | Shape::Circle { .. }).then(|| s.clone())
     }
 
     fn line_of(doc: &Document, h: Handle) -> Option<(Vec2, Vec2)> {
@@ -659,11 +665,46 @@ impl Command for FilletCmd {
             }
             (Param2, Input::Enter) => First,
             (First, Input::Entity { handle, at }) => {
-                if Self::line_of(cx.doc, handle).is_some() {
+                if Self::line_of(cx.doc, handle).is_some()
+                    || (!self.chamfer && Self::curve_of(cx.doc, handle).is_some())
+                {
                     Second(handle, at)
                 } else {
-                    cx.message("Select a line (use Polyline for polyline corners).");
+                    cx.message(if self.chamfer {
+                        "Select a line (use Polyline for polyline corners)."
+                    } else {
+                        "Select a line, arc or circle (use Polyline for polyline corners)."
+                    });
                     First
+                }
+            }
+            // Fillet with an arc or circle involved.
+            (Second(h1, at1), Input::Entity { handle: h2, at: at2 })
+                if !self.chamfer && (Self::line_of(cx.doc, h1).is_none() || Self::line_of(cx.doc, h2).is_none()) =>
+            {
+                let (Some(s1), Some(s2)) = (Self::curve_of(cx.doc, h1), Self::curve_of(cx.doc, h2)) else {
+                    cx.message("Select a line, arc or circle.");
+                    return self.prompt(cx.doc);
+                };
+                if h1 == h2 {
+                    cx.message("Select a different object.");
+                    return self.prompt(cx.doc);
+                }
+                match edit::fillet_curves(&s1, at1, &s2, at2, cx.doc.fillet_radius) {
+                    Ok((a, b, link)) => {
+                        let e1 = cx.doc.drawing().entities[&h1].clone();
+                        let e2 = cx.doc.drawing().entities[&h2].clone();
+                        cx.doc.replace_entity(h1, Entity { shape: a, ..e1.clone() });
+                        cx.doc.replace_entity(h2, Entity { shape: b, ..e2 });
+                        if let Some(s) = link {
+                            cx.doc.add_entity(Entity { shape: s, ..e1 });
+                        }
+                        return Step::Done;
+                    }
+                    Err(m) => {
+                        cx.message(m);
+                        First
+                    }
                 }
             }
             (Second(h1, at1), Input::Entity { handle: h2, at: at2 }) => {

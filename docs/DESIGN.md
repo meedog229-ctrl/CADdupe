@@ -359,6 +359,8 @@ A line's geometry is each glyph's points mapped through `origin + dir·((x0 + x 
 - With ortho or polar on, the rays from the prompt's base point also count, but only where they cross an acquired point's path. This gives "go horizontally from here until level with that endpoint".
 - In the snap pipeline, tracking comes after object snaps and before ortho, polar and grid snap. The settings are saved with the drawing.
 
+**FILLET with arcs and circles.** Each object is a curve family: an infinite line, or the full circle of an arc or circle. The fillet center is where offsets of the two curves by r cross: a line offsets to two parallels, a circle to radii R + r and |R − r|. Each candidate center has a tangent point on each object; the candidate whose tangent points lie nearest the two pick points wins, which selects the corner the user pointed at. Lines are trimmed or extended to the tangent point, keeping the end on the picked side. An arc keeps the part that holds the pick, or extends its nearer end, and circles are left whole. The new arc is the shorter one between the tangent points. With r = 0 the objects are simply joined where they meet.
+
 **MATCHPROP.** Copies layer, color, linetype, linetype scale and lineweight from a source object to the selected objects. Between objects of the same kind it also copies the text style (text and MTEXT), the dimension style, and the hatch pattern, scale and angle.
 
 ## Leaders (implemented)
@@ -386,7 +388,7 @@ GPU batching (wgpu) would only pay off well past 100k entities: tessellation is 
    - Grips and a properties palette.
    - `Affine2` transforms in the kernel.
    - STRETCH and MATCHPROP were added later (see *Editing additions*).
-   - Deferred: FILLET/CHAMFER on arcs and curves, EXTEND in edge mode, OFFSET self-intersection cleanup for polylines,.
+   - Deferred: CHAMFER on arcs, FILLET on ellipses and splines, EXTEND in edge mode, OFFSET self-intersection cleanup for polylines,.
 3. **Phase 3 — Annotation and organization (done):**
    - MTEXT (TrueType via rustybuzz), HATCH, dimensions with DIMSTYLE, blocks and attributes.
    - Linetype patterns and lineweight display.
@@ -412,6 +414,6 @@ GPU batching (wgpu) would only pay off well past 100k entities: tessellation is 
 - Text has no kerning, as in CAD programs. Big fonts (Asian `.shx`) are kept in styles but drawn with the fallback TrueType font. Per-text oblique angles and backwards/upside-down flags aren't modelled; the style's oblique angle applies.
 - Typed angles for ELLIPSE arcs are measured from the X axis, not from the major axis.
 - DXF output is validated with ezdxf's auditor, not yet in other CAD programs.
-- FILLET and CHAMFER work on lines and polyline corners only, not on arcs, circles or splines.
+- FILLET works on lines, arcs and circles (and polyline corners between straight segments); CHAMFER on lines and polyline corners. Neither works on ellipses or splines.
 - OFFSET of a polyline drops inverted straight segments but doesn't yet remove the loops some large inward offsets create.
 - OFFSET of ellipses and splines gives a fitted spline (very close, not exact). Trimming a spline drops its fit points; its grips then become control points.
