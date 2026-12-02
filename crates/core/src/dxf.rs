@@ -224,6 +224,7 @@ pub fn read_dxf(bytes: &[u8]) -> Result<(Drawing, DxfReport), DxfError> {
     let mut block: Option<BlockDef> = None;
     let mut block_skip = false;
     let mut pending_insert: Option<Entity> = None;
+    let mut best_layout_tab = i64::MAX;
 
     for r in &records {
         match r.kind {
@@ -259,6 +260,26 @@ pub fn read_dxf(bytes: &[u8]) -> Result<(Drawing, DxfReport), DxfError> {
         }
         match section {
             "TABLES" if r.kind == "LAYER" => read_layer(r, &mut d)?,
+            "OBJECTS" if r.kind == "LAYOUT" => {
+                // The first paper layout (by tab order) names layout 1 and gives its sheet.
+                let name = r.pairs.iter().rfind(|p| p.code == 1).map(|p| p.value).unwrap_or("");
+                let tab = r.int(71)?.unwrap_or(0);
+                if !name.eq_ignore_ascii_case("Model") && !name.is_empty() && tab < best_layout_tab {
+                    best_layout_tab = tab;
+                    let (mut w, mut h) = (r.f64(44)?.unwrap_or(0.0), r.f64(45)?.unwrap_or(0.0));
+                    if r.int(72)? == Some(0) {
+                        (w, h) = (w * 25.4, h * 25.4); // inches
+                    }
+                    if matches!(r.int(73)?, Some(1 | 3)) {
+                        (w, h) = (h, w); // plotted rotated
+                    }
+                    let l = &mut d.layouts[0];
+                    l.name = name.to_string();
+                    if w > 1.0 && h > 1.0 {
+                        (l.width, l.height) = (w.max(h), w.min(h));
+                    }
+                }
+            }
             "TABLES" if r.kind == "DIMSTYLE" => {
                 if let Some(name) = r.str(2).filter(|n| !n.is_empty()) {
                     let def = crate::dim::DimStyle::default();
@@ -390,10 +411,7 @@ pub fn read_dxf(bytes: &[u8]) -> Result<(Drawing, DxfReport), DxfError> {
                         });
                         continue;
                     }
-                    if r.int(67)? == Some(1) {
-                        rep.skip("paper-space object");
-                        continue;
-                    }
+
                     poly = Some(PendingPoly {
                         entity: common(r, &mut d, Shape::Point { p: Vec2::ZERO })?,
                         closed: flags & 1 != 0,
@@ -496,14 +514,12 @@ fn common(r: &Record, d: &mut Drawing, shape: Shape) -> Result<Entity, DxfError>
     let lineweight = r.int(370)?.map_or(LW_BYLAYER, |v| v as i16);
     let linetype = r.str(6).filter(|n| !n.eq_ignore_ascii_case("ByLayer")).map(str::to_string);
     let ltscale = r.f64(48)?.unwrap_or(1.0);
-    Ok(Entity { layer, color, lineweight, linetype, ltscale, shape })
+    // Paper-space objects (67 = 1) belong to the active layout, which we import as layout 1.
+    let space = if r.int(67)? == Some(1) { 1 } else { 0 };
+    Ok(Entity { layer, color, lineweight, linetype, ltscale, space, shape })
 }
 
 fn read_entity(r: &Record, d: &mut Drawing, rep: &mut DxfReport) -> Result<Option<Entity>, DxfError> {
-    if r.int(67)? == Some(1) {
-        rep.skip("paper-space object");
-        return Ok(None);
-    }
     // Extrusion (OCS normal). Strictly 2D: accept +Z, convert −Z (a mirror in X), skip tilted.
     let nz = r.f64(230)?.unwrap_or(1.0);
     let nxy = v2(r.f64(210)?.unwrap_or(0.0), r.f64(220)?.unwrap_or(0.0));
@@ -630,6 +646,21 @@ fn read_entity(r: &Record, d: &mut Drawing, rep: &mut DxfReport) -> Result<Optio
                 text_pos: if flags & 128 != 0 { Some(r.point(11)?) } else { None },
                 style: r.str(3).unwrap_or("Standard").to_string(),
                 cache: vec![],
+            }
+        }
+        "VIEWPORT" => {
+            // Id 1 is the sheet's own overall viewport, not a window onto the model.
+            if r.int(69)? == Some(1) {
+                return Ok(None);
+            }
+            let (width, height) = (r.f64(40)?.unwrap_or(0.0), r.f64(41)?.unwrap_or(0.0));
+            let view_h = r.f64(45)?.unwrap_or(height);
+            Shape::Viewport {
+                center: r.point(10)?,
+                width,
+                height,
+                view_center: r.point(12)?,
+                scale: if view_h > 0.0 { height / view_h } else { 1.0 },
             }
         }
         "SOLID" | "TRACE" => {
@@ -993,6 +1024,8 @@ struct W {
     next: Handle,
     /// Anonymous block holding each dimension's graphics, by entity handle.
     dim_blocks: HashMap<Handle, String>,
+    /// Id of the viewport being written (2, 3, …; 1 is the sheet's overall viewport).
+    vp_id: i32,
 }
 
 impl W {
@@ -1038,7 +1071,7 @@ impl W {
 
 pub fn write_dxf(d: &Drawing) -> String {
     // Fixed objects get handles above every drawing handle, so nothing can collide.
-    let mut w = W { out: String::new(), next: d.next_handle.max(0x100), dim_blocks: HashMap::new() };
+    let mut w = W { out: String::new(), next: d.next_handle.max(0x100), dim_blocks: HashMap::new(), vp_id: 1 };
     // Each dimension's graphics go in an anonymous block "*Dn", as DXF consumers expect.
     let l0 = d.layer_zero();
     let dim_defs: Vec<BlockDef> = d
@@ -1320,8 +1353,20 @@ pub fn write_dxf(d: &Drawing) -> String {
     // ---- ENTITIES
     w.pair(0, "SECTION");
     w.pair(2, "ENTITIES");
+    // R2000 has one active paper space in the ENTITIES section: our first layout goes there.
+    // (Further layouts are kept in the native format only.)
+    let paper = d.layouts.first().map(|l| l.id);
+    let mut vp_id = 1;
     for (&h, e) in &d.entities {
-        write_entity(&mut w, h, ms_record, layer_name(e.layer), e);
+        if e.space == 0 {
+            write_entity(&mut w, h, ms_record, layer_name(e.layer), e);
+        } else if Some(e.space) == paper {
+            if matches!(e.shape, Shape::Viewport { .. }) {
+                vp_id += 1;
+                w.vp_id = vp_id;
+            }
+            write_entity(&mut w, h, ps_record, layer_name(e.layer), e);
+        }
     }
     w.pair(0, "ENDSEC");
 
@@ -1390,6 +1435,9 @@ fn write_entity(w: &mut W, h: Handle, owner: Handle, layer: &str, e: &Entity) {
     w.hex(5, h);
     w.hex(330, owner);
     w.pair(100, "AcDbEntity");
+    if e.space != 0 {
+        w.pair(67, 1);
+    }
     w.pair(8, layer);
     if e.color != Color::ByLayer {
         w.pair(62, e.color.to_dxf());
@@ -1563,6 +1611,36 @@ fn write_entity(w: &mut W, h: Handle, owner: Handle, layer: &str, e: &Entity) {
                     w.real(40, 0.0);
                 }
             }
+        }
+        Shape::Viewport { center, width, height, view_center, scale } => {
+            w.pair(100, "AcDbViewport");
+            w.point(10, *center);
+            w.real(40, *width);
+            w.real(41, *height);
+            w.pair(68, 1);
+            w.pair(69, w.vp_id);
+            w.real(12, view_center.x);
+            w.real(22, view_center.y);
+            w.real(13, 0.0);
+            w.real(23, 0.0);
+            w.real(14, 10.0);
+            w.real(24, 10.0);
+            w.real(15, 10.0);
+            w.real(25, 10.0);
+            w.point(16, Vec2::ZERO);
+            w.real(36, 1.0);
+            w.point(17, Vec2::ZERO);
+            w.real(42, 50.0);
+            w.real(43, 0.0);
+            w.real(44, 0.0);
+            w.real(45, height / scale);
+            w.real(50, 0.0);
+            w.real(51, 0.0);
+            w.pair(72, 1000);
+            w.pair(90, 32864);
+            w.pair(281, 0);
+            w.pair(71, 1);
+            w.pair(74, 0);
         }
         Shape::Hatch { loops, solid, pattern, angle, scale, lines } => {
             w.pair(100, "AcDbHatch");
@@ -1753,9 +1831,10 @@ mod tests {
         // a missing layer, an OCS-mirrored circle and a paper-space object.
         let text = "  0\r\nSECTION\r\n  2\r\nENTITIES\r\n  0\r\nLINE\r\n  5\r\n2A\r\n100\r\nAcDbEntity\r\n  8\r\nNEWLAYER\r\n100\r\nAcDbLine\r\n 10\r\n1\r\n 20\r\n2\r\n 30\r\n0\r\n 11\r\n3\r\n 21\r\n4\r\n 31\r\n0\r\n  0\r\nIMAGE\r\n 10\r\n0\r\n 20\r\n0\r\n  0\r\nCIRCLE\r\n  8\r\n0\r\n 10\r\n5\r\n 20\r\n6\r\n 40\r\n2\r\n230\r\n-1\r\n  0\r\nLINE\r\n 67\r\n1\r\n 10\r\n0\r\n 20\r\n0\r\n 11\r\n1\r\n 21\r\n1\r\n  0\r\nENDSEC\r\n  0\r\nEOF\r\n";
         let (d, rep) = read_dxf(text.as_bytes()).unwrap();
-        assert_eq!(rep.entities_read, 2);
+        assert_eq!(rep.entities_read, 3);
         assert_eq!(rep.skipped.get("IMAGE"), Some(&1));
-        assert_eq!(rep.skipped.get("paper-space object"), Some(&1));
+        // The paper-space line went to layout 1.
+        assert_eq!(d.entities.values().filter(|e| e.space == 1).count(), 1);
         assert!(d.layer_by_name("NEWLAYER").is_some());
         assert!(d.entities.values().any(|e| matches!(e.shape, Shape::Circle { center, .. } if center == v2(-5., 6.))));
         assert!(rep.summary().contains("IMAGE ×1"));

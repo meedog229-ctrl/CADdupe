@@ -161,6 +161,9 @@ impl Shape {
                 }
                 vec![t]
             }
+            Shape::Viewport { .. } => {
+                vec![self.transformed(&crate::xform::Affine2 { a: m.scale(), b: 0.0, c: 0.0, d: m.scale(), t: m.t })]
+            }
             Shape::Dimension { kind, text, text_pos, style, cache } => {
                 let mut kind = kind.clone();
                 if let crate::dim::DimKind::Linear { angle, .. } = &mut kind {

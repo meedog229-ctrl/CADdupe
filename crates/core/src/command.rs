@@ -367,7 +367,7 @@ impl Processor {
                     .drawing()
                     .entities
                     .iter()
-                    .filter(|(_, e)| doc.drawing().is_selectable(e))
+                    .filter(|(_, e)| e.space == doc.active_space && doc.drawing().is_selectable(e))
                     .map(|(h, _)| *h)
                     .collect();
                 self.log.push(format!("{} found", all.len()));
@@ -377,7 +377,12 @@ impl Processor {
             if t.eq_ignore_ascii_case("L") || t.eq_ignore_ascii_case("LAST") {
                 // The most recently created object (handles are monotonic).
                 let d = doc.drawing();
-                let last = d.entities.iter().rev().find(|(_, e)| d.is_selectable(e)).map(|(h, _)| *h);
+                let last = d
+                    .entities
+                    .iter()
+                    .rev()
+                    .find(|(_, e)| e.space == doc.active_space && d.is_selectable(e))
+                    .map(|(h, _)| *h);
                 self.log.push(format!("{} found", last.is_some() as usize));
                 doc.selection.extend(last);
                 return Ok(None);

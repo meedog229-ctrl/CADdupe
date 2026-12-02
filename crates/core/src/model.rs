@@ -84,6 +84,9 @@ pub struct Entity {
     /// Per-object linetype scale (CELTSCALE), multiplied by the drawing's LTSCALE.
     #[serde(default = "one")]
     pub ltscale: f64,
+    /// 0 = model space, otherwise the id of the layout (paper space) it belongs to.
+    #[serde(default)]
+    pub space: u32,
     pub shape: Shape,
 }
 
@@ -94,7 +97,7 @@ fn one() -> f64 {
 impl Entity {
     /// A new entity with ByLayer properties.
     pub fn new(layer: Handle, shape: Shape) -> Entity {
-        Entity { layer, color: Color::ByLayer, lineweight: LW_BYLAYER, linetype: None, ltscale: 1.0, shape }
+        Entity { layer, color: Color::ByLayer, lineweight: LW_BYLAYER, linetype: None, ltscale: 1.0, space: 0, shape }
     }
 }
 
@@ -117,6 +120,8 @@ pub struct Drawing {
     pub current_layer: Handle,
     /// Loaded linetypes by upper-case name.
     pub linetypes: BTreeMap<String, Linetype>,
+    /// Paper-space layouts, in tab order.
+    pub layouts: Vec<crate::layout::Layout>,
     /// Block definitions by upper-case name.
     pub blocks: BTreeMap<String, crate::block::BlockDef>,
     /// Dimension styles by upper-case name (always contains "STANDARD").
@@ -148,6 +153,7 @@ impl Drawing {
             next_handle: 0x20,
             current_layer: 0x10,
             linetypes: crate::linetype::builtin().into_iter().map(|l| (l.name.to_ascii_uppercase(), l)).collect(),
+            layouts: vec![crate::layout::Layout { id: 1, name: "Layout1".into(), width: 420.0, height: 297.0 }],
             blocks: BTreeMap::new(),
             dimstyles: BTreeMap::from([("STANDARD".to_string(), crate::dim::DimStyle::default())]),
             current_dimstyle: "Standard".into(),
@@ -264,7 +270,16 @@ impl Drawing {
     }
 
     pub fn extents(&self) -> Option<Aabb> {
-        self.entities.values().filter(|e| self.is_visible(e)).map(|e| e.shape.bbox()).reduce(Aabb::union)
+        self.extents_in(crate::layout::MODEL)
+    }
+
+    /// Extents of the visible entities of one space (model = 0, or a layout id).
+    pub fn extents_in(&self, space: u32) -> Option<Aabb> {
+        self.entities
+            .values()
+            .filter(|e| e.space == space && self.is_visible(e))
+            .map(|e| e.shape.bbox())
+            .reduce(Aabb::union)
     }
 }
 

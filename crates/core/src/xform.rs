@@ -145,6 +145,14 @@ impl Shape {
                         .collect(),
                 }
             }
+            // Viewports stay axis-aligned: move and scale the frame, keep the model view.
+            Shape::Viewport { center, width, height, view_center, scale } => Shape::Viewport {
+                center: m.apply(*center),
+                width: width * s,
+                height: height * s,
+                view_center: *view_center,
+                scale: scale * s,
+            },
             Shape::Dimension { kind, text, text_pos, style, cache } => {
                 let mut kind = kind.clone();
                 if let crate::dim::DimKind::Linear { angle, .. } = &mut kind {
@@ -275,6 +283,10 @@ impl Shape {
             Shape::Text { pos, .. } | Shape::MText { pos, .. } | Shape::Insert { pos, .. } => vec![*pos],
             Shape::AttDef { text, .. } => text.grips(),
             Shape::Hatch { .. } => vec![self.bbox().center()],
+            Shape::Viewport { center, width, height, .. } => {
+                let r = crate::layout::viewport_rect(*center, *width, *height);
+                vec![r.min, v2(r.max.x, r.min.y), r.max, v2(r.min.x, r.max.y), *center]
+            }
             Shape::Dimension { kind, text_pos, .. } => {
                 let mut g = kind.points();
                 g.extend(*text_pos);
@@ -375,6 +387,23 @@ impl Shape {
                 }
             }
             Shape::Point { .. } => Shape::Point { p },
+            Shape::Viewport { width, height, view_center, scale, .. } => {
+                if i == 4 {
+                    moved(self)
+                } else {
+                    // Corner grips resize; the opposite corner stays put.
+                    let opp = g[(i + 2) % 4];
+                    let (w, h) = ((p.x - opp.x).abs(), (p.y - opp.y).abs());
+                    let _ = (width, height);
+                    Shape::Viewport {
+                        center: p.mid(opp),
+                        width: w,
+                        height: h,
+                        view_center: *view_center,
+                        scale: *scale,
+                    }
+                }
+            }
             Shape::Dimension { kind, text, text_pos, style, .. } => {
                 let mut kind = kind.clone();
                 let mut tp = *text_pos;

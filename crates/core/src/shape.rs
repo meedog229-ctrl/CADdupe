@@ -147,6 +147,16 @@ pub enum Shape {
         #[serde(skip)]
         cache: Vec<Shape>,
     },
+    /// A paper-space window onto model space (see `layout.rs`).
+    Viewport {
+        center: Vec2,
+        width: f64,
+        height: f64,
+        /// Model-space point shown at the center.
+        view_center: Vec2,
+        /// Paper units per model unit.
+        scale: f64,
+    },
     /// Attribute definition (inside blocks). `text` is a `Text` whose value is the default.
     AttDef {
         tag: String,
@@ -254,6 +264,7 @@ impl Shape {
             Shape::Insert { .. } => "INSERT",
             Shape::Hatch { .. } => "HATCH",
             Shape::Dimension { .. } => "DIMENSION",
+            Shape::Viewport { .. } => "VIEWPORT",
             Shape::AttDef { .. } => "ATTDEF",
         }
     }
@@ -263,6 +274,10 @@ impl Shape {
         match self {
             Shape::Insert { cache, .. } => cache.iter().flat_map(|e| e.shape.prims()).collect(),
             Shape::Dimension { cache, .. } => cache.iter().flat_map(|s| s.prims()).collect(),
+            Shape::Viewport { center, width, height, .. } => {
+                let r = crate::layout::viewport_rect(*center, *width, *height);
+                r.edges().into_iter().map(|(a, b)| Prim::Seg(a, b)).collect()
+            }
             Shape::AttDef { .. } => vec![],
             Shape::Hatch { loops, .. } => loops
                 .iter()
@@ -609,6 +624,9 @@ impl Shape {
             }
             Shape::AttDef { tag, text, .. } => !tag.is_empty() && !tag.contains(' ') && text.is_valid(),
             Shape::Dimension { kind, .. } => kind.points().iter().all(fin) && kind.measure() > 0.0,
+            Shape::Viewport { center, width, height, view_center, scale } => {
+                fin(center) && fin(view_center) && *width > 0.0 && *height > 0.0 && *scale > 0.0 && scale.is_finite()
+            }
             Shape::Hatch { loops, scale, .. } => {
                 !loops.is_empty() && loops.iter().all(|l| l.len() >= 2 && l.iter().all(|v| fin(&v.p))) && *scale > 0.0
             }

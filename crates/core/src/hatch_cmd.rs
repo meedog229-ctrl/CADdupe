@@ -32,7 +32,7 @@ fn boundary_shapes(doc: &Document) -> Vec<Shape> {
     let d = doc.drawing();
     d.entities
         .values()
-        .filter(|e| d.is_visible(e))
+        .filter(|e| e.space == doc.active_space && d.is_visible(e))
         .filter(|e| {
             !matches!(e.shape, Shape::Hatch { .. } | Shape::Text { .. } | Shape::MText { .. } | Shape::Point { .. })
         })

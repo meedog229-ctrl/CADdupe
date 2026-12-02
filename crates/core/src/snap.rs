@@ -155,7 +155,7 @@ pub fn find_snap(doc: &Document, cursor: Vec2, aperture: f64, modes: SnapModes, 
     let mut near: Vec<Prim> = Vec::new();
     for h in doc.index().query(Aabb::around(cursor, aperture)) {
         let Some(e) = d.entities.get(&h) else { continue };
-        if !d.is_visible(e) {
+        if !d.is_visible(e) || e.space != doc.active_space {
             continue; // snapping onto locked layers is allowed; hidden ones are not
         }
         fixed.clear();

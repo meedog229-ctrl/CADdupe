@@ -254,6 +254,34 @@ Fill and pattern use the even-odd rule, so nested islands alternate.
 
 **Linetypes.** Patterns are applied along the flattened, cached path in world units × LTSCALE × object scale. A pattern whose repeat is under 4 px on screen is drawn continuous.
 
+## Phase 4 algorithms (implemented)
+
+**Spaces.** Each entity carries `space`: 0 = model, otherwise a layout id. Picking, window/crossing selection, snaps, hatch boundary detection, TRIM/EXTEND edges, `ALL`/`L` and extents only consider the active space. Layouts are paper sheets in millimetres.
+
+**Viewports.** A viewport is a paper-space shape. Model point q maps to paper `center + (q − view_center) · scale`, so the scale is paper millimetres per model unit ("1:50" = 0.02).
+- On screen, each viewport draws model space with its own view and tessellation cache through a painter clipped to its rectangle; then the layout's own objects (including the viewport borders) draw on top.
+- Palette color 7 draws black on the white sheet.
+
+**Plotting.** `plot.rs` turns a space into device-independent items in paper millimetres:
+- polylines with width and color;
+- dots;
+- even-odd fills;
+- text placed by its baseline-left corner, angle, height and box width;
+- clip begin/end markers.
+
+Model plots fit the extents into the sheet less 10 mm margins, or use a given scale, centred. Layout plots are 1:1: each viewport emits a clip, model space through its transform, then an end-clip, followed by the layout's own objects. Entities on non-plotting, off or frozen layers are skipped; block contents use the ByBlock and layer-0 rules; dimensions and hatches plot as their generated lines and fills; linetypes are dashed in drawing units.
+
+The two backends:
+- **SVG:** y is flipped; strokes use round caps and joins; fills use `fill-rule="evenodd"`. Text is a monospace face stretched with `textLength` to exactly the model's text-box width. Viewports become `clipPath`s.
+- **PDF:** written directly, with no library. A single page; MediaBox in points (72/25.4 per mm); a Flate-compressed content stream (`miniz_oxide`); built-in Courier font with WinAnsiEncoding; xref offsets computed while writing.
+  - Paths: `w RG m l S`. Fills: `rg … h f*`. Dots: zero-length round-cap lines.
+  - Text: Courier's 0.6 em advance gives `Tf` from the cap height and `Tz` (horizontal scaling) to hit the model's box width.
+  - Viewports: `q … re W n … Q`.
+
+**DXF.**
+- Read: paper-space objects (`67 1`) go to layout 1. Its name and sheet come from the first non-Model LAYOUT object (paper size `44/45`, inches when `72 = 0`, swapped when rotated). VIEWPORT entities give center, width, height, view center and view height; id 1, the sheet's own overall viewport, is skipped.
+- Write: the first layout is the R2000 paper space (objects with `67 1`, owned by `*Paper_Space`); viewports are written with ids from 2. Further layouts are kept in the native format only.
+
 ## Algorithms for the next phases
 
 ## Roadmap
@@ -274,7 +302,7 @@ Fill and pattern use the even-odd rule, so nested islands alternate.
    - MTEXT (TrueType via rustybuzz), HATCH, dimensions with DIMSTYLE, blocks and attributes.
    - Linetype patterns and lineweight display.
    - DXF writer upgraded to R2000+ (handles, BLOCK_RECORD, OBJECTS).
-4. **Phase 4 — Layouts and plotting:** paper space, viewports (model→paper transform plus clipping), and plotting to PDF/SVG at a chosen scale through a vector plot-device trait shared with the screen renderer.
+4. **Phase 4 — Layouts and plotting (done):** paper space, viewports (model→paper transform plus clipping), and plotting to PDF/SVG at a chosen scale through a vector plot-device trait shared with the screen renderer.
 5. **Phase 5 — DWG and scale:**
    - DWG via LibreDWG through FFI. GPLv3 is compatible with our GPL license.
    - GPU (wgpu) batching once drawings exceed ~100k entities.
@@ -287,6 +315,8 @@ Fill and pattern use the even-odd rule, so nested islands alternate.
 - MTEXT is displayed as plain text in one monospace face: fonts, colors, heights and underlines set by inline codes are ignored, though the codes are kept.
 - Hatches are not associative (they don't follow boundary edits). Fit-point-only spline edges in imported hatches are interpolated by us and may differ slightly from the source program's curve.
 - Dimensions are not associative; ordinate dimensions and leaders aren't supported yet. Imported dimensions are redrawn with our style rules, so their look may differ while the measurement is the same.
+- Layouts: viewports are views only (model space is edited on the Model tab); there are no per-viewport layer freezes, plot style tables or multi-page plots. DXF export includes the first layout's paper space only.
+- PDF and SVG plots use one monospace font for all text. PDF text is limited to the Windows-1252 character set, with ⌀ printed as Ø.
 - EXPLODE works one level at a time. Block definitions aren't part of undo (references are).
 - Binary DXF isn't supported.
 - Text uses one built-in monospace font for every style; real font files come with MTEXT in Phase 3.

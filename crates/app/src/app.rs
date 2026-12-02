@@ -39,6 +39,12 @@ pub struct LineWorkApp {
     show_props: bool,
     /// Flattened curves per entity, valid for one tolerance bucket and one entity version.
     tess: TessCache,
+    /// Per-viewport caches (each viewport draws model space at its own scale).
+    vp_tess: HashMap<Handle, TessCache>,
+    /// Remembered view per space (model = 0, layouts by id).
+    views: HashMap<u32, View>,
+    shown_space: u32,
+    rename_layout: Option<(u32, String)>,
     /// Resolved cursor (after snaps/ortho/polar) — direct distance entry aims at it.
     cursor_point: Option<Vec2>,
 
@@ -67,6 +73,10 @@ impl LineWorkApp {
             show_settings: false,
             show_props: false,
             tess: TessCache::default(),
+            vp_tess: HashMap::new(),
+            views: HashMap::new(),
+            shown_space: 0,
+            rename_layout: None,
             cursor_point: None,
             cmd_text: String::new(),
             typed_history: vec![],
@@ -132,6 +142,9 @@ impl LineWorkApp {
         self.doc = Document::new(d);
         self.doc.settings = settings;
         self.tess = TessCache::default();
+        self.vp_tess.clear();
+        self.views.clear();
+        self.shown_space = 0;
         self.layer_names.clear();
         self.window_start = None;
     }
@@ -219,8 +232,150 @@ impl LineWorkApp {
     }
 
     fn zoom_extents(&mut self) {
-        if let Some(ext) = self.doc.drawing().extents() {
-            self.view.fit(ext, self.canvas_rect);
+        let space = self.doc.active_space;
+        let paper = self
+            .doc
+            .drawing()
+            .layouts
+            .iter()
+            .find(|l| l.id == space)
+            .map(|l| Aabb::from_points(linework_core::v2(0., 0.), linework_core::v2(l.width, l.height)));
+        let ext = self.doc.drawing().extents_in(space);
+        let target = match (paper, ext) {
+            (Some(p), Some(e)) => Some(p.union(e)),
+            (p, e) => p.or(e),
+        };
+        if let Some(t) = target {
+            self.view.fit(t, self.canvas_rect);
+        }
+    }
+
+    /// Keep one view per space; switching spaces restores (or fits) that space's view.
+    fn sync_space(&mut self) {
+        let space = self.doc.active_space;
+        if space == self.shown_space {
+            return;
+        }
+        self.views.insert(self.shown_space, self.view);
+        self.shown_space = space;
+        self.window_start = None;
+        match self.views.get(&space) {
+            Some(v) => self.view = *v,
+            None => self.zoom_extents(),
+        }
+    }
+
+    /// A layout: grey surround, the white sheet, model space through each viewport (clipped),
+    /// then the layout's own objects (viewport borders included).
+    fn draw_layout(&mut self, painter: &egui::Painter, rect: Rect, space: u32, hovered: Option<Handle>) {
+        painter.rect_filled(rect, CornerRadius::ZERO, Color32::from_rgb(70, 74, 80));
+        let Some(l) = self.doc.drawing().layouts.iter().find(|l| l.id == space).cloned() else { return };
+        let (a, b) = (
+            self.view.to_screen(linework_core::v2(0., 0.), rect),
+            self.view.to_screen(linework_core::v2(l.width, l.height), rect),
+        );
+        let sheet = Rect::from_two_pos(a, b);
+        painter.rect_filled(sheet.translate(vec2(4.0, 4.0)), CornerRadius::ZERO, Color32::from_black_alpha(90));
+        painter.rect_filled(sheet, CornerRadius::ZERO, Color32::WHITE);
+        let vps: Vec<(Handle, Shape)> = self
+            .doc
+            .drawing()
+            .entities
+            .iter()
+            .filter(|(_, e)| {
+                e.space == space && matches!(e.shape, Shape::Viewport { .. }) && self.doc.drawing().is_visible(e)
+            })
+            .map(|(h, e)| (*h, e.shape.clone()))
+            .collect();
+        for (h, s) in vps {
+            let Shape::Viewport { center, width, height, view_center, scale } = s else { continue };
+            let r = linework_core::layout::viewport_rect(center, width, height);
+            let vr = Rect::from_two_pos(self.view.to_screen(r.min, rect), self.view.to_screen(r.max, rect));
+            let clip = vr.intersect(rect);
+            if !clip.is_positive() {
+                continue;
+            }
+            let vp_view = View { center: view_center, scale: self.view.scale * scale };
+            let clipped = painter.with_clip_rect(clip);
+            self.draw_entities(&clipped, vp_view, vr, 0, None, true, Some(h));
+        }
+        self.draw_entities(painter, self.view, rect, space, hovered, true, None);
+    }
+
+    fn tabs_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let mut tabs = vec![(0u32, "Model".to_string())];
+            tabs.extend(self.doc.drawing().layouts.iter().map(|l| (l.id, l.name.clone())));
+            let mut switch = None;
+            let mut delete = None;
+            for (id, name) in tabs {
+                let r = ui.add(egui::Button::selectable(self.doc.active_space == id, &name));
+                if r.clicked() {
+                    switch = Some(id);
+                }
+                if id != 0 {
+                    r.context_menu(|ui| {
+                        if ui.button("Rename…").clicked() {
+                            self.rename_layout = Some((id, name.clone()));
+                            ui.close();
+                        }
+                        if ui.button("Delete").clicked() {
+                            delete = Some(id);
+                            ui.close();
+                        }
+                    });
+                }
+            }
+            if ui.small_button("+").on_hover_text("New layout").clicked() {
+                let n = (self.doc.drawing().layouts.len() + 1..)
+                    .map(|i| format!("Layout{i}"))
+                    .find(|n| self.doc.layout_by_name(n).is_none())
+                    .unwrap();
+                switch = Some(self.doc.add_layout(&n));
+            }
+            if let Some(id) = switch {
+                self.proc.cancel(&mut self.doc);
+                self.doc.set_active_space(id);
+            }
+            if let Some(id) = delete {
+                self.proc.cancel(&mut self.doc);
+                if let Err(e) = self.doc.delete_layout(id) {
+                    self.log(e);
+                }
+            }
+        });
+    }
+
+    fn rename_window(&mut self, ctx: &egui::Context) {
+        let Some((id, mut name)) = self.rename_layout.clone() else { return };
+        let mut done = None;
+        egui::Window::new("Rename layout").collapsible(false).resizable(false).show(ctx, |ui| {
+            let r = ui.add(egui::TextEdit::singleline(&mut name));
+            r.request_focus();
+            ui.horizontal(|ui| {
+                if ui.button("OK").clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))) {
+                    done = Some(true);
+                }
+                if ui.button("Cancel").clicked() {
+                    done = Some(false);
+                }
+            });
+        });
+        match done {
+            Some(true) => {
+                let n = name.trim().to_string();
+                if n.is_empty()
+                    || n.eq_ignore_ascii_case("Model")
+                    || self.doc.layout_by_name(&n).is_some_and(|x| x != id)
+                {
+                    self.log("Invalid or duplicate layout name.");
+                } else {
+                    self.doc.update_layout(id, |l| l.name = n);
+                }
+                self.rename_layout = None;
+            }
+            Some(false) => self.rename_layout = None,
+            None => self.rename_layout = Some((id, name)),
         }
     }
 
@@ -361,6 +516,9 @@ impl LineWorkApp {
                 if ui.button("Save     Ctrl+S").clicked() {
                     self.command("SAVE");
                 }
+                if ui.button("Plot (PDF/SVG)…").clicked() {
+                    self.command("PLOT");
+                }
                 if ui.button("Save As…").clicked() {
                     self.save_as_dialog();
                 }
@@ -444,6 +602,19 @@ impl LineWorkApp {
                     ("Radius", "DIMRADIUS"),
                     ("Diameter", "DIMDIAMETER"),
                     ("Dimension Style", "DIMSTYLE"),
+                ] {
+                    if ui.button(label).clicked() {
+                        self.command(cmd);
+                    }
+                }
+            });
+            ui.menu_button("Layout", |ui| {
+                for (label, cmd) in [
+                    ("New / Rename / Delete…", "LAYOUT"),
+                    ("Viewport", "MVIEW"),
+                    ("Viewport Scale", "VPSCALE"),
+                    ("Recenter Viewport", "VPCENTER"),
+                    ("Plot…", "PLOT"),
                 ] {
                     if ui.button(label).clicked() {
                         self.command(cmd);
@@ -649,6 +820,9 @@ impl LineWorkApp {
             let coords = self.cursor_world.map_or("—".into(), |p| format!("{:.4}, {:.4}", p.x, p.y));
             ui.add_sized([210.0, 18.0], egui::Label::new(egui::RichText::new(coords).monospace()));
             ui.separator();
+            let space_label = if self.doc.active_space == 0 { "MODEL".to_string() } else { "PAPER".to_string() };
+            ui.label(egui::RichText::new(space_label).monospace().small().strong());
+            ui.separator();
             let s = &mut self.doc.settings;
             toggle(ui, &mut s.grid, "GRID", "Grid display (F7)");
             toggle(ui, &mut s.grid_snap, "SNAP", "Grid snap (F9) — spacing in Drafting Settings or SNAP");
@@ -808,14 +982,19 @@ impl LineWorkApp {
         }
 
         // --- draw
-        if self.doc.settings.grid {
-            self.draw_grid(&painter, rect);
-        }
         let hovered = match (selecting || picking, self.window_start, self.cursor_world, hover) {
             (true, None, Some(w), Some(_)) => self.doc.pick(w, self.view.px(PICKBOX_PX)),
             _ => None,
         };
-        self.draw_entities(&painter, rect, hovered);
+        let space = self.doc.active_space;
+        if space == 0 {
+            if self.doc.settings.grid {
+                self.draw_grid(&painter, rect);
+            }
+            self.draw_entities(&painter, self.view, rect, 0, hovered, false, None);
+        } else {
+            self.draw_layout(&painter, rect, space, hovered);
+        }
 
         if let Some(p) = point {
             let color = rgb(aci_rgb(layer_color(self.doc.drawing())));
@@ -902,19 +1081,35 @@ impl LineWorkApp {
         }
     }
 
-    fn draw_entities(&mut self, painter: &egui::Painter, rect: Rect, hovered: Option<Handle>) {
+    /// Draw one space's entities through `view`. `vp` selects a per-viewport tessellation
+    /// cache (viewports draw model space at their own scale); `light` = white paper.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_entities(
+        &mut self,
+        painter: &egui::Painter,
+        view: View,
+        rect: Rect,
+        space: u32,
+        hovered: Option<Handle>,
+        light: bool,
+        vp: Option<Handle>,
+    ) {
+        let tess = match vp {
+            None => &mut self.tess,
+            Some(v) => self.vp_tess.entry(v).or_default(),
+        };
         let d = self.doc.drawing();
-        let vis = self.view.visible(rect);
+        let vis = view.visible(rect);
         let mut handles: Vec<Handle> = self.doc.index().query(vis).collect();
         handles.sort_unstable(); // creation order = draw order
                                  // Hatches go underneath everything else.
         handles.sort_by_key(|h| !matches!(d.entities.get(h).map(|e| &e.shape), Some(Shape::Hatch { .. })));
         for h in handles {
             let Some(e) = d.entities.get(&h) else { continue };
-            if !d.is_visible(e) || !e.shape.touches_rect(&vis) {
+            if e.space != space || !d.is_visible(e) || !e.shape.touches_rect(&vis) {
                 continue; // e.g. a huge circle that surrounds the whole view
             }
-            let color = rgb(aci_rgb(d.effective_color(e)));
+            let color = ink(d.effective_color(e), light);
             let selected = self.doc.selection.contains(&h);
             // Lineweights at true size (mm → px at 96 dpi) when LWT is on; thin lines stay 1 px.
             let lw = if self.doc.settings.lwdisplay {
@@ -931,22 +1126,22 @@ impl LineWorkApp {
                     .iter()
                     .map(|l| l.offset.dot(Vec2::from_polar(1.0, l.angle).perp()).abs())
                     .fold(f64::MAX, f64::min);
-                let tint = !*solid && min_gap * self.view.scale < 2.0;
+                let tint = !*solid && min_gap * view.scale < 2.0;
                 if *solid || tint {
-                    let tris = self.tess.get_with((h, 1), version, || triangulate(&e.shape.hatch_polygons()));
+                    let tris = tess.get_with((h, 1), version, || triangulate(&e.shape.hatch_polygons()));
                     let fill = if tint { color.gamma_multiply(0.35) } else { color };
-                    painter.add(mesh_of(tris, &self.view, rect, fill));
+                    painter.add(mesh_of(tris, &view, rect, fill));
                 }
                 if !*solid && !tint {
-                    let segs = self.tess.get_with((h, 0), version, || {
+                    let segs = tess.get_with((h, 0), version, || {
                         linework_core::hatch::pattern_segments(&e.shape.hatch_polygons(), lines, 200_000)
                             .unwrap_or_default()
                     });
-                    draw_paths(painter, &self.view, rect, segs, stroke, false);
+                    draw_paths(painter, &view, rect, segs, stroke, false);
                 }
                 if selected {
-                    for path in e.shape.flatten(self.view.px(0.3)) {
-                        let pts: Vec<Pos2> = path.iter().map(|p| self.view.to_screen(*p, rect)).collect();
+                    for path in e.shape.flatten(view.px(0.3)) {
+                        let pts: Vec<Pos2> = path.iter().map(|p| view.to_screen(*p, rect)).collect();
                         painter.extend(EShape::dashed_line(&pts, Stroke::new(1.5, color), 6.0, 4.0));
                     }
                 }
@@ -956,44 +1151,44 @@ impl LineWorkApp {
                     match child {
                         Shape::Hatch { .. } => {
                             let tris =
-                                self.tess.get_with((h, i as u32 + 1), version, || triangulate(&child.hatch_polygons()));
-                            painter.add(mesh_of(tris, &self.view, rect, color));
+                                tess.get_with((h, i as u32 + 1), version, || triangulate(&child.hatch_polygons()));
+                            painter.add(mesh_of(tris, &view, rect, color));
                         }
-                        Shape::Text { .. } => draw_shape(painter, &self.view, rect, child, stroke, false),
+                        Shape::Text { .. } => draw_shape(painter, &view, rect, child, stroke, false),
                         _ => {
-                            let paths = self.tess.get((h, i as u32 + 1), version, child, &(vec![], 1.0), &self.view);
-                            draw_paths(painter, &self.view, rect, paths, stroke, selected);
+                            let paths = tess.get((h, i as u32 + 1), version, child, &(vec![], 1.0), &view);
+                            draw_paths(painter, &view, rect, paths, stroke, selected);
                         }
                     }
                 }
             } else if let Shape::Insert { cache, attribs, .. } = &e.shape {
                 let version = self.doc.version_of(h);
                 for (i, child) in cache.iter().enumerate() {
-                    let Some(color) = child_color(d, e, child) else { continue };
-                    let st = Stroke::new(width, rgb(aci_rgb(color)));
+                    let Some(color) = d.child_color(e, child) else { continue };
+                    let st = Stroke::new(width, ink(color, light));
                     if matches!(child.shape, Shape::Text { .. } | Shape::MText { .. } | Shape::Point { .. }) {
-                        draw_shape(painter, &self.view, rect, &child.shape, st, selected);
+                        draw_shape(painter, &view, rect, &child.shape, st, selected);
                     } else {
                         let pattern = match child.linetype.as_deref() {
                             Some(n) if n.eq_ignore_ascii_case("ByBlock") => d.effective_pattern(e),
                             _ => d.effective_pattern(child),
                         };
-                        let paths = self.tess.get((h, i as u32 + 1), version, &child.shape, &pattern, &self.view);
-                        draw_paths(painter, &self.view, rect, paths, st, selected);
+                        let paths = tess.get((h, i as u32 + 1), version, &child.shape, &pattern, &view);
+                        draw_paths(painter, &view, rect, paths, st, selected);
                     }
                 }
                 for a in attribs.iter().filter(|a| !a.invisible) {
-                    draw_shape(painter, &self.view, rect, &a.text, stroke, selected);
+                    draw_shape(painter, &view, rect, &a.text, stroke, selected);
                 }
             } else if matches!(
                 e.shape,
                 Shape::Text { .. } | Shape::MText { .. } | Shape::Point { .. } | Shape::AttDef { .. }
             ) {
-                draw_shape(painter, &self.view, rect, &e.shape, stroke, selected);
+                draw_shape(painter, &view, rect, &e.shape, stroke, selected);
             } else {
                 let pattern = d.effective_pattern(e);
-                let paths = self.tess.get((h, 0), self.doc.version_of(h), &e.shape, &pattern, &self.view);
-                draw_paths(painter, &self.view, rect, paths, stroke, selected);
+                let paths = tess.get((h, 0), self.doc.version_of(h), &e.shape, &pattern, &view);
+                draw_paths(painter, &view, rect, paths, stroke, selected);
             }
         }
     }
@@ -1345,10 +1540,13 @@ impl eframe::App for LineWorkApp {
         });
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
         egui::Panel::bottom("cmdline").resizable(false).show(ui, |ui| self.command_line(ui));
+        egui::Panel::bottom("tabs").resizable(false).show(ui, |ui| self.tabs_bar(ui));
+        self.sync_space();
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| self.canvas(ui));
 
         self.layer_window(&ctx);
         self.settings_window(&ctx);
+        self.rename_window(&ctx);
         self.properties_window(&ctx);
         self.confirm_dialog(&ctx);
         self.handle_requests(&ctx);
@@ -1835,22 +2033,6 @@ fn geometry_info(s: &Shape) -> Vec<(&'static str, String)> {
 /// A property change applied to every selected entity.
 type EntityEdit = Box<dyn Fn(&mut Entity)>;
 
-/// Display color of an entity nested in a block reference, or None if its layer hides it.
-/// Objects on layer 0 take the reference's layer; ByBlock takes the reference's color.
-fn child_color(d: &Drawing, parent: &Entity, child: &Entity) -> Option<u8> {
-    let layer = d.layers.get(&child.layer);
-    let on_zero = layer.is_none_or(|l| l.name == "0");
-    if !on_zero && !layer.is_some_and(|l| l.is_visible()) {
-        return None;
-    }
-    Some(match child.color {
-        Color::Aci(i) => i,
-        Color::ByBlock => d.effective_color(parent),
-        Color::ByLayer if on_zero => d.layers.get(&parent.layer).map_or(7, |l| l.color),
-        Color::ByLayer => layer.map_or(7, |l| l.color),
-    })
-}
-
 /// Triangulate even-odd polygons (outer loop + holes) into triangles (3-point paths).
 /// Each loop that lies inside an odd number of others is a hole of its container.
 fn triangulate(polys: &[Vec<Vec2>]) -> Vec<Vec<Vec2>> {
@@ -1893,4 +2075,13 @@ fn mesh_of(tris: &[Vec<Vec2>], view: &View, rect: Rect, color: Color32) -> EShap
         mesh.add_triangle(base, base + 1, base + 2);
     }
     EShape::mesh(mesh)
+}
+
+/// Screen color for a palette index; on white paper, index 7 ("white") draws black.
+fn ink(index: u8, light: bool) -> Color32 {
+    if light && index == 7 {
+        Color32::BLACK
+    } else {
+        rgb(aci_rgb(index))
+    }
 }

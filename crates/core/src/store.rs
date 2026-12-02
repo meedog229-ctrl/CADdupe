@@ -17,7 +17,8 @@ pub const EXTENSION: &str = "lwk";
 /// `PRAGMA application_id` — 'LNWK'.
 const APP_ID: i32 = 0x4C4E574B;
 /// 1: Phase 0–2. 2: entity linetype/ltscale columns, `tables`, `header` meta.
-const SCHEMA_VERSION: i32 = 2;
+/// 3: entity `space` column (model / layout id); layouts in `tables`.
+const SCHEMA_VERSION: i32 = 3;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -53,6 +54,7 @@ CREATE TABLE entities(
     lineweight INTEGER NOT NULL,
     linetype   TEXT,               -- NULL = ByLayer
     ltscale    REAL NOT NULL DEFAULT 1,
+    space      INTEGER NOT NULL DEFAULT 0,  -- 0 = model, else layout id
     geom       TEXT NOT NULL);     -- JSON
 -- Named drawing-level objects (linetypes, and later blocks, dimension styles, layouts) as
 -- JSON, so new kinds need no schema migration.
@@ -92,6 +94,9 @@ pub fn save(d: &Drawing, settings: &DraftSettings, path: &Path) -> Result<(), St
             for ds in d.dimstyles.values() {
                 ts.execute(params!["dimstyle", ds.name, json(ds)?])?;
             }
+            for l in &d.layouts {
+                ts.execute(params!["layout", l.name, json(l)?])?;
+            }
 
             let mut ls = tx.prepare("INSERT INTO layers VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)")?;
             for (h, l) in &d.layers {
@@ -107,7 +112,7 @@ pub fn save(d: &Drawing, settings: &DraftSettings, path: &Path) -> Result<(), St
                     l.plot
                 ])?;
             }
-            let mut es = tx.prepare("INSERT INTO entities VALUES (?1,?2,?3,?4,?5,?6,?7,?8)")?;
+            let mut es = tx.prepare("INSERT INTO entities VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)")?;
             for (h, e) in &d.entities {
                 es.execute(params![
                     *h as i64,
@@ -117,6 +122,7 @@ pub fn save(d: &Drawing, settings: &DraftSettings, path: &Path) -> Result<(), St
                     e.lineweight,
                     e.linetype,
                     e.ltscale,
+                    e.space,
                     json(&e.shape)?
                 ])?;
             }
@@ -170,9 +176,9 @@ pub fn load(path: &Path) -> Result<(Drawing, Option<DraftSettings>), StoreError>
     }
 
     let sql = if ver >= 2 {
-        "SELECT handle,layer,color,lineweight,geom,linetype,ltscale FROM entities ORDER BY handle"
+        "SELECT handle,layer,color,lineweight,geom,linetype,ltscale,space FROM entities ORDER BY handle"
     } else {
-        "SELECT handle,layer,color,lineweight,geom,NULL,1.0 FROM entities ORDER BY handle"
+        "SELECT handle,layer,color,lineweight,geom,NULL,1.0,0 FROM entities ORDER BY handle"
     };
     let mut st = db.prepare(sql)?;
     let rows = st.query_map([], |r| {
@@ -184,16 +190,18 @@ pub fn load(path: &Path) -> Result<(Drawing, Option<DraftSettings>), StoreError>
             r.get::<_, String>(4)?,
             r.get::<_, Option<String>>(5)?,
             r.get::<_, f64>(6)?,
+            if ver >= 3 { r.get::<_, u32>(7)? } else { 0 },
         ))
     })?;
     for row in rows {
-        let (h, layer, color, lineweight, geom, linetype, ltscale) = row?;
+        let (h, layer, color, lineweight, geom, linetype, ltscale, space) = row?;
         let shape: Shape =
             serde_json::from_str(&geom).map_err(|e| StoreError::Corrupt(format!("entity {h:X}: {e}")))?;
         if !d.layers.contains_key(&layer) {
             return Err(StoreError::Corrupt(format!("entity {h:X} references a missing layer")));
         }
-        d.entities.insert(h, Entity { layer, color: Color::from_dxf(color), lineweight, linetype, ltscale, shape });
+        d.entities
+            .insert(h, Entity { layer, color: Color::from_dxf(color), lineweight, linetype, ltscale, space, shape });
     }
     let max_used = d.layers.keys().chain(d.entities.keys()).max().copied().unwrap_or(0);
     d.next_handle = meta("next_handle")?.max(max_used + 1);
@@ -204,7 +212,17 @@ pub fn load(path: &Path) -> Result<(Drawing, Option<DraftSettings>), StoreError>
         h.apply(&mut d);
     }
     if ver >= 2 {
+        let mut layouts_read = false;
         for (kind, data) in read_tables(&db)? {
+            if kind == "layout" {
+                let l: crate::layout::Layout =
+                    serde_json::from_str(&data).map_err(|e| StoreError::Corrupt(e.to_string()))?;
+                if !layouts_read {
+                    d.layouts.clear();
+                    layouts_read = true;
+                }
+                d.layouts.push(l);
+            }
             if kind == "dimstyle" {
                 let ds: crate::dim::DimStyle =
                     serde_json::from_str(&data).map_err(|e| StoreError::Corrupt(e.to_string()))?;
@@ -222,6 +240,7 @@ pub fn load(path: &Path) -> Result<(Drawing, Option<DraftSettings>), StoreError>
             }
         }
     }
+    d.layouts.sort_by_key(|l| l.id);
     let settings = meta_json("draft_settings").and_then(|v| serde_json::from_str(&v).ok());
     Ok((d, settings))
 }
@@ -335,6 +354,9 @@ mod tests {
         back.resolve_all();
         assert_eq!(back.blocks, all.blocks);
         assert_eq!(back.dimstyles, all.dimstyles);
+        let mut ls = back.layouts.clone();
+        ls.sort_by_key(|l| l.id);
+        assert_eq!(ls, all.layouts);
         assert_eq!(back.entities, all.entities);
         assert_eq!(back.layers, all.layers);
         assert_eq!(back.linetypes, all.linetypes);

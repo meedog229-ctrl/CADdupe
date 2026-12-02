@@ -487,7 +487,10 @@ impl TrimExtendCmd {
             }
             None => d.entities.keys().copied().filter(|h| *h != target).collect(),
         };
-        candidates.into_iter().filter(|h| d.entities.get(h).is_some_and(|e| d.is_visible(e))).collect()
+        candidates
+            .into_iter()
+            .filter(|h| d.entities.get(h).is_some_and(|e| e.space == doc.active_space && d.is_visible(e)))
+            .collect()
     }
 
     fn edit(&mut self, cx: &mut Ctx, h: Handle, at: Vec2) {

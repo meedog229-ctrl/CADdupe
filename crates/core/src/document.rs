@@ -32,6 +32,8 @@ pub struct Document {
     pub last_point: Option<Vec2>,
     /// CIRCLERAD: default radius offered by CIRCLE (0 = none yet).
     pub circle_radius: f64,
+    /// The space being edited: 0 = model, otherwise a layout id (not saved; not undoable).
+    pub active_space: u32,
     /// What the last editing command operated on (`P` at a Select objects prompt).
     pub previous_selection: Vec<Handle>,
     /// HPNAME / HPSCALE / HPANG: hatch pattern defaults.
@@ -79,6 +81,7 @@ impl Document {
             selection: BTreeSet::new(),
             last_point: None,
             circle_radius: 0.0,
+            active_space: 0,
             previous_selection: vec![],
             last_block: None,
             hatch_pattern: "LINES".into(),
@@ -230,6 +233,7 @@ impl Document {
             color: d.cecolor,
             lineweight: d.celweight,
             linetype: d.celtype.clone(),
+            space: self.active_space,
             ..Entity::new(d.current_layer, shape)
         };
         self.add_entity(e)
@@ -335,6 +339,54 @@ impl Document {
         self.revision += 1;
     }
 
+    /// Switch between model space (0) and a layout. Clears the selection (it belongs to a space).
+    pub fn set_active_space(&mut self, space: u32) -> bool {
+        if space == 0 || self.drawing.layouts.iter().any(|l| l.id == space) {
+            self.active_space = space;
+            self.selection.clear();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn add_layout(&mut self, name: &str) -> u32 {
+        let id = self.drawing.layouts.iter().map(|l| l.id).max().unwrap_or(0) + 1;
+        self.drawing.layouts.push(crate::layout::Layout { id, name: name.into(), width: 420.0, height: 297.0 });
+        self.revision += 1;
+        id
+    }
+
+    pub fn layout_by_name(&self, name: &str) -> Option<u32> {
+        self.drawing.layouts.iter().find(|l| l.name.eq_ignore_ascii_case(name)).map(|l| l.id)
+    }
+
+    pub fn update_layout(&mut self, id: u32, f: impl FnOnce(&mut crate::layout::Layout)) {
+        if let Some(l) = self.drawing.layouts.iter_mut().find(|l| l.id == id) {
+            f(l);
+            self.revision += 1;
+        }
+    }
+
+    /// Delete a layout and its paper-space objects (the erasures are undoable; the layout
+    /// itself is not). The last layout can't be deleted.
+    pub fn delete_layout(&mut self, id: u32) -> Result<(), &'static str> {
+        if self.drawing.layouts.len() <= 1 {
+            return Err("A drawing keeps at least one layout.");
+        }
+        let doomed: Vec<Handle> =
+            self.drawing.entities.iter().filter(|(_, e)| e.space == id).map(|(h, _)| *h).collect();
+        for h in doomed {
+            self.erase(h);
+        }
+        self.drawing.layouts.retain(|l| l.id != id);
+        if self.active_space == id {
+            self.active_space = 0;
+        }
+        self.revision += 1;
+        Ok(())
+    }
+
     /// Delete a layer. Refuses layer 0, the current layer, and layers that still hold objects.
     pub fn delete_layer(&mut self, h: Handle) -> Result<(), &'static str> {
         let d = &self.drawing;
@@ -362,7 +414,7 @@ impl Document {
         self.index
             .query(Aabb::around(p, tol))
             .filter_map(|h| self.drawing.entities.get(&h).map(|e| (h, e)))
-            .filter(|(_, e)| self.drawing.is_selectable(e))
+            .filter(|(_, e)| e.space == self.active_space && self.drawing.is_selectable(e))
             .map(|(h, e)| (h, e.shape.distance_to(p)))
             .filter(|&(_, d)| d <= tol)
             // Ties (e.g. shared endpoints) go to the most recently drawn entity, which is on top.
@@ -377,7 +429,8 @@ impl Document {
             .query(r)
             .filter(|h| {
                 self.drawing.entities.get(h).is_some_and(|e| {
-                    self.drawing.is_selectable(e)
+                    e.space == self.active_space
+                        && self.drawing.is_selectable(e)
                         && if crossing { e.shape.touches_rect(&r) } else { r.contains(&e.shape.bbox()) }
                 })
             })

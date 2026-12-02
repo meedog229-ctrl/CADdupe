@@ -6,7 +6,7 @@ Built only from public documentation (the DXF reference), open standards and tex
 
 ![Phase 1 entities: polyline with tangent arc, 3-point arc, ellipses, spline, circle, point and justified text](docs/img/phase1-entities.png)
 
-## Status: Phase 3 (annotation and organization) complete
+## Status: Phase 4 (layouts and plotting) complete
 
 | Area | What works |
 |---|---|
@@ -16,6 +16,7 @@ Built only from public documentation (the DXF reference), open standards and tex
 | Annotation | `MTEXT` (wrapping paragraph text, 9 attachment points; inline format codes understood), `TEXTEDIT`/double-click editing, `HATCH` (pick internal points with automatic island detection, or select closed objects; solid or pattern; Pattern/sCale/Angle), dimensions `DIMLINEAR` (automatic horizontal/vertical or rotated), `DIMALIGNED`, `DIMANGULAR` (two lines, arc, circle or three points), `DIMRADIUS`, `DIMDIAMETER`, dimension styles (`DIMSTYLE`, `DIMSCALE`, `DIMASZ`, `DIMTXT`, `DIMDEC`…; changing a style updates its dimensions) |
 | Blocks | `BLOCK` (selection becomes a reference; redefining updates all references), `INSERT` with preview and attribute prompts, `ATTDEF`, `EXPLODE`, attribute editing; nested blocks; non-uniform scale (circles become ellipses exactly); snapping and picking inside block references |
 | Linetypes and properties | Built-in linetypes (own definitions) and DXF-loaded patterns, per-object linetype and scale, `LTSCALE`, lineweight display (LWT), Properties palette (Ctrl+1) for layer, color, linetype, lineweight and scale of the selection or of new objects |
+| Layouts and plotting | Model / layout tabs (right-click to rename or delete, + to add), paper sizes A4–A0, Letter, Tabloid; `MVIEW` viewports showing model space at a scale (`VPSCALE` 1:50 style, `VPCENTER`); `PLOT` model space (paper, orientation, scale or Fit) or a layout 1:1 to **PDF** or **SVG**, with lineweights, linetypes, fills, text and per-viewport clipping; monochrome option |
 | Grips | Selected objects show grips (ends, midpoints, centers, quadrants, vertices, axis ends, fit/control points). Click a grip to stretch it; objects sharing that point move together. |
 | Other commands | `ZOOM` (Extents/Window), `U`/`UNDO`/`REDO`, `LAYER`, `CLAYER`, `SNAP`, `POLARANG`, `OSNAP`, `NEW`/`OPEN`/`SAVE`/`SAVEAS`/`DXFOUT`, `HELP` |
 | Input | `x,y` · `@dx,dy` · `d<angle` · `@d<angle` · direct distance (a bare number goes along the cursor/polar direction) · keywords by prefix or capital letters · one-shot snap overrides (`END`, `MID`, `TAN`…) · Enter/Space repeats the last command · ↑/↓ recall |
@@ -34,6 +35,8 @@ Built only from public documentation (the DXF reference), open standards and tex
 | ![Dimensions](docs/img/dimensions.png) | ![Hatch](docs/img/hatch.png) |
 | **Block references, non-uniform scale and attributes** | **Linetypes and the Properties palette** |
 | ![Blocks](docs/img/blocks.png) | ![Linetypes](docs/img/linetypes-properties.png) |
+| **A layout with a viewport** | **The same layout plotted to PDF (rendered by poppler)** |
+| ![Layout](docs/img/layout.png) | ![PDF plot](docs/img/plot-pdf.png) |
 
 ## Build and run
 
@@ -88,6 +91,9 @@ crates/core   linework-core: no GUI dependencies, fully unit-tested
   hatch_cmd.rs  HATCH
   dim.rs        dimension kinds, styles and generated graphics
   dim_cmds.rs   DIM* commands and style variables
+  layout.rs     layouts, paper sizes, viewport transforms, scale parsing
+  layout_cmds.rs LAYOUT, MVIEW, VPSCALE, VPCENTER, PLOT
+  plot.rs       plot jobs and the SVG and PDF writers
   dxf.rs        DXF reader (R12–current) and R2000 writer
   store.rs      native SQLite format
 crates/app    linework: eframe/egui shell (view, canvas, tessellation cache, panels)

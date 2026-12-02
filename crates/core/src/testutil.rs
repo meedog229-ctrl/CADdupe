@@ -217,6 +217,17 @@ pub fn sample_drawing() -> Drawing {
         }
         doc.replace_entity(h, e);
     }
+    // Paper space: a title line and a viewport on layout 1.
+    doc.active_space = 1;
+    doc.add_shape(Shape::Line { a: v2(10., 10.), b: v2(410., 10.) });
+    doc.add_shape(Shape::Viewport {
+        center: v2(150., 150.),
+        width: 200.,
+        height: 120.,
+        view_center: v2(15., 5.),
+        scale: 2.5,
+    });
+    doc.active_space = 0;
     doc.set_current_layer(w);
     doc.drawing().clone()
 }
@@ -279,10 +290,35 @@ fn translate(s: &mut Shape, d: crate::geom::Vec2) {
         Shape::Point { p } => *p += d,
         Shape::Text { pos, .. } | Shape::MText { pos, .. } | Shape::Insert { pos, .. } => *pos += d,
         Shape::Dimension { kind, .. } => kind.points_mut().into_iter().for_each(|p| *p += d),
+        Shape::Viewport { center, .. } => *center += d,
         Shape::Hatch { loops, lines, .. } => {
             loops.iter_mut().flatten().for_each(|v| v.p += d);
             lines.iter_mut().for_each(|l| l.base += d);
         }
         Shape::AttDef { text, .. } => translate(text, d),
     }
+}
+
+/// `LWK_PLOT=dir cargo test -p linework-core plot_sample -- --ignored` writes model and
+/// layout plots of the sample drawing as PDF and SVG for checking in other tools.
+#[test]
+#[ignore]
+fn plot_sample() {
+    use crate::plot::*;
+    let dir = std::path::PathBuf::from(std::env::var("LWK_PLOT").expect("set LWK_PLOT"));
+    let mut d = sample_drawing();
+    d.resolve_all();
+    let area = d.extents_in(0).unwrap();
+    let (job, _) = plot_model(
+        &d,
+        crate::geom::Aabb::from_points(area.min, crate::geom::v2(80., 60.)),
+        (420.0, 297.0),
+        None,
+        PlotOptions { monochrome: false },
+    );
+    std::fs::write(dir.join("model.pdf"), to_pdf(&job)).unwrap();
+    std::fs::write(dir.join("model.svg"), to_svg(&job)).unwrap();
+    let job = plot_layout(&d, 1, PlotOptions { monochrome: false }).unwrap();
+    std::fs::write(dir.join("layout.pdf"), to_pdf(&job)).unwrap();
+    std::fs::write(dir.join("layout.svg"), to_svg(&job)).unwrap();
 }

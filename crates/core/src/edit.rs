@@ -53,7 +53,8 @@ pub fn path_info(s: &Shape) -> Option<PathInfo> {
         | Shape::Insert { .. }
         | Shape::AttDef { .. }
         | Shape::Hatch { .. }
-        | Shape::Dimension { .. } => return None,
+        | Shape::Dimension { .. }
+        | Shape::Viewport { .. } => return None,
     };
     Some(PathInfo { start, end, closed })
 }
@@ -403,7 +404,8 @@ pub fn offset(shape: &Shape, dist: f64, side: Vec2) -> Option<Shape> {
         | Shape::Insert { .. }
         | Shape::AttDef { .. }
         | Shape::Hatch { .. }
-        | Shape::Dimension { .. } => return None,
+        | Shape::Dimension { .. }
+        | Shape::Viewport { .. } => return None,
     };
     out.is_valid().then_some(out)
 }
