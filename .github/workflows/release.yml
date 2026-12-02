@@ -1,0 +1,65 @@
+name: Release
+
+# Push a tag like v0.6.0 to build LineWork for Linux, Windows and macOS and publish a
+# GitHub release with the archives.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            archive: tar.gz
+          - os: windows-latest
+            archive: zip
+          - os: macos-latest
+            archive: tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test
+        run: cargo test --workspace
+      - name: Build
+        run: cargo build --release -p linework
+      - name: Package
+        shell: bash
+        run: |
+          name="linework-${GITHUB_REF_NAME}-${RUNNER_OS,,}-${RUNNER_ARCH,,}"
+          mkdir "$name"
+          cp README.md LICENSE "$name/"
+          cp crates/core/fonts/hershey/NOTICE "$name/NOTICE-hershey-fonts.txt"
+          cp docs/COMMANDS.md "$name/"
+          if [ "${{ matrix.archive }}" = zip ]; then
+            cp target/release/linework.exe "$name/"
+            7z a "$name.zip" "$name" > /dev/null
+          else
+            cp target/release/linework "$name/"
+            tar czf "$name.tar.gz" "$name"
+          fi
+          echo "ASSET=$name.${{ matrix.archive }}" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ASSET }}
+          path: ${{ env.ASSET }}
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

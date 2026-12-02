@@ -1815,7 +1815,7 @@ checksum = "d4a5ff6bcca6c4867b1c4fd4ef63e4db7436ef363e0ad7531d1558856bae64f4"
 
 [[package]]
 name = "linework"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "eframe",
  "linework-core",
@@ -1824,7 +1824,7 @@ dependencies = [
 
 [[package]]
 name = "linework-core"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "earcutr",
  "miniz_oxide 0.8.9",

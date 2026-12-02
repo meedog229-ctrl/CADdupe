@@ -40,12 +40,20 @@ Built only from public documentation (the DXF reference), open standards and tex
 | ![Dimensions](docs/img/dimensions.png) | ![Hatch](docs/img/hatch.png) |
 | **Block references, non-uniform scale and attributes** | **Linetypes and the Properties palette** |
 | ![Blocks](docs/img/blocks.png) | ![Linetypes](docs/img/linetypes-properties.png) |
+| **Ordinate dimensions and a baseline stack** | |
+| ![Ordinate and baseline dimensions](docs/img/ordinate-baseline.png) | |
 | **Object snap tracking: two acquired endpoints, cursor locked to where their paths cross** | **Drawing in model space through a layout viewport (MSPACE)** |
 | ![OTRACK](docs/img/otrack.png) | ![MSPACE](docs/img/mspace.png) |
 | **Fonts: TrueType (filled) and stroke fonts, width factor and oblique** | **Formatted MTEXT (file made by ezdxf)** |
 | ![Fonts](docs/img/fonts.png) | ![MTEXT formatting](docs/img/mtext-formatting.png) |
 | **A layout with a viewport** | **The same layout plotted to PDF (rendered by poppler)** |
 | ![Layout](docs/img/layout.png) | ![PDF plot](docs/img/plot-pdf.png) |
+
+## Download
+
+Ready-to-run builds for Linux, Windows and macOS are attached to each [GitHub release](../../releases). Unpack the archive and run `linework` (`linework.exe` on Windows). On Linux the usual windowing libraries are needed (see below).
+
+Maintainers: pushing a tag such as `v0.6.0` runs the release workflow, which tests, builds and publishes the archives.
 
 ## Build and run
 
