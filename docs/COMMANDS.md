@@ -32,6 +32,7 @@ Type a command or its alias at the command line and press Enter or Space. Enter 
 | `VPLAYER` | Freeze or thaw layers in the current, a picked, or all viewports only |
 | `VPSCALE, VPCENTER` | Viewport scale (1:50…) / recenter by picking inside it |
 | `PLOT` | Model space (paper, orientation, scale or Fit) or the current layout to PDF/SVG |
+| `PREVIEW (PRE)` | Show the plot on its sheet (paper, scale, plot style) before writing it |
 | `DIMLINEAR (DLI)` | Horizontal/vertical (automatic) or rotated linear dimension |
 | `DIMALIGNED (DAL)` | Dimension parallel to the two points |
 | `DIMANGULAR (DAN)` | Angle between lines, of an arc, on a circle, or by 3 points |
@@ -123,6 +124,7 @@ Type a command or its alias at the command line and press Enter or Space. Enter 
 | `PL` | `PLINE` |
 | `PO` | `POINT` |
 | `PR` | `PROPERTIES` |
+| `PRE` | `PREVIEW` |
 | `PRINT` | `PLOT` |
 | `QSAVE` | `SAVE` |
 | `RO` | `ROTATE` |

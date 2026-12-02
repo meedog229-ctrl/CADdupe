@@ -140,6 +140,11 @@ pub enum Request {
     SaveAs(PathBuf),
     /// Write a DXF copy without changing the document's file.
     ExportDxf(PathBuf),
+    /// Show a plot before (optionally) writing it to `path`.
+    PlotPreview {
+        job: crate::plot::PlotJob,
+        path: PathBuf,
+    },
     /// Write a DWG copy (through LibreDWG) without changing the document's file.
     ExportDwg(PathBuf),
     ShowLayers,

@@ -67,6 +67,8 @@ pub struct LineWorkApp {
     autosaved_revision: u64,
     /// Drawings recovered from autosaves of earlier sessions that ended abnormally.
     recoveries: Vec<crate::autosave::Recovery>,
+    /// Print preview: the plot and where it would be written.
+    preview: Option<(linework_core::plot::PlotJob, PathBuf)>,
     /// A DWG being converted on a worker thread.
     converting: Option<(PathBuf, std::sync::mpsc::Receiver<ImportResult>)>,
     snap_hover: Option<(Vec2, f64, bool)>,
@@ -104,6 +106,7 @@ impl LineWorkApp {
             window_start: None,
             acquired: vec![],
             converting: None,
+            preview: None,
             autosaved_at: 0.0,
             autosaved_revision: 0,
             recoveries: crate::autosave::orphans(),
@@ -183,6 +186,45 @@ impl LineWorkApp {
                 self.zoom_extents();
             }
             Err(e) => self.log(format!("Cannot open {}: {e}", path.display())),
+        }
+    }
+
+    /// Print preview: the plot drawn on its sheet exactly as it will be written (pen widths,
+    /// plot styles, viewport clipping), with Plot and Close.
+    fn preview_window(&mut self, ctx: &egui::Context) {
+        let Some((job, path)) = &self.preview else { return };
+        let mut open = true;
+        let mut plot = false;
+        egui::Window::new("Print Preview").open(&mut open).default_size([900.0, 680.0]).resizable(true).show(
+            ctx,
+            |ui| {
+                ui.horizontal(|ui| {
+                    plot = ui.button(format!("Plot to {}", path.display())).clicked();
+                    ui.label(format!("Sheet {:.0} × {:.0} mm", job.width, job.height));
+                });
+                let avail = ui.available_size().max(vec2(200.0, 150.0));
+                let (resp, painter) = ui.allocate_painter(avail, Sense::hover());
+                let area = resp.rect.shrink(12.0);
+                let k = (area.width() / job.width as f32).min(area.height() / job.height as f32);
+                let sheet = Rect::from_center_size(area.center(), vec2(job.width as f32 * k, job.height as f32 * k));
+                painter.rect_filled(resp.rect, CornerRadius::ZERO, Color32::from_rgb(70, 74, 80));
+                painter.rect_filled(sheet.translate(vec2(4.0, 4.0)), CornerRadius::ZERO, Color32::from_black_alpha(90));
+                painter.rect_filled(sheet, CornerRadius::ZERO, Color32::WHITE);
+                draw_plot_job(&painter.with_clip_rect(sheet), job, sheet, k);
+            },
+        );
+        if plot {
+            let svg = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg"));
+            let bytes =
+                if svg { linework_core::plot::to_svg(job).into_bytes() } else { linework_core::plot::to_pdf(job) };
+            let msg = match std::fs::write(path, bytes) {
+                Ok(()) => format!("Plot written to {}", path.display()),
+                Err(e) => format!("Cannot write {}: {e}", path.display()),
+            };
+            self.log(msg);
+            self.preview = None;
+        } else if !open {
+            self.preview = None;
         }
     }
 
@@ -374,6 +416,7 @@ impl LineWorkApp {
                 Request::ExportDxf(p) => {
                     self.save_to(&Self::with_ext(p, "dxf"), false);
                 }
+                Request::PlotPreview { job, path } => self.preview = Some((job, path)),
                 Request::ExportDwg(p) => {
                     self.save_to(&Self::with_ext(p, "dwg"), false);
                 }
@@ -2053,6 +2096,7 @@ impl eframe::App for LineWorkApp {
         self.poll_background_open(&ctx);
         self.autosave(&ctx);
         self.recovery_window(&ctx);
+        self.preview_window(&ctx);
         self.handle_global_keys(&ctx);
 
         egui::Panel::top("menu").show(ui, |ui| {
@@ -2662,6 +2706,53 @@ type EntityEdit = Box<dyn Fn(&mut Entity)>;
 
 /// Triangulate even-odd polygons (outer loop + holes) into triangles (3-point paths).
 /// Each loop that lies inside an odd number of others is a hole of its container.
+/// Draw plot items (paper mm, y up) into `sheet` at `k` pixels per mm.
+fn draw_plot_job(painter: &egui::Painter, job: &linework_core::plot::PlotJob, sheet: Rect, k: f32) {
+    use linework_core::plot::Item;
+    let to = |p: Vec2| pos2(sheet.min.x + p.x as f32 * k, sheet.max.y - p.y as f32 * k);
+    let color = |c: [u8; 3]| Color32::from_rgb(c[0], c[1], c[2]);
+    let mut stack: Vec<egui::Painter> = vec![painter.clone()];
+    for item in &job.items {
+        let p = stack.last().unwrap().clone();
+        match item {
+            Item::Path { pts, width, rgb } => {
+                let stroke = Stroke::new((*width as f32 * k).max(0.6), color(*rgb));
+                p.add(EShape::line(pts.iter().map(|q| to(*q)).collect(), stroke));
+            }
+            Item::Dot { p: q, width, rgb } => {
+                p.circle_filled(to(*q), (*width as f32 * k / 2.0).max(0.8), color(*rgb));
+            }
+            Item::Fill { loops, rgb, even_odd } => {
+                // Even-odd: nested loops are holes; nonzero pieces are each filled whole.
+                let tris = if *even_odd {
+                    triangulate(loops)
+                } else {
+                    loops.iter().flat_map(|l| triangulate(std::slice::from_ref(l))).collect()
+                };
+                let mut mesh = egui::epaint::Mesh::default();
+                for t in tris {
+                    let base = mesh.vertices.len() as u32;
+                    for q in t {
+                        mesh.colored_vertex(to(q), color(*rgb));
+                    }
+                    mesh.add_triangle(base, base + 1, base + 2);
+                }
+                p.add(EShape::mesh(mesh));
+            }
+            Item::ClipBegin(r) => {
+                let clip = Rect::from_two_pos(to(r.min), to(r.max)).intersect(p.clip_rect());
+                stack.push(p.with_clip_rect(clip));
+            }
+            Item::ClipEnd => {
+                if stack.len() > 1 {
+                    stack.pop();
+                }
+            }
+            Item::Text { .. } => {} // the invisible search layer
+        }
+    }
+}
+
 fn triangulate(polys: &[Vec<Vec2>]) -> Vec<Vec<Vec2>> {
     let (v, idx) = linework_core::font::triangulate(polys);
     idx.as_chunks::<3>().0.iter().map(|t| t.iter().map(|&i| v[i as usize]).collect()).collect()

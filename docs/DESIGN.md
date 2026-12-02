@@ -390,6 +390,8 @@ Each new dimension becomes the base for the next.
 
 **Autosave and recovery.** Every 5 minutes (`$LINEWORK_SAVETIME` overrides it), a drawing with changes newer than its last autosave is copied and written on a worker thread to the per-user recovery folder as `<name>.<pid>.autosave.lwk`. It is written to a temporary name and then renamed, with a `.txt` beside it naming the original file. Saving the drawing, or exiting cleanly (the app's `Drop`), deletes it. At start-up, autosaves whose process is no longer running are listed in a Drawing Recovery window. Recover opens one as an unsaved drawing pointing at its original file; Discard deletes it.
 
+**Print preview.** PLOT builds the plot job (items in paper millimetres), then asks "Plot now? [Yes/Preview]". `PREVIEW` asks the same questions without the file name. The preview window draws the job's items on a white sheet at the window's scale: paths at their pen width, dots, fills (even-odd ones triangulated with their holes, nonzero pieces each on its own), and clip rectangles as nested clipping painters. It is the same job the PDF/SVG writers receive, and its Plot button writes it.
+
 **MATCHPROP.** Copies layer, color, linetype, linetype scale and lineweight from a source object to the selected objects. Between objects of the same kind it also copies the text style (text and MTEXT), the dimension style, and the hatch pattern, scale and angle.
 
 ## Leaders (implemented)

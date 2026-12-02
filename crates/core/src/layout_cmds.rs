@@ -341,11 +341,15 @@ enum PlState {
     Orientation(usize),
     Scale(usize, bool),
     Mono(Option<(usize, bool, Option<f64>)>),
+    Confirm,
 }
 
 pub struct PlotCmd {
     state: PlState,
     path: PathBuf,
+    /// PREVIEW: show the plot instead of asking for a file first.
+    preview_only: bool,
+    job: Option<crate::plot::PlotJob>,
 }
 
 impl Default for PlotCmd {
@@ -356,7 +360,17 @@ impl Default for PlotCmd {
 
 impl PlotCmd {
     pub fn new() -> PlotCmd {
-        PlotCmd { state: PlState::File, path: PathBuf::new() }
+        PlotCmd { state: PlState::File, path: PathBuf::new(), preview_only: false, job: None }
+    }
+
+    /// PREVIEW: the PLOT questions without the file name, ending in the preview window
+    /// (which can still write the plot).
+    pub fn preview() -> PlotCmd {
+        PlotCmd { preview_only: true, ..PlotCmd::new() }
+    }
+
+    fn default_path(doc: &Document) -> PathBuf {
+        doc.path.as_ref().map(|p| p.with_extension("pdf")).unwrap_or_else(|| "plot.pdf".into())
     }
 
     fn prompt(&self, doc: &Document) -> Step {
@@ -374,20 +388,55 @@ impl PlotCmd {
                 Prompt::point("Orientation").keywords(&["Landscape", "Portrait"]).default_value("Landscape")
             }
             PlState::Scale(..) => Prompt::text("Plot scale (1:50, 2:1, factor) or Fit").default_value("Fit"),
+            PlState::Confirm => {
+                Prompt::point("Plot now? (Preview shows it first)").keywords(&["Yes", "Preview"]).default_value("Yes")
+            }
             PlState::Mono(_) => Prompt::point("Plot style table")
                 .keywords(&["None", "Monochrome", "Grayscale", "Pens"])
                 .default_value(if doc.drawing().pens.is_empty() { "None" } else { "Pens" }),
         })
     }
 
-    fn write(&self, cx: &mut Ctx, model: Option<(usize, bool, Option<f64>)>, styles: crate::plot::PlotStyles) -> Step {
+    /// Build the plot, then preview it, ask, or write it.
+    fn write(
+        &mut self,
+        cx: &mut Ctx,
+        model: Option<(usize, bool, Option<f64>)>,
+        styles: crate::plot::PlotStyles,
+    ) -> Step {
+        let Some(job) = self.build(cx, model, styles) else { return Step::Done };
+        if self.preview_only {
+            cx.requests.push(crate::command::Request::PlotPreview { job, path: self.path.clone() });
+            return Step::Done;
+        }
+        self.job = Some(job);
+        self.state = PlState::Confirm;
+        self.prompt(cx.doc)
+    }
+
+    fn save(&self, cx: &mut Ctx, job: &crate::plot::PlotJob) -> Step {
+        let svg = self.path.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg"));
+        let bytes = if svg { to_svg(job).into_bytes() } else { to_pdf(job) };
+        match std::fs::write(&self.path, bytes) {
+            Ok(()) => cx.message(format!("Plot written to {}", self.path.display())),
+            Err(e) => cx.message(format!("Cannot write {}: {e}", self.path.display())),
+        }
+        Step::Done
+    }
+
+    fn build(
+        &self,
+        cx: &mut Ctx,
+        model: Option<(usize, bool, Option<f64>)>,
+        styles: crate::plot::PlotStyles,
+    ) -> Option<crate::plot::PlotJob> {
         let opts = PlotOptions { styles };
         let d = cx.doc.drawing();
         let job = match model {
             Some((paper, landscape, scale)) => {
                 let Some(area) = d.extents_in(MODEL) else {
                     cx.message("Nothing to plot.");
-                    return Step::Done;
+                    return None;
                 };
                 let size = paper_size(PAPERS[paper], landscape).unwrap();
                 let (job, k) = plot_model(d, area, size, scale, opts);
@@ -399,23 +448,18 @@ impl PlotCmd {
                 ));
                 job
             }
-            None => match plot_layout(d, cx.doc.active_space, opts) {
-                Some(j) => j,
-                None => return Step::Done,
-            },
+            None => plot_layout(d, cx.doc.active_space, opts)?,
         };
-        let svg = self.path.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg"));
-        let bytes = if svg { to_svg(&job).into_bytes() } else { to_pdf(&job) };
-        match std::fs::write(&self.path, bytes) {
-            Ok(()) => cx.message(format!("Plot written to {}", self.path.display())),
-            Err(e) => cx.message(format!("Cannot write {}: {e}", self.path.display())),
-        }
-        Step::Done
+        Some(job)
     }
 }
 
 impl Command for PlotCmd {
     fn start(&mut self, cx: &mut Ctx) -> Step {
+        if self.preview_only {
+            self.path = Self::default_path(cx.doc);
+            self.state = if cx.doc.active_space == MODEL { PlState::Paper } else { PlState::Mono(None) };
+        }
         self.prompt(cx.doc)
     }
 
@@ -425,7 +469,7 @@ impl Command for PlotCmd {
             (File, input) => {
                 let p = match input {
                     Input::Text(t) => PathBuf::from(t.trim().trim_matches('"')),
-                    _ => cx.doc.path.as_ref().map(|p| p.with_extension("pdf")).unwrap_or_else(|| "plot.pdf".into()),
+                    _ => Self::default_path(cx.doc),
                 };
                 self.path = if p.extension().is_none() { p.with_extension("pdf") } else { p };
                 self.state = if cx.doc.active_space == MODEL { Paper } else { Mono(None) };
@@ -457,6 +501,14 @@ impl Command for PlotCmd {
                     _ => S::Pens,
                 };
                 return self.write(cx, m, styles);
+            }
+            (Confirm, i) => {
+                let Some(job) = self.job.take() else { return Step::Done };
+                if matches!(i, Input::Keyword("Preview")) {
+                    cx.requests.push(crate::command::Request::PlotPreview { job, path: self.path.clone() });
+                    return Step::Done;
+                }
+                return self.save(cx, &job);
             }
             _ => {}
         }
@@ -502,7 +554,7 @@ mod tests {
 
         let dir = std::env::temp_dir();
         let pdf = dir.join(format!("lwk-plot-{}.pdf", std::process::id()));
-        for t in ["plot", &pdf.display().to_string(), "m"] {
+        for t in ["plot", &pdf.display().to_string(), "m", ""] {
             p.submit_text(t, &mut doc, None);
         }
         assert!(std::fs::read(&pdf).unwrap().starts_with(b"%PDF"));
@@ -512,7 +564,7 @@ mod tests {
         }
         assert_eq!(doc.active_space, 0);
         let svg = dir.join(format!("lwk-plot-{}.svg", std::process::id()));
-        for t in ["plot", &svg.display().to_string(), "a3", "", "1:1", ""] {
+        for t in ["plot", &svg.display().to_string(), "a3", "", "1:1", "", ""] {
             p.submit_text(t, &mut doc, None);
         }
         let s = std::fs::read_to_string(&svg).unwrap();
