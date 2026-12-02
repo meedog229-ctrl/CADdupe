@@ -241,6 +241,8 @@ pub fn read_dxf(bytes: &[u8]) -> Result<(Drawing, DxfReport), DxfError> {
     let mut ent_by_src: HashMap<String, Handle> = HashMap::new();
     let mut dict_names: HashMap<String, String> = HashMap::new();
     let mut group_objs: Vec<(String, Vec<String>)> = vec![];
+    // Image file names by IMAGEDEF handle.
+    let mut image_files: HashMap<String, String> = HashMap::new();
 
     for r in &records {
         match r.kind {
@@ -324,6 +326,11 @@ pub fn read_dxf(bytes: &[u8]) -> Result<(Drawing, DxfReport), DxfError> {
                         }
                         _ => {}
                     }
+                }
+            }
+            "OBJECTS" if r.kind == "IMAGEDEF" => {
+                if let (Some(h), Some(f)) = (r.str(5), r.str(1)) {
+                    image_files.insert(h.to_ascii_uppercase(), f.to_string());
                 }
             }
             "OBJECTS" if r.kind == "GROUP" => {
@@ -554,6 +561,17 @@ pub fn read_dxf(bytes: &[u8]) -> Result<(Drawing, DxfReport), DxfError> {
         }
     }
     rep.entities_read += read_layouts(&mut d, layout_objs, &record_names, paper_blocks);
+    // Images were read with their IMAGEDEF handle as a placeholder path.
+    for e in d.entities.values_mut() {
+        if let Shape::Image { path, .. } = &mut e.shape {
+            if let Some(def) = path.strip_prefix("#imagedef:") {
+                match image_files.get(def) {
+                    Some(file) => *path = file.clone(),
+                    None => rep.warnings.push(format!("An IMAGE refers to a missing image definition ({def})")),
+                }
+            }
+        }
+    }
     for (h, members) in group_objs {
         let ours: Vec<Handle> = members.iter().filter_map(|m| ent_by_src.get(m).copied()).collect();
         if ours.len() >= 2 {
@@ -854,6 +872,16 @@ fn read_entity(r: &Record, d: &mut Drawing, rep: &mut DxfReport) -> Result<Optio
                 text_pos: None,
                 style: r.str(3).unwrap_or("Standard").to_string(),
                 cache: vec![],
+            }
+        }
+        "IMAGE" => {
+            let (pw, ph) = (r.f64(13)?.unwrap_or(1.0), r.f64(23)?.unwrap_or(1.0));
+            let def = r.str(340).unwrap_or("").to_ascii_uppercase();
+            Shape::Image {
+                path: format!("#imagedef:{def}"),
+                pos: r.point(10)?,
+                u: r.point(11)? * pw,
+                v: r.point(12)? * ph,
             }
         }
         "VIEWPORT" => {
@@ -1242,6 +1270,8 @@ struct W {
     dim_blocks: HashMap<Handle, String>,
     /// Id of the viewport being written (2, 3, …; 1 is the sheet's overall viewport).
     vp_id: i32,
+    /// IMAGEDEF object for each image file.
+    image_defs: HashMap<String, Handle>,
     /// Groups each entity belongs to (written as its persistent reactors).
     reactors: HashMap<Handle, Vec<Handle>>,
     /// Dimension styles (leaders need theirs to place the annotation MTEXT).
@@ -1298,6 +1328,7 @@ pub fn write_dxf(d: &Drawing) -> String {
         vp_id: 1,
         dimstyles: d.dimstyles.clone(),
         reactors: HashMap::new(),
+        image_defs: HashMap::new(),
     };
     // Each dimension's graphics go in an anonymous block "*Dn", as DXF consumers expect.
     let l0 = d.layer_zero();
@@ -1339,6 +1370,22 @@ pub fn write_dxf(d: &Drawing) -> String {
         for m in members {
             w.reactors.entry(*m).or_default().push(*g);
         }
+    }
+    // Raster images: one IMAGEDEF per file, in the ACAD_IMAGE_DICT dictionary.
+    let image_dict = w.handle();
+    let mut image_paths: Vec<String> = d
+        .entities
+        .values()
+        .filter_map(|e| match &e.shape {
+            Shape::Image { path, .. } => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
+    image_paths.sort();
+    image_paths.dedup();
+    for p in &image_paths {
+        let h = w.handle();
+        w.image_defs.insert(p.clone(), h);
     }
     // Layouts: the first is the active paper space (*Paper_Space, in ENTITIES); each further
     // one is a *Paper_SpaceN block. Every tab (Model included) gets a LAYOUT object.
@@ -1711,6 +1758,10 @@ pub fn write_dxf(d: &Drawing) -> String {
     w.pair(281, 1);
     w.pair(3, "ACAD_GROUP");
     w.hex(350, group_dict);
+    if !image_paths.is_empty() {
+        w.pair(3, "ACAD_IMAGE_DICT");
+        w.hex(350, image_dict);
+    }
     w.pair(3, "ACAD_LAYOUT");
     w.hex(350, layout_dict);
     w.pair(0, "DICTIONARY");
@@ -1721,6 +1772,39 @@ pub fn write_dxf(d: &Drawing) -> String {
     for (n, h, _) in &group_handles {
         w.pair(3, n);
         w.hex(350, *h);
+    }
+    if !image_paths.is_empty() {
+        w.pair(0, "DICTIONARY");
+        w.hex(5, image_dict);
+        w.hex(330, root_dict);
+        w.pair(100, "AcDbDictionary");
+        w.pair(281, 1);
+        for (i, p) in image_paths.iter().enumerate() {
+            let stem = std::path::Path::new(p)
+                .file_stem()
+                .map_or_else(|| format!("IMAGE{i}"), |s| s.to_string_lossy().into_owned());
+            w.pair(3, format!("{stem}_{i}"));
+            w.hex(350, w.image_defs[p]);
+        }
+        for p in &image_paths {
+            let (pw, ph) = crate::raster::pixel_size(p).unwrap_or((1, 1));
+            let h = w.image_defs[p];
+            w.pair(0, "IMAGEDEF");
+            w.hex(5, h);
+            w.pair(102, "{ACAD_REACTORS");
+            w.hex(330, image_dict);
+            w.pair(102, "}");
+            w.hex(330, image_dict);
+            w.pair(100, "AcDbRasterImageDef");
+            w.pair(90, 0);
+            w.pair(1, p);
+            w.real(10, pw as f64);
+            w.real(20, ph as f64);
+            w.real(11, 1.0);
+            w.real(21, 1.0);
+            w.pair(280, 1);
+            w.pair(281, 0);
+        }
     }
     for (_, h, members) in &group_handles {
         w.pair(0, "GROUP");
@@ -2101,6 +2185,26 @@ fn write_entity(w: &mut W, h: Handle, owner: Handle, layer: &str, e: &Entity) {
                 DimKind::Leader { .. } | DimKind::MLeader { .. } => {}
             }
         }
+        Shape::Image { path, pos, u, v } => {
+            let (pw, ph) = crate::raster::pixel_size(path).unwrap_or((1, 1));
+            w.pair(100, "AcDbRasterImage");
+            w.pair(90, 0);
+            w.point(10, *pos);
+            w.point(11, *u / pw as f64); // one pixel along the bottom edge
+            w.point(12, *v / ph as f64); // one pixel up the left edge
+            w.real(13, pw as f64);
+            w.real(23, ph as f64);
+            w.hex(340, w.image_defs.get(path).copied().unwrap_or(0));
+            w.pair(70, 7); // show; show when not aligned; use the clip boundary
+            w.pair(280, 0);
+            w.pair(281, 50);
+            w.pair(282, 50);
+            w.pair(283, 0);
+            w.pair(71, 1); // rectangular clip
+            w.pair(91, 2);
+            w.point(14, v2(-0.5, -0.5));
+            w.point(14, v2(pw as f64 - 0.5, ph as f64 - 0.5));
+        }
         Shape::Viewport { center, width, height, view_center, scale, frozen } => {
             w.pair(100, "AcDbViewport");
             w.point(10, *center);
@@ -2353,15 +2457,15 @@ mod tests {
     fn reads_foreign_dxf_features() {
         // CRLF, extra whitespace, R2000-style handles/subclass markers, unknown entities,
         // a missing layer, an OCS-mirrored circle and a paper-space object.
-        let text = "  0\r\nSECTION\r\n  2\r\nENTITIES\r\n  0\r\nLINE\r\n  5\r\n2A\r\n100\r\nAcDbEntity\r\n  8\r\nNEWLAYER\r\n100\r\nAcDbLine\r\n 10\r\n1\r\n 20\r\n2\r\n 30\r\n0\r\n 11\r\n3\r\n 21\r\n4\r\n 31\r\n0\r\n  0\r\nIMAGE\r\n 10\r\n0\r\n 20\r\n0\r\n  0\r\nCIRCLE\r\n  8\r\n0\r\n 10\r\n5\r\n 20\r\n6\r\n 40\r\n2\r\n230\r\n-1\r\n  0\r\nLINE\r\n 67\r\n1\r\n 10\r\n0\r\n 20\r\n0\r\n 11\r\n1\r\n 21\r\n1\r\n  0\r\nENDSEC\r\n  0\r\nEOF\r\n";
+        let text = "  0\r\nSECTION\r\n  2\r\nENTITIES\r\n  0\r\nLINE\r\n  5\r\n2A\r\n100\r\nAcDbEntity\r\n  8\r\nNEWLAYER\r\n100\r\nAcDbLine\r\n 10\r\n1\r\n 20\r\n2\r\n 30\r\n0\r\n 11\r\n3\r\n 21\r\n4\r\n 31\r\n0\r\n  0\r\nOLE2FRAME\r\n 10\r\n0\r\n 20\r\n0\r\n  0\r\nCIRCLE\r\n  8\r\n0\r\n 10\r\n5\r\n 20\r\n6\r\n 40\r\n2\r\n230\r\n-1\r\n  0\r\nLINE\r\n 67\r\n1\r\n 10\r\n0\r\n 20\r\n0\r\n 11\r\n1\r\n 21\r\n1\r\n  0\r\nENDSEC\r\n  0\r\nEOF\r\n";
         let (d, rep) = read_dxf(text.as_bytes()).unwrap();
         assert_eq!(rep.entities_read, 3);
-        assert_eq!(rep.skipped.get("IMAGE"), Some(&1));
+        assert_eq!(rep.skipped.get("OLE2FRAME"), Some(&1));
         // The paper-space line went to layout 1.
         assert_eq!(d.entities.values().filter(|e| e.space == 1).count(), 1);
         assert!(d.layer_by_name("NEWLAYER").is_some());
         assert!(d.entities.values().any(|e| matches!(e.shape, Shape::Circle { center, .. } if center == v2(-5., 6.))));
-        assert!(rep.summary().contains("IMAGE ×1"));
+        assert!(rep.summary().contains("OLE2FRAME ×1"));
     }
 
     #[test]

@@ -430,7 +430,7 @@ fn translate(s: &mut Shape, d: crate::geom::Vec2) {
             curve.ctrl.iter_mut().for_each(|p| *p += d);
             fit.iter_mut().for_each(|p| *p += d);
         }
-        Shape::Point { p } => *p += d,
+        Shape::Point { p } | Shape::Image { pos: p, .. } => *p += d,
         Shape::Text { pos, .. } | Shape::MText { pos, .. } | Shape::Insert { pos, .. } => *pos += d,
         Shape::Dimension { kind, .. } => kind.points_mut().into_iter().for_each(|p| *p += d),
         Shape::Viewport { center, .. } => *center += d,

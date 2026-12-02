@@ -165,6 +165,14 @@ pub enum Shape {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         frozen: Vec<crate::model::Handle>,
     },
+    /// A raster image (PNG/JPEG) referenced by file: `pos` is its lower-left corner, `u` its
+    /// bottom edge and `v` its left edge (so scale and rotation are in the vectors).
+    Image {
+        path: String,
+        pos: Vec2,
+        u: Vec2,
+        v: Vec2,
+    },
     /// Attribute definition (inside blocks). `text` is a `Text` whose value is the default.
     AttDef {
         tag: String,
@@ -276,6 +284,7 @@ impl Shape {
             } => "LEADER",
             Shape::Dimension { .. } => "DIMENSION",
             Shape::Viewport { .. } => "VIEWPORT",
+            Shape::Image { .. } => "IMAGE",
             Shape::AttDef { .. } => "ATTDEF",
         }
     }
@@ -283,6 +292,11 @@ impl Shape {
     /// Kernel primitives making up the curve(s). Points and text have none.
     pub fn prims(&self) -> Vec<Prim<'_>> {
         match self {
+            // An image's frame (for picking, snapping and its box).
+            Shape::Image { pos, u, v, .. } => {
+                let c = [*pos, *pos + *u, *pos + *u + *v, *pos + *v];
+                (0..4).map(|i| Prim::Seg(c[i], c[(i + 1) % 4])).collect()
+            }
             Shape::Insert { cache, .. } => cache.iter().flat_map(|e| e.shape.prims()).collect(),
             Shape::Dimension { cache, .. } => cache.iter().flat_map(|s| s.prims()).collect(),
             Shape::Viewport { center, width, height, .. } => {
@@ -678,6 +692,9 @@ impl Shape {
         let fin = |v: &Vec2| v.is_finite();
         match self {
             Shape::Line { a, b } => fin(a) && fin(b),
+            Shape::Image { pos, u, v, path } => {
+                fin(pos) && fin(u) && fin(v) && u.cross(*v).abs() > 1e-18 && !path.is_empty()
+            }
             Shape::Circle { center, radius } | Shape::Arc { center, radius, .. } => {
                 fin(center) && radius.is_finite() && *radius > 0.0
             }

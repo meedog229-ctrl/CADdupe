@@ -1283,6 +1283,24 @@ impl LineWorkApp {
                         self.command(cmd);
                     }
                 }
+                ui.separator();
+                // File-based inserts: pick the file, then the command asks for placement.
+                let picks: [(&str, &str, &str, &[&str]); 2] = [
+                    ("External Reference…", "XATTACH", "Drawing", &["lwk", "dxf"]),
+                    ("Raster Image…", "IMAGEATTACH", "Image", &["png", "jpg", "jpeg"]),
+                ];
+                for (label, cmd, kind, exts) in picks {
+                    if ui.button(label).clicked() {
+                        ui.close();
+                        if let Some(p) = rfd::FileDialog::new().add_filter(kind, exts).pick_file() {
+                            self.command(cmd);
+                            self.proc.submit_text(&p.display().to_string(), &mut self.doc, None);
+                        }
+                    }
+                }
+                if ui.button("Reload External References").clicked() {
+                    self.command("XRELOAD");
+                }
             });
             ui.menu_button("Format", |ui| {
                 if ui.button("Layers…").clicked() {
@@ -1991,8 +2009,12 @@ impl LineWorkApp {
         let vis = view.visible(rect);
         let mut handles: Vec<Handle> = self.doc.index().query(vis).collect();
         handles.sort_unstable(); // creation order = draw order
-                                 // Hatches go underneath everything else.
-        handles.sort_by_key(|h| !matches!(d.entities.get(h).map(|e| &e.shape), Some(Shape::Hatch { .. })));
+                                 // Images go underneath everything, then hatches.
+        handles.sort_by_key(|h| match d.entities.get(h).map(|e| &e.shape) {
+            Some(Shape::Image { .. }) => 0,
+            Some(Shape::Hatch { .. }) => 1,
+            _ => 2,
+        });
         for h in handles {
             let Some(e) = d.entities.get(&h) else { continue };
             if e.space != space || !d.is_visible(e) || vp_frozen.contains(&e.layer) || !e.shape.touches_rect(&vis) {
@@ -2088,6 +2110,11 @@ impl LineWorkApp {
                 }
             } else if matches!(e.shape, Shape::Point { .. }) {
                 draw_shape(painter, &view, rect, &e.shape, stroke, selected);
+            } else if let Shape::Image { path, pos, u, v } = &e.shape {
+                let c = [*pos, *pos + *u, *pos + *u + *v, *pos + *v].map(|p| view.to_screen(p, rect));
+                draw_image(painter, path, c);
+                let paths = tess.get((h, 0), self.doc.version_of(h), &e.shape, &(vec![], 1.0), &view);
+                draw_paths(painter, &view, rect, paths, stroke, selected);
             } else if matches!(e.shape, Shape::Polyline { width, .. } if width * view.scale >= 1.0) {
                 // Wide polylines: filled band (zoom-independent, cached); selected also shows
                 // the dashed centerline.
@@ -3401,6 +3428,52 @@ fn draw_plot_job(painter: &egui::Painter, job: &linework_core::plot::PlotJob, sh
                 }
             }
             Item::Text { .. } => {} // the invisible search layer
+            Item::Image { path, pos, u, v } => {
+                draw_image(&p, path, [to(*pos), to(*pos + *u), to(*pos + *u + *v), to(*pos + *v)]);
+            }
+        }
+    }
+}
+
+/// A loaded image texture with its file's modification time (`None`: unreadable file).
+type CachedTexture = (Option<std::time::SystemTime>, Option<egui::TextureHandle>);
+
+thread_local! {
+    /// Loaded image textures by file path; an edited file is reloaded.
+    static TEXTURES: std::cell::RefCell<HashMap<String, CachedTexture>> = Default::default();
+}
+
+/// Draw an image file stretched over a quad (screen corners: bottom-left, bottom-right,
+/// top-right, top-left). A file that cannot be read shows as a crossed frame.
+fn draw_image(painter: &egui::Painter, path: &str, q: [Pos2; 4]) {
+    let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    let tex = TEXTURES.with_borrow_mut(|cache| {
+        if let Some((t, tex)) = cache.get(path) {
+            if *t == mtime {
+                return tex.clone();
+            }
+        }
+        let tex = linework_core::raster::load_rgba(path, 4096).map(|(w, h, px)| {
+            let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &px);
+            painter.ctx().load_texture(format!("image:{path}"), img, egui::TextureOptions::LINEAR)
+        });
+        cache.insert(path.to_string(), (mtime, tex.clone()));
+        tex
+    });
+    match tex {
+        Some(tex) => {
+            let mut mesh = egui::epaint::Mesh::with_texture(tex.id());
+            for (p, uv) in q.iter().zip([pos2(0., 1.), pos2(1., 1.), pos2(1., 0.), pos2(0., 0.)]) {
+                mesh.vertices.push(egui::epaint::Vertex { pos: *p, uv, color: Color32::WHITE });
+            }
+            mesh.add_triangle(0, 1, 2);
+            mesh.add_triangle(0, 2, 3);
+            painter.add(EShape::mesh(mesh));
+        }
+        None => {
+            let s = Stroke::new(1.0, Color32::from_rgb(200, 60, 60));
+            painter.line_segment([q[0], q[2]], s);
+            painter.line_segment([q[1], q[3]], s);
         }
     }
 }

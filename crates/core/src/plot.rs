@@ -39,6 +39,14 @@ pub enum Item {
         value: String,
         rgb: [u8; 3],
     },
+    /// A raster image (IMAGE): the file at `path` stretched over the parallelogram with
+    /// corner `pos` (the image's bottom-left) and edges `u` (along the bottom) and `v` (up).
+    Image {
+        path: String,
+        pos: Vec2,
+        u: Vec2,
+        v: Vec2,
+    },
     ClipBegin(Aabb),
     ClipEnd,
 }
@@ -161,6 +169,12 @@ impl Emitter<'_> {
                 }
             }
             Shape::Point { p } => self.out.push(Item::Dot { p: m.apply(*p), width: lw.max(0.25), rgb }),
+            Shape::Image { path, pos, u, v } => self.out.push(Item::Image {
+                path: path.clone(),
+                pos: m.apply(*pos),
+                u: m.apply_vec(*u),
+                v: m.apply_vec(*v),
+            }),
             // Wide polylines plot as filled pieces, each its own fill (they overlap at joins).
             Shape::Polyline { width, .. } if *width > 0.0 => {
                 let loops = s
@@ -401,10 +415,50 @@ pub fn to_svg(job: &PlotJob) -> String {
                     f(r.size().y)
                 );
             }
+            Item::Image { path, pos, u, v } => {
+                let Some((mime, bytes)) = image_file(path) else { continue };
+                // A 1×1 image mapped onto the parallelogram; SVG's y axis points down.
+                let top = *pos + *v;
+                let _ = writeln!(
+                    s,
+                    "<image width=\"1\" height=\"1\" preserveAspectRatio=\"none\" transform=\"matrix({} {} {} {} {} {})\" href=\"data:{mime};base64,{}\"/>",
+                    f(u.x),
+                    f(-u.y),
+                    f(-v.x),
+                    f(v.y),
+                    f(top.x),
+                    f(h - top.y),
+                    base64(&bytes)
+                );
+            }
             Item::ClipEnd => s.push_str("</g>\n"),
         }
     }
     s.push_str("</svg>\n");
+    s
+}
+
+/// An image file's bytes and MIME type, if it is a PNG or JPEG that can be read.
+fn image_file(path: &str) -> Option<(&'static str, Vec<u8>)> {
+    let bytes = std::fs::read(path).ok()?;
+    let mime = match image::guess_format(&bytes).ok()? {
+        image::ImageFormat::Png => "image/png",
+        image::ImageFormat::Jpeg => "image/jpeg",
+        _ => return None,
+    };
+    Some((mime, bytes))
+}
+
+fn base64(data: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::with_capacity(data.len().div_ceil(3) * 4);
+    for c in data.chunks(3) {
+        let b = [c[0], *c.get(1).unwrap_or(&0), *c.get(2).unwrap_or(&0)];
+        let n = (b[0] as u32) << 16 | (b[1] as u32) << 8 | b[2] as u32;
+        for (i, shift) in [18, 12, 6, 0].into_iter().enumerate() {
+            s.push(if i <= c.len() { A[(n >> shift & 63) as usize] as char } else { '=' });
+        }
+    }
     s
 }
 
@@ -450,6 +504,9 @@ pub fn to_pdf(job: &PlotJob) -> Vec<u8> {
         format!("{} {} {}", n(rgb[0] as f64 / 255.0), n(rgb[1] as f64 / 255.0), n(rgb[2] as f64 / 255.0))
     };
     let mut c: Vec<u8> = b"1 J 1 j\n".to_vec();
+    // Image XObjects: (width, height, RGB8 pixels compressed), one per drawn image.
+    let mut images: Vec<(u32, u32, Vec<u8>)> = vec![];
+    let mut image_ids: std::collections::HashMap<&str, usize> = Default::default();
     for it in &job.items {
         match it {
             Item::Path { pts, width, rgb } => {
@@ -515,6 +572,30 @@ pub fn to_pdf(job: &PlotJob) -> Vec<u8> {
                     .as_bytes(),
                 );
             }
+            Item::Image { path, pos, u, v } => {
+                let id = match image_ids.get(path.as_str()) {
+                    Some(&id) => id,
+                    None => {
+                        let Ok(img) = image::open(path) else { continue };
+                        let rgb = img.to_rgb8();
+                        let (w, hh) = rgb.dimensions();
+                        images.push((w, hh, miniz_oxide::deflate::compress_to_vec_zlib(rgb.as_raw(), 6)));
+                        image_ids.insert(path, images.len() - 1);
+                        images.len() - 1
+                    }
+                };
+                c.extend_from_slice(
+                    format!(
+                        "q {} {} {} {} {} cm /Im{id} Do Q\n",
+                        n(u.x * PT),
+                        n(u.y * PT),
+                        n(v.x * PT),
+                        n(v.y * PT),
+                        p(pos)
+                    )
+                    .as_bytes(),
+                );
+            }
             Item::ClipEnd => c.extend_from_slice(b"Q\n"),
         }
     }
@@ -533,9 +614,16 @@ pub fn to_pdf(job: &PlotJob) -> Vec<u8> {
     obj(
         &mut out,
         format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Resources << /Font << /F1 5 0 R >>{} >> /Contents 4 0 R >>",
             n(job.width * PT),
-            n(job.height * PT)
+            n(job.height * PT),
+            if images.is_empty() {
+                String::new()
+            } else {
+                // The image objects follow the font (object 5).
+                let refs: String = (0..images.len()).map(|i| format!(" /Im{i} {} 0 R", 6 + i)).collect();
+                format!(" /XObject <<{refs} >>")
+            }
         )
         .as_bytes(),
     );
@@ -544,6 +632,16 @@ pub fn to_pdf(job: &PlotJob) -> Vec<u8> {
     stream.extend_from_slice(b"\nendstream");
     obj(&mut out, &stream);
     obj(&mut out, b"<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>");
+    for (w, hh, data) in &images {
+        let mut s = format!(
+            "<< /Type /XObject /Subtype /Image /Width {w} /Height {hh} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length {} /Filter /FlateDecode >>\nstream\n",
+            data.len()
+        )
+        .into_bytes();
+        s.extend_from_slice(data);
+        s.extend_from_slice(b"\nendstream");
+        obj(&mut out, &s);
+    }
     obj(&mut out, b"<< /Producer (LineWork) >>");
     let xref = out.len();
     out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1).as_bytes());

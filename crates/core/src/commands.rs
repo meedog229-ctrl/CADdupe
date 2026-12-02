@@ -26,6 +26,7 @@ const ALIASES: &[(&str, &str)] = &[
     ("M", "MOVE"),
     ("V", "VIEW"),
     ("XA", "XATTACH"),
+    ("IAT", "IMAGEATTACH"),
     ("G", "GROUP"),
     ("S", "STRETCH"),
     ("BR", "BREAK"),
@@ -124,6 +125,7 @@ const COMMANDS: &[(&str, &str)] = &[
         "XATTACH (XA), XRELOAD, XDETACH",
         "External reference: another drawing (.lwk/.dxf) as a live block; reload or detach",
     ),
+    ("IMAGEATTACH (IAT)", "Raster image (PNG/JPEG) under the drawing: file, lower-left corner, width, rotation"),
     ("VIEW (V)", "Named views: Save the current view, Restore, Delete, ? to list"),
     ("GROUP (G), UNGROUP", "Name a selection as a group (picking one member selects all); UNGROUP dissolves it"),
     ("MOVE (M), COPY (CO)", "Base point → second point (COPY repeats)"),
@@ -248,6 +250,7 @@ pub fn create(name: &str) -> Option<Box<dyn Command>> {
         "CLAYER" => Box::new(CLayerCmd),
         "VIEW" => Box::new(ViewCmd { op: None }),
         "XATTACH" => Box::new(XAttachCmd::default()),
+        "IMAGEATTACH" => Box::new(ImageAttachCmd::default()),
         "XRELOAD" => Box::new(XReloadCmd),
         "XDETACH" => Box::new(XDetachCmd),
         "GROUP" => Box::new(GroupCmd { name: None }),
@@ -967,6 +970,84 @@ impl Command for XAttachCmd {
             _ => {}
         }
         Step::Done
+    }
+}
+
+/// IMAGEATTACH: a raster image (PNG, JPEG) under the drawing: file, insertion point (the
+/// image's lower-left corner), width, rotation. The height follows the pixel aspect ratio.
+#[derive(Default)]
+struct ImageAttachCmd {
+    path: Option<String>,
+    /// Pixel height / width.
+    aspect: f64,
+    pos: Option<Vec2>,
+    width: Option<f64>,
+}
+
+impl ImageAttachCmd {
+    fn image(&self, pos: Vec2, width: f64, rotation: f64) -> Shape {
+        let u = Vec2::from_polar(width, rotation);
+        Shape::Image { path: self.path.clone().unwrap_or_default(), pos, u, v: u.perp() * self.aspect }
+    }
+}
+
+impl Command for ImageAttachCmd {
+    fn start(&mut self, _cx: &mut Ctx) -> Step {
+        Step::Next(Prompt::text("Enter the image file to attach (.png or .jpg)"))
+    }
+
+    fn input(&mut self, input: Input, cx: &mut Ctx) -> Step {
+        if self.path.is_none() {
+            let Input::Text(t) = input else { return Step::Done };
+            let stored = t.trim().trim_matches('"');
+            let path = crate::xref::resolve_path(stored, cx.doc.path.as_deref());
+            let path = std::path::absolute(&path).unwrap_or(path).display().to_string();
+            let Some((w, h)) = crate::raster::pixel_size(&path).filter(|(w, h)| *w > 0 && *h > 0) else {
+                cx.message(format!("Cannot read the image {path}."));
+                return Step::Done;
+            };
+            self.aspect = h as f64 / w as f64;
+            self.path = Some(path);
+            return Step::Next(Prompt::point("Specify insertion point"));
+        }
+        match (self.pos, self.width, input) {
+            (None, _, Input::Point(p)) => {
+                self.pos = Some(p);
+                Step::Next(Prompt::distance("Specify width", p).default_value("1"))
+            }
+            (Some(p), None, Input::Distance(w)) if w > 0.0 => {
+                self.width = Some(w);
+                Step::Next(Prompt::angle("Specify rotation angle", p).default_value("0"))
+            }
+            (Some(p), None, Input::Point(q)) if q.dist(p) > 0.0 => {
+                self.width = Some(q.dist(p));
+                Step::Next(Prompt::angle("Specify rotation angle", p).default_value("0"))
+            }
+            (Some(p), None, Input::Enter) => {
+                self.width = Some(1.0);
+                Step::Next(Prompt::angle("Specify rotation angle", p).default_value("0"))
+            }
+            (Some(p), Some(w), input) => {
+                let rot = match input {
+                    Input::Angle(a) => a,
+                    Input::Distance(a) => a.to_radians(),
+                    Input::Point(q) if q.dist(p) > 0.0 => (q - p).angle(),
+                    _ => 0.0,
+                };
+                let shape = self.image(p, w, rot);
+                cx.doc.add_shape(shape);
+                Step::Done
+            }
+            _ => Step::Done,
+        }
+    }
+
+    fn preview(&self, cursor: Vec2, _doc: &Document) -> Vec<Shape> {
+        match (self.pos, self.width) {
+            (Some(p), None) if cursor.dist(p) > 0.0 => vec![self.image(p, cursor.dist(p), 0.0)],
+            (Some(p), Some(w)) if cursor.dist(p) > 0.0 => vec![self.image(p, w, (cursor - p).angle())],
+            _ => vec![],
+        }
     }
 }
 

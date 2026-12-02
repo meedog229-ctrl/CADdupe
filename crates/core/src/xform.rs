@@ -93,6 +93,15 @@ impl Shape {
         let flip = m.is_mirror();
         match self {
             Shape::Line { a, b } => Shape::Line { a: m.apply(*a), b: m.apply(*b) },
+            Shape::Image { path, pos, u, v } => {
+                // Keep the lower-left corner at `pos` with u, v right-handed after a mirror.
+                let (p, mu, mv) = (m.apply(*pos), m.apply_vec(*u), m.apply_vec(*v));
+                if mu.cross(mv) >= 0.0 {
+                    Shape::Image { path: path.clone(), pos: p, u: mu, v: mv }
+                } else {
+                    Shape::Image { path: path.clone(), pos: p + mu, u: -mu, v: mv }
+                }
+            }
             Shape::Circle { center, radius } => Shape::Circle { center: m.apply(*center), radius: radius * s },
             Shape::Arc { center, radius, .. } => {
                 let pr = self.prims()[0];
@@ -267,6 +276,7 @@ impl Shape {
     pub fn grips(&self) -> Vec<Vec2> {
         match self {
             Shape::Line { a, b } => vec![*a, a.mid(*b), *b],
+            Shape::Image { pos, u, v, .. } => vec![*pos, *pos + *u, *pos + *u + *v, *pos + *v],
             Shape::Circle { center, radius } => {
                 let mut g = vec![*center];
                 g.extend((0..4).map(|k| *center + Vec2::from_polar(*radius, k as f64 * FRAC_PI_2)));
@@ -311,6 +321,8 @@ impl Shape {
         let delta = p - *g.get(i)?;
         let moved = |s: &Shape| s.transformed(&Affine2::translate(delta));
         let out = match self {
+            // Any corner moves the whole image (scale and rotate it with SCALE / ROTATE).
+            Shape::Image { .. } => moved(self),
             Shape::Line { a, b } => match i {
                 0 => Shape::Line { a: p, b: *b },
                 1 => moved(self),
@@ -451,6 +463,12 @@ impl Shape {
         let inside = |p: Vec2| win.contains_point(p);
         let moved = || self.transformed(&Affine2::translate(d));
         let out = match self {
+            Shape::Image { .. } => {
+                if !self.grips().iter().all(|p| inside(*p)) {
+                    return None;
+                }
+                moved()
+            }
             Shape::Line { a, b } => match (inside(*a), inside(*b)) {
                 (false, false) => return None,
                 (ia, ib) => Shape::Line { a: if ia { *a + d } else { *a }, b: if ib { *b + d } else { *b } },

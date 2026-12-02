@@ -1618,6 +1618,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -1827,6 +1829,7 @@ name = "linework-core"
 version = "0.6.0"
 dependencies = [
  "earcutr",
+ "image",
  "miniz_oxide 0.8.9",
  "rstar",
  "rusqlite",

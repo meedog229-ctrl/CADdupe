@@ -94,6 +94,7 @@ impl Shape {
             return vec![self.transformed(m)];
         }
         match self {
+            Shape::Image { .. } => vec![self.transformed(m)],
             Shape::Line { a, b } => vec![Shape::Line { a: m.apply(*a), b: m.apply(*b) }],
             Shape::Point { p } => vec![Shape::Point { p: m.apply(*p) }],
             Shape::Circle { center, radius } => {

@@ -48,6 +48,7 @@ Type a command or its alias at the command line and press Enter or Space. Enter 
 | `ATTDEF (ATT)` | Attribute definition (tag, prompt, default) |
 | `EXPLODE (X)` | Blocks into their objects (one level), polylines into lines/arcs |
 | `XATTACH (XA), XRELOAD, XDETACH` | External reference: another drawing (.lwk/.dxf) as a live block; reload or detach |
+| `IMAGEATTACH (IAT)` | Raster image (PNG/JPEG) under the drawing: file, lower-left corner, width, rotation |
 | `VIEW (V)` | Named views: Save the current view, Restore, Delete, ? to list |
 | `GROUP (G), UNGROUP` | Name a selection as a group (picking one member selects all); UNGROUP dissolves it |
 | `MOVE (M), COPY (CO)` | Base point → second point (COPY repeats) |
@@ -110,6 +111,7 @@ Type a command or its alias at the command line and press Enter or Space. Enter 
 | `G` | `GROUP` |
 | `H` | `HATCH` |
 | `I` | `INSERT` |
+| `IAT` | `IMAGEATTACH` |
 | `J` | `JOIN` |
 | `L` | `LINE` |
 | `LA` | `LAYER` |

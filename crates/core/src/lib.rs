@@ -29,6 +29,7 @@ pub mod modify_cmds;
 pub mod mtext;
 pub mod nurbs;
 pub mod plot;
+pub mod raster;
 pub mod shape;
 pub mod snap;
 pub mod spatial;
