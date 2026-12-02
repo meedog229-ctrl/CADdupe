@@ -6,7 +6,7 @@
 use eframe::egui::{pos2, Pos2, Rect};
 use linework_core::{v2, Aabb, Vec2};
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct View {
     /// World point at the center of the canvas.
     pub center: Vec2,

@@ -362,6 +362,8 @@ A line's geometry is each glyph's points mapped through `origin + dir·((x0 + x 
 
 **FILLET with arcs and circles.** Each object is a curve family: an infinite line, or the full circle of an arc or circle. The fillet center is where offsets of the two curves by r cross: a line offsets to two parallels, a circle to radii R + r and |R − r|. Each candidate center has a tangent point on each object; the candidate whose tangent points lie nearest the two pick points wins, which selects the corner the user pointed at. Lines are trimmed or extended to the tangent point, keeping the end on the picked side. An arc keeps the part that holds the pick, or extends its nearer end, and circles are left whole. The new arc is the shorter one between the tangent points. With r = 0 the objects are simply joined where they meet.
 
+**MSPACE through a viewport.** Double-clicking inside a layout viewport makes model space active while the layout stays on screen. The paper view (center c_p, scale s_p) composed with the viewport transform (paper = center + (m − view_center)·k) is itself a plain View: scale s_p·k, centered so the viewport's screen center shows view_center. While MSPACE is on, the canvas swaps this view in, so picking, snaps, tracking, grips, previews and commands work in model coordinates with no special cases; only the sheet is drawn with the paper view, and the active viewport gets a bold border. Zoom and pan change the view, which is written back to the viewport (view center = view center + offset of the viewport from the canvas center ÷ scale; viewport scale = view scale ÷ paper scale). Double-clicking outside the viewport, switching tabs, or erasing or undoing the viewport returns to paper space.
+
 **MATCHPROP.** Copies layer, color, linetype, linetype scale and lineweight from a source object to the selected objects. Between objects of the same kind it also copies the text style (text and MTEXT), the dimension style, and the hatch pattern, scale and angle.
 
 ## Leaders (implemented)
@@ -406,7 +408,7 @@ GPU batching (wgpu) would only pay off well past 100k entities: tessellation is 
 - MTEXT inline colors (`\C`, `\c`), tracking (`\T`), paragraph indents/tabs (`\p`) and per-paragraph alignment (`\A`) are kept but not displayed; columns aren't supported.
 - Hatches are not associative (they don't follow boundary edits). Fit-point-only spline edges in imported hatches are interpolated by us and may differ slightly from the source program's curve.
 - Dimensions are not associative; ordinate dimensions and multileaders (MLEADER) aren't supported yet. Leaders are straight (no spline path) and always have an arrowhead. Imported dimensions are redrawn with our style rules, so their look may differ while the measurement is the same.
-- Layouts: viewports are views only (model space is edited on the Model tab); there are no per-viewport layer freezes, plot style tables or multi-page plots.
+- Layouts: viewports are rectangular (no clipping boundaries of other shapes); there are no per-viewport layer freezes, plot style tables or multi-page plots.
 - The searchable text layer in PDFs is limited to the Windows-1252 character set (the visible glyphs are not).
 - EXPLODE works one level at a time. Block definitions aren't part of undo (references are).
 - Binary DXF isn't supported.

@@ -45,6 +45,8 @@ pub struct LineWorkApp {
     /// Remembered view per space (model = 0, layouts by id).
     views: HashMap<u32, View>,
     shown_space: u32,
+    /// MSPACE: editing model space through a viewport (layout id, viewport handle).
+    mspace: Option<(u32, Handle)>,
     rename_layout: Option<(u32, String)>,
     /// Resolved cursor (after snaps/ortho/polar) — direct distance entry aims at it.
     cursor_point: Option<Vec2>,
@@ -86,6 +88,7 @@ impl LineWorkApp {
             vp_tess: HashMap::new(),
             views: HashMap::new(),
             shown_space: 0,
+            mspace: None,
             rename_layout: None,
             cursor_point: None,
             cmd_text: String::new(),
@@ -330,6 +333,22 @@ impl LineWorkApp {
 
     /// Keep one view per space; switching spaces restores (or fits) that space's view.
     fn sync_space(&mut self) {
+        if let Some((layout, vp)) = self.mspace {
+            // Leave MSPACE if its viewport or layout went away (erase, undo, delete layout).
+            let alive = self.doc.drawing().entities.get(&vp).is_some_and(|e| e.space == layout);
+            if alive && self.doc.active_space == 0 {
+                return;
+            }
+            self.mspace = None;
+            if alive {
+                return;
+            }
+            self.doc.set_active_space(if self.doc.drawing().layouts.iter().any(|l| l.id == layout) {
+                layout
+            } else {
+                0
+            });
+        }
         let space = self.doc.active_space;
         if space == self.shown_space {
             return;
@@ -387,7 +406,8 @@ impl LineWorkApp {
             let mut switch = None;
             let mut delete = None;
             for (id, name) in tabs {
-                let r = ui.add(egui::Button::selectable(self.doc.active_space == id, &name));
+                let shown = self.mspace.map_or(self.doc.active_space, |m| m.0);
+                let r = ui.add(egui::Button::selectable(shown == id, &name));
                 if r.clicked() {
                     switch = Some(id);
                 }
@@ -413,6 +433,11 @@ impl LineWorkApp {
             }
             if let Some(id) = switch {
                 self.proc.cancel(&mut self.doc);
+                if let Some((layout, _)) = self.mspace.take() {
+                    // Leaving MSPACE: the canvas shows the layout's paper view again.
+                    self.shown_space = layout;
+                    self.doc.active_space = layout;
+                }
                 self.doc.set_active_space(id);
             }
             if let Some(id) = delete {
@@ -998,12 +1023,76 @@ impl LineWorkApp {
 
     // ------------------------------------------------------------- canvas
 
+    /// The viewport's model ↔ screen mapping as a View over the canvas (MSPACE): screen =
+    /// viewport center + (model − view center) · paper scale · viewport scale.
+    fn viewport_view(&self, paper: View, rect: Rect, vp: Handle) -> Option<(View, Rect)> {
+        let Shape::Viewport { center, width, height, view_center, scale } = self.doc.drawing().entities.get(&vp)?.shape
+        else {
+            return None;
+        };
+        let r = linework_core::layout::viewport_rect(center, width, height);
+        let vr = Rect::from_two_pos(paper.to_screen(r.min, rect), paper.to_screen(r.max, rect));
+        let s = paper.scale * scale;
+        let c = rect.center();
+        let model_center =
+            view_center + linework_core::v2(-((vr.center().x - c.x) as f64) / s, ((vr.center().y - c.y) as f64) / s);
+        Some((View { center: model_center, scale: s }, vr))
+    }
+
+    /// Write a zoomed/panned MSPACE view back to the viewport (its view center and scale).
+    fn store_viewport_view(&mut self, paper: View, rect: Rect, vp: Handle, mv: View) {
+        let Some(e) = self.doc.drawing().entities.get(&vp).cloned() else { return };
+        let Shape::Viewport { center, width, height, .. } = e.shape else { return };
+        let r = linework_core::layout::viewport_rect(center, width, height);
+        let vr = Rect::from_two_pos(paper.to_screen(r.min, rect), paper.to_screen(r.max, rect));
+        let c = rect.center();
+        let view_center = mv.center
+            + linework_core::v2(((vr.center().x - c.x) as f64) / mv.scale, -((vr.center().y - c.y) as f64) / mv.scale);
+        let shape = Shape::Viewport { center, width, height, view_center, scale: mv.scale / paper.scale };
+        self.doc.replace_entity(vp, Entity { shape, ..e });
+    }
+
     fn canvas(&mut self, ui: &mut egui::Ui) {
         let rect = ui.max_rect();
         self.canvas_rect = rect;
         let resp = ui.allocate_rect(rect, Sense::click_and_drag());
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, CornerRadius::ZERO, BG);
+
+        // MSPACE: interact in model coordinates through the active viewport; the sheet is
+        // still drawn with the paper view, restored at the end.
+        let paper_view = self.view;
+        let mut active_vp = None;
+        if let Some((_, vp)) = self.mspace {
+            if let Some((mv, vr)) = self.viewport_view(paper_view, rect, vp) {
+                self.view = mv;
+                active_vp = Some((vp, vr));
+            }
+        }
+        let view_before = self.view;
+        self.canvas_inner(ui, rect, &resp, &painter, paper_view, active_vp);
+        if let Some((vp, _)) = active_vp {
+            let mv = self.view;
+            self.view = paper_view;
+            // Only a zoom/pan while still in MSPACE changes the viewport (leaving it doesn't).
+            if self.mspace.is_some() && mv != view_before {
+                self.store_viewport_view(paper_view, rect, vp, mv);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn canvas_inner(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: Rect,
+        resp: &egui::Response,
+        painter: &egui::Painter,
+        paper_view: View,
+        active_vp: Option<(Handle, Rect)>,
+    ) {
+        let resp = resp.clone();
+        let painter = painter.clone();
 
         // --- navigation: wheel zoom about the cursor, middle-drag pan, middle double-click = extents
         if let Some(hover) = resp.hover_pos() {
@@ -1019,6 +1108,40 @@ impl LineWorkApp {
         }
         if resp.double_clicked_by(PointerButton::Middle) {
             self.zoom_extents();
+        }
+        // MSPACE/PSPACE: double-click inside a layout viewport to work in model space through
+        // it; double-click outside the active viewport to return to the sheet.
+        if resp.double_clicked_by(PointerButton::Primary) && !self.proc.is_active() {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                if let Some((_, vr)) = active_vp {
+                    if !vr.contains(pos) {
+                        let layout = self.mspace.take().map(|m| m.0).unwrap_or(0);
+                        self.view = paper_view;
+                        self.doc.set_active_space(layout);
+                        self.shown_space = layout;
+                        self.log("Paper space");
+                        return;
+                    }
+                } else if self.doc.active_space != 0 {
+                    let w = paper_view.to_world(pos, rect);
+                    let on_text = self.doc.pick(w, paper_view.px(PICKBOX_PX)).is_some_and(|h| {
+                        matches!(self.doc.drawing().entities[&h].shape, Shape::Text { .. } | Shape::MText { .. })
+                    });
+                    let layout = self.doc.active_space;
+                    let hit = self.doc.drawing().entities.iter().find(|(_, e)| {
+                        e.space == layout
+                            && matches!(e.shape, Shape::Viewport { center, width, height, .. }
+                                if linework_core::layout::viewport_rect(center, width, height).contains_point(w))
+                    });
+                    if let (false, Some((&vp, _))) = (on_text, hit) {
+                        self.views.insert(layout, paper_view);
+                        self.mspace = Some((layout, vp));
+                        self.doc.set_active_space(0);
+                        self.log("Model space through the viewport (double-click outside it to return)");
+                        return;
+                    }
+                }
+            }
         }
         // Double-click a text object to edit it.
         if resp.double_clicked_by(PointerButton::Primary) && !self.proc.is_active() {
@@ -1138,12 +1261,38 @@ impl LineWorkApp {
             (true, None, Some(w), Some(_)) => self.doc.pick(w, self.view.px(PICKBOX_PX)),
             _ => None,
         };
-        let space = self.doc.active_space;
+        let space = self.mspace.map_or(self.doc.active_space, |m| m.0);
         if space == 0 {
             if self.doc.settings.grid {
                 self.draw_grid(&painter, rect);
             }
             self.draw_entities(&painter, self.view, rect, 0, hovered, false, None);
+        } else if let Some((_, vr)) = active_vp {
+            // The sheet with the paper view, then the active viewport's border in bold.
+            let mv = self.view;
+            self.view = paper_view;
+            self.draw_layout(&painter, rect, space, None);
+            self.view = mv;
+            painter.rect_stroke(
+                vr,
+                CornerRadius::ZERO,
+                Stroke::new(2.5, Color32::from_rgb(30, 120, 255)),
+                StrokeKind::Middle,
+            );
+            if let Some(h) = hovered {
+                // Highlight the hovered model object through the viewport.
+                if let Some(e) = self.doc.drawing().entities.get(&h) {
+                    let clipped = painter.with_clip_rect(vr);
+                    draw_shape(
+                        &clipped,
+                        &self.view,
+                        rect,
+                        &e.shape,
+                        Stroke::new(2.5, Color32::from_rgb(30, 120, 255)),
+                        false,
+                    );
+                }
+            }
         } else {
             self.draw_layout(&painter, rect, space, hovered);
         }
