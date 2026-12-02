@@ -47,6 +47,7 @@ Type a command or its alias at the command line and press Enter or Space. Enter 
 | `INSERT (I)` | Place a block: point, scale, rotation, attribute values |
 | `ATTDEF (ATT)` | Attribute definition (tag, prompt, default) |
 | `EXPLODE (X)` | Blocks into their objects (one level), polylines into lines/arcs |
+| `XATTACH (XA), XRELOAD, XDETACH` | External reference: another drawing (.lwk/.dxf) as a live block; reload or detach |
 | `VIEW (V)` | Named views: Save the current view, Restore, Delete, ? to list |
 | `GROUP (G), UNGROUP` | Name a selection as a group (picking one member selects all); UNGROUP dissolves it |
 | `MOVE (M), COPY (CO)` | Base point → second point (COPY repeats) |
@@ -144,6 +145,7 @@ Type a command or its alias at the command line and press Enter or Space. Enter 
 | `TX` | `TEXT` |
 | `V` | `VIEW` |
 | `X` | `EXPLODE` |
+| `XA` | `XATTACH` |
 | `Z` | `ZOOM` |
 
 ## Point input

@@ -34,6 +34,7 @@ pub mod snap;
 pub mod spatial;
 pub mod store;
 pub mod xform;
+pub mod xref;
 
 pub use document::Document;
 pub use geom::{v2, Aabb, Vec2};

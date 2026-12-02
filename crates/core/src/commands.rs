@@ -25,6 +25,7 @@ const ALIASES: &[(&str, &str)] = &[
     ("SN", "SNAP"),
     ("M", "MOVE"),
     ("V", "VIEW"),
+    ("XA", "XATTACH"),
     ("G", "GROUP"),
     ("S", "STRETCH"),
     ("BR", "BREAK"),
@@ -119,6 +120,10 @@ const COMMANDS: &[(&str, &str)] = &[
     ("INSERT (I)", "Place a block: point, scale, rotation, attribute values"),
     ("ATTDEF (ATT)", "Attribute definition (tag, prompt, default)"),
     ("EXPLODE (X)", "Blocks into their objects (one level), polylines into lines/arcs"),
+    (
+        "XATTACH (XA), XRELOAD, XDETACH",
+        "External reference: another drawing (.lwk/.dxf) as a live block; reload or detach",
+    ),
     ("VIEW (V)", "Named views: Save the current view, Restore, Delete, ? to list"),
     ("GROUP (G), UNGROUP", "Name a selection as a group (picking one member selects all); UNGROUP dissolves it"),
     ("MOVE (M), COPY (CO)", "Base point → second point (COPY repeats)"),
@@ -242,6 +247,9 @@ pub fn create(name: &str) -> Option<Box<dyn Command>> {
         "DWGOUT" => Box::new(FileCmd { msg: "Export DWG file name", make: Request::ExportDwg }),
         "CLAYER" => Box::new(CLayerCmd),
         "VIEW" => Box::new(ViewCmd { op: None }),
+        "XATTACH" => Box::new(XAttachCmd::default()),
+        "XRELOAD" => Box::new(XReloadCmd),
+        "XDETACH" => Box::new(XDetachCmd),
         "GROUP" => Box::new(GroupCmd { name: None }),
         "UNGROUP" => Box::new(UngroupCmd),
         _ => return None,
@@ -891,6 +899,126 @@ impl Command for UngroupCmd {
 
     fn transactional(&self) -> bool {
         false
+    }
+}
+
+/// XATTACH: a drawing file as an external reference: path, insertion point, scale, rotation.
+#[derive(Default)]
+struct XAttachCmd {
+    path: Option<String>,
+    block: Option<String>,
+    pos: Option<Vec2>,
+    scale: Option<f64>,
+}
+
+impl Command for XAttachCmd {
+    fn start(&mut self, _cx: &mut Ctx) -> Step {
+        Step::Next(Prompt::text("Enter the drawing file to reference (.lwk or .dxf)"))
+    }
+
+    fn input(&mut self, input: Input, cx: &mut Ctx) -> Step {
+        if self.block.is_none() {
+            let Input::Text(t) = input else { return Step::Done };
+            let stored = t.trim().trim_matches('"').to_string();
+            let path = crate::xref::resolve_path(&stored, cx.doc.path.as_deref());
+            let name = crate::xref::name_for(&path);
+            match crate::xref::read_drawing(&path).and_then(|src| crate::xref::import(cx.doc, &name, &src)) {
+                Ok(_) => {
+                    cx.doc.set_xref(&name, Some(stored));
+                    self.path = Some(path.display().to_string());
+                    self.block = Some(name);
+                    return Step::Next(Prompt::point("Specify insertion point"));
+                }
+                Err(e) => {
+                    cx.message(e.to_string());
+                    return Step::Done;
+                }
+            }
+        }
+        match (self.pos, self.scale, input) {
+            (None, _, Input::Point(p)) => {
+                self.pos = Some(p);
+                return Step::Next(Prompt::new_distance_free("Enter scale factor").default_value("1"));
+            }
+            (Some(_), None, Input::Distance(s)) if s != 0.0 => {
+                self.scale = Some(s);
+                return Step::Next(Prompt::new_distance_free("Enter rotation angle (degrees)").default_value("0"));
+            }
+            (Some(_), None, Input::Enter) => {
+                self.scale = Some(1.0);
+                return Step::Next(Prompt::new_distance_free("Enter rotation angle (degrees)").default_value("0"));
+            }
+            (Some(pos), Some(s), input) => {
+                let rot = match input {
+                    Input::Distance(a) => a.to_radians(),
+                    _ => 0.0,
+                };
+                let block = self.block.clone().unwrap_or_default();
+                cx.doc.add_shape(Shape::Insert {
+                    block: block.clone(),
+                    pos,
+                    scale: v2(s, s),
+                    rotation: rot,
+                    attribs: vec![],
+                    cache: vec![],
+                });
+                cx.message(format!("Xref {block} attached from {}.", self.path.clone().unwrap_or_default()));
+            }
+            _ => {}
+        }
+        Step::Done
+    }
+}
+
+/// XRELOAD: read every external reference again from its file.
+struct XReloadCmd;
+
+impl Command for XReloadCmd {
+    fn start(&mut self, cx: &mut Ctx) -> Step {
+        let msgs = crate::xref::reload_all(cx.doc);
+        if msgs.is_empty() {
+            cx.message("No external references.");
+        }
+        for m in msgs {
+            cx.message(m);
+        }
+        Step::Done
+    }
+    fn input(&mut self, _input: Input, _cx: &mut Ctx) -> Step {
+        Step::Done
+    }
+}
+
+/// XDETACH: remove an external reference (its references, block and nested blocks).
+struct XDetachCmd;
+
+impl Command for XDetachCmd {
+    fn start(&mut self, cx: &mut Ctx) -> Step {
+        let names: Vec<String> = cx.doc.drawing().xrefs.keys().cloned().collect();
+        Step::Next(Prompt::text(format!("Enter xref to detach ({})", names.join(", "))))
+    }
+
+    fn input(&mut self, input: Input, cx: &mut Ctx) -> Step {
+        let Input::Text(t) = input else { return Step::Done };
+        let key = t.trim().to_ascii_uppercase();
+        if !cx.doc.drawing().xrefs.contains_key(&key) {
+            cx.message(format!("No xref named {}.", t.trim()));
+            return Step::Done;
+        }
+        let refs: Vec<Handle> = cx
+            .doc
+            .drawing()
+            .entities
+            .iter()
+            .filter(|(_, e)| matches!(&e.shape, Shape::Insert { block, .. } if block.to_ascii_uppercase() == key))
+            .map(|(h, _)| *h)
+            .collect();
+        for h in &refs {
+            cx.doc.erase(*h);
+        }
+        cx.doc.set_xref(&key, None);
+        cx.message(format!("Xref {} detached ({} reference(s) removed).", t.trim(), refs.len()));
+        Step::Done
     }
 }
 

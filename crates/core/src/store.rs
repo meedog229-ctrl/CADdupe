@@ -97,6 +97,9 @@ pub fn save(d: &Drawing, settings: &DraftSettings, path: &Path) -> Result<(), St
             for (i, p) in &d.pens {
                 ts.execute(params!["pen", i.to_string(), json(p)?])?;
             }
+            for (block, path) in &d.xrefs {
+                ts.execute(params!["xref", block, json(path)?])?;
+            }
             for (name, members) in &d.groups {
                 ts.execute(params!["group", name, json(members)?])?;
             }
@@ -234,6 +237,10 @@ pub fn load(path: &Path) -> Result<(Drawing, Option<DraftSettings>), StoreError>
                     layouts_read = true;
                 }
                 d.layouts.push(l);
+            }
+            if kind == "xref" {
+                let path: String = serde_json::from_str(&data).map_err(|e| StoreError::Corrupt(e.to_string()))?;
+                d.xrefs.insert(name.clone(), path);
             }
             if kind == "group" {
                 let m: Vec<crate::model::Handle> =

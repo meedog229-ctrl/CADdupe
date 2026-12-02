@@ -396,6 +396,8 @@ Each new dimension becomes the base for the next.
 
 A group is a name and its member handles. Clicking or windowing any member selects the whole group. In DXF groups are GROUP objects in the ACAD_GROUP dictionary, members listed with 340, and each member names its group as a persistent reactor; ezdxf reports 0 errors and 0 fixes.
 
+**External references.** XATTACH reads another drawing (`.lwk` or `.dxf`) and defines its model space as the block `NAME`. NAME is the file stem. Its layers are added as `NAME|layer` with their settings, and its blocks as `NAME|block`, with nested references renamed to match. The path is stored, relative paths resolving against the host's folder, along with the contents. XRELOAD, and opening the host, read the file again and redefine the block, so every reference updates; a missing file keeps the stored copy. Reloading doesn't mark the host as changed. In DXF the block carries flag 4 and its path in group 1.
+
 **MATCHPROP.** Copies layer, color, linetype, linetype scale and lineweight from a source object to the selected objects. Between objects of the same kind it also copies the text style (text and MTEXT), the dimension style, and the hatch pattern, scale and angle.
 
 ## Leaders (implemented)

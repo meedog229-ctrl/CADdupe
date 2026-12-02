@@ -471,6 +471,15 @@ impl Document {
         self.commit();
     }
 
+    /// Record (Some) or forget (None) the file behind an xref block.
+    pub fn set_xref(&mut self, block: &str, path: Option<String>) {
+        match path {
+            Some(p) => self.drawing.xrefs.insert(block.to_ascii_uppercase(), p),
+            None => self.drawing.xrefs.remove(&block.to_ascii_uppercase()),
+        };
+        self.revision += 1;
+    }
+
     /// Create (Some) or remove (None) a group.
     pub fn set_group(&mut self, name: &str, members: Option<Vec<Handle>>) {
         match members {

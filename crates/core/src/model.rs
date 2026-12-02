@@ -160,6 +160,8 @@ pub struct Drawing {
     pub views: BTreeMap<String, NamedView>,
     /// Groups (GROUP): name → member handles. Picking a member selects the group.
     pub groups: BTreeMap<String, Vec<Handle>>,
+    /// External references: upper-case block name → path of the referenced drawing.
+    pub xrefs: BTreeMap<String, String>,
     /// LTSCALE: global linetype scale.
     pub ltscale: f64,
     /// Properties given to new objects (CECOLOR, CELTYPE, CELWEIGHT).
@@ -194,6 +196,7 @@ impl Drawing {
             pens: BTreeMap::new(),
             views: BTreeMap::new(),
             groups: BTreeMap::new(),
+            xrefs: BTreeMap::new(),
             ltscale: 1.0,
             cecolor: Color::ByLayer,
             celtype: None,

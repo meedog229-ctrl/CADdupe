@@ -414,6 +414,11 @@ pub fn read_dxf(bytes: &[u8]) -> Result<(Drawing, DxfReport), DxfError> {
                             // regenerate from the DIMENSION entities.
                             // *Paper_SpaceN blocks (other layouts) are kept for the layouts pass.
                             block_skip = up.starts_with("*MODEL_SPACE") || up == "*PAPER_SPACE" || up.starts_with("*D");
+                            if r.int(70)?.unwrap_or(0) & 4 != 0 {
+                                if let Some(path) = r.str(1).filter(|p| !p.trim().is_empty()) {
+                                    d.xrefs.insert(name.to_ascii_uppercase(), path.to_string());
+                                }
+                            }
                             block = Some(BlockDef { name, base: r.point(10)?, entities: vec![] });
                             continue;
                         }
@@ -1644,11 +1649,15 @@ pub fn write_dxf(d: &Drawing) -> String {
         w.pair(8, "0");
         w.pair(100, "AcDbBlockBegin");
         w.pair(2, &b.name);
-        // 1 = anonymous (dimension graphics), 2 = has attribute definitions.
+        // 1 = anonymous (dimension graphics), 2 = has attribute definitions, 4 = xref
+        // (the path follows in group 1; the stored copy of the contents is still written).
+        let xref = d.xrefs.get(&b.name.to_ascii_uppercase());
         w.pair(
             70,
             if b.name.starts_with('*') {
                 1
+            } else if xref.is_some() {
+                4
             } else if b.attdefs().next().is_some() {
                 2
             } else {
@@ -1657,7 +1666,7 @@ pub fn write_dxf(d: &Drawing) -> String {
         );
         w.point(10, b.base);
         w.pair(3, &b.name);
-        w.pair(1, "");
+        w.pair(1, xref.map_or("", String::as_str));
         for e in &b.entities {
             let eh = w.handle();
             write_entity(&mut w, eh, *rec, layer_name(e.layer), e);

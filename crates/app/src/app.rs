@@ -194,6 +194,17 @@ impl LineWorkApp {
                 }
                 self.doc.path = Some(path.to_path_buf());
                 self.log(format!("Opened {}", path.display()));
+                // External references are read again from their files; that alone doesn't
+                // count as a change to this drawing.
+                if !self.doc.drawing().xrefs.is_empty() {
+                    let clean = !self.doc.is_dirty();
+                    for m in linework_core::xref::reload_all(&mut self.doc) {
+                        self.log(m);
+                    }
+                    if clean {
+                        self.doc.mark_saved();
+                    }
+                }
                 self.zoom_extents();
             }
             Err(e) => self.log(format!("Cannot open {}: {e}", path.display())),
