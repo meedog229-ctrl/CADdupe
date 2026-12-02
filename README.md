@@ -4,7 +4,11 @@ A clean-room, open-source 2D CAD application written in Rust. It is command-line
 
 Built only from public documentation (the DXF reference), open standards and textbook geometry. It contains no third-party CAD code, assets, fonts, hatch patterns or linetype files.
 
-![Phase 1 entities: polyline with tangent arc, 3-point arc, ellipses, spline, circle, point and justified text](docs/img/phase1-entities.png)
+![An office plan in model space: brick-hatched walls, partition, table, desk, door swing and dimensions](docs/img/office-model.png)
+
+| The same plan on an A3 layout, viewport at 4:1 | Plotted to PDF ([docs/examples/office.pdf](docs/examples/office.pdf)) |
+|---|---|
+| ![Layout](docs/img/office-layout.png) | ![PDF plot](docs/img/office-plot.png) |
 
 ## Status: Phase 5 (DWG and performance) complete
 
