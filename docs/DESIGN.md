@@ -338,6 +338,8 @@ There are two kinds of font, as in CAD programs:
   - Glyphs are filled using even-odd nesting: a contour inside an odd number of others is a hole of its parent. Each glyph is triangulated once (earcut) and cached.
   - Characters a stroke font lacks (accents, ½, CJK…) come from the fallback sans-serif.
 
+**Formatted MTEXT.** Contents are parsed into runs of uniform format. `{ }` groups push and pop the format; `\f` is a font family with `|b1|i1`, mapped to the usual file names (`arialbd.ttf`) or an installed file named after the family; `\F` is a font file; `\H` is a height, absolute or `x` relative; `\W` a width factor; `\Q` an oblique angle; `\L \O \K` underline, overline and strike-through. Words are wrapped across runs by measured width. Each line's height is its tallest run, and baselines are 5/3 of that height apart. Each run becomes a Text shape with an internal style registered for its font and slant. The rules become line shapes, so screen, plots, picking and leaders need no special cases.
+
 Text shapes store only a style name, so a process-wide registry maps style names to fonts. It is refreshed when a drawing is loaded and whenever `STYLE` changes a style. A style change also re-records every text-bearing object: their boxes, block contents and dimension graphics follow the new widths, and the edit adds nothing to undo.
 
 A line's geometry is each glyph's points mapped through `origin + dir·((x0 + x + y·tan oblique)·h·w) + up·(y·h)`, giving strokes and triangles in world coordinates. The screen caches it per object version, since it doesn't depend on zoom; text under 2 px tall is drawn as its box. Plots emit the strokes as paths and the outlines as even-odd fills.
@@ -392,7 +394,7 @@ GPU batching (wgpu) would only pay off well past 100k entities: tessellation is 
 ## Known limitations
 
 - Polylines have one constant width (no per-segment start/end widths); wide polylines are drawn as filled bands with mitered joins.
-- MTEXT uses its style's font throughout: fonts, colors, heights and underlines set by inline codes are ignored, though the codes are kept.
+- MTEXT inline colors (`\C`, `\c`), tracking (`\T`), paragraph indents/tabs (`\p`) and per-paragraph alignment (`\A`) are kept but not displayed; columns aren't supported.
 - Hatches are not associative (they don't follow boundary edits). Fit-point-only spline edges in imported hatches are interpolated by us and may differ slightly from the source program's curve.
 - Dimensions are not associative; ordinate dimensions and multileaders (MLEADER) aren't supported yet. Leaders are straight (no spline path) and always have an arrowhead. Imported dimensions are redrawn with our style rules, so their look may differ while the measurement is the same.
 - Layouts: viewports are views only (model space is edited on the Model tab); there are no per-viewport layer freezes, plot style tables or multi-page plots. DXF export includes the first layout's paper space only.

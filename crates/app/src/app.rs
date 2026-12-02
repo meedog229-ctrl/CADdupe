@@ -1743,23 +1743,33 @@ struct TessCache {
 
 /// One displayed line of text: the single-line shape, its box, and its glyphs in world
 /// coordinates (zoom-independent, so built once per edit).
-type TextLines = Vec<(Shape, TextFrame, std::cell::OnceCell<linework_core::font::TextGeometry>)>;
+/// Underlines, overlines and strike-throughs of formatted MTEXT come along as `rules`.
+#[derive(Default)]
+struct TextLines {
+    lines: Vec<(Shape, TextFrame, std::cell::OnceCell<linework_core::font::TextGeometry>)>,
+    rules: Vec<Vec<Vec2>>,
+}
 
 /// The single-line texts a text-like shape displays.
 fn text_lines(s: &Shape) -> TextLines {
-    let lines = match s {
+    let shapes = match s {
         Shape::Text { .. } => vec![s.clone()],
         Shape::MText { .. } => linework_core::mtext::layout(s),
         Shape::AttDef { .. } => s.attdef_display().into_iter().collect(),
         _ => vec![],
     };
-    lines
-        .into_iter()
-        .filter_map(|l| {
-            let f = l.text_frame()?;
-            Some((l, f, std::cell::OnceCell::new()))
-        })
-        .collect()
+    let mut out = TextLines::default();
+    for l in shapes {
+        match l {
+            Shape::Line { a, b } => out.rules.push(vec![a, b]),
+            _ => {
+                if let Some(f) = l.text_frame() {
+                    out.lines.push((l, f, std::cell::OnceCell::new()));
+                }
+            }
+        }
+    }
+    out
 }
 
 type Paths = Vec<Vec<Vec2>>;
@@ -1888,9 +1898,7 @@ fn draw_shape(painter: &egui::Painter, view: &View, rect: Rect, s: &Shape, strok
 /// Text is drawn from its font's glyphs (see `linework_core::font`): the same geometry the
 /// plotter writes and the same box picking and snapping use.
 fn draw_text(painter: &egui::Painter, view: &View, rect: Rect, s: &Shape, stroke: Stroke, selected: bool) {
-    for (line, frame, geom) in text_lines(s) {
-        draw_text_line(painter, view, rect, &line, &frame, &geom, stroke, selected);
-    }
+    draw_text_cached(painter, view, rect, &text_lines(s), stroke, selected);
 }
 
 /// Draw cached text lines; a selected MTEXT also shows its whole box.
@@ -1902,8 +1910,11 @@ fn draw_text_cached(
     stroke: Stroke,
     selected: bool,
 ) {
-    for (line, frame, geom) in lines {
+    for (line, frame, geom) in &lines.lines {
         draw_text_line(painter, view, rect, line, frame, geom, stroke, selected);
+    }
+    if !lines.rules.is_empty() {
+        draw_paths(painter, view, rect, &lines.rules, stroke, false);
     }
 }
 

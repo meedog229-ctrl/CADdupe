@@ -115,7 +115,10 @@ impl Emitter<'_> {
             Shape::Text { .. } => self.text(s, rgb, lw),
             Shape::MText { .. } => {
                 for line in crate::mtext::layout(s) {
-                    self.text(&line, rgb, lw);
+                    match line {
+                        Shape::Line { a, b } => self.path(vec![a, b], lw, rgb), // underline etc.
+                        _ => self.text(&line, rgb, lw),
+                    }
                 }
             }
             Shape::AttDef { .. } => {

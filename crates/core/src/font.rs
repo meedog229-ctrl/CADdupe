@@ -396,7 +396,13 @@ fn substitutes(file: &str) -> &'static [&'static str] {
         "arialn" => &["liberationsansnarrow-regular.ttf"],
         "times" => &["liberationserif-regular.ttf", "tinos-regular.ttf"],
         "timesbd" => &["liberationserif-bold.ttf", "tinos-bold.ttf"],
+        "timesi" => &["liberationserif-italic.ttf", "tinos-italic.ttf"],
+        "timesbi" => &["liberationserif-bolditalic.ttf", "tinos-bolditalic.ttf"],
         "cour" => &["liberationmono-regular.ttf", "cousine-regular.ttf"],
+        "courbd" => &["liberationmono-bold.ttf", "cousine-bold.ttf"],
+        "couri" => &["liberationmono-italic.ttf", "cousine-italic.ttf"],
+        "calibrib" => &["carlito-bold.ttf"],
+        "calibrii" => &["carlito-italic.ttf"],
         "calibri" => &["carlito-regular.ttf"],
         "cambria" => &["caladea-regular.ttf"],
         _ => &[],
@@ -459,6 +465,57 @@ pub fn resolve_font(spec: &str) -> Arc<Font> {
     stroke_font(hershey_for(stem))
 }
 
+/// A font file for a family name with bold/italic, as MTEXT's `\fArial|b1|i0;` names
+/// fonts: the usual Windows file names for common families, else any installed file named
+/// after the family (`dejavusans-bold.ttf`, `DejaVuSans-Bold.ttf` …), else `family.ttf`
+/// (which `resolve_font` substitutes as usual).
+pub fn family_font_spec(family: &str, bold: bool, italic: bool) -> String {
+    let fam = family.trim().to_ascii_lowercase();
+    let pick =
+        |r: &str, b: &str, i: &str, bi: &str| format!("{}.ttf", [r, b, i, bi][bold as usize + 2 * italic as usize]);
+    match fam.as_str() {
+        "arial" => return pick("arial", "arialbd", "ariali", "arialbi"),
+        "times new roman" | "times" => return pick("times", "timesbd", "timesi", "timesbi"),
+        "courier new" | "courier" => return pick("cour", "courbd", "couri", "courbi"),
+        "calibri" => return pick("calibri", "calibrib", "calibrii", "calibriz"),
+        _ => {}
+    }
+    let stem: String = fam.chars().filter(|c| !c.is_whitespace()).collect();
+    let style = ["regular", "bold", "italic", "bolditalic"][bold as usize + 2 * italic as usize];
+    let alt = ["book", "bold", "oblique", "boldoblique"][bold as usize + 2 * italic as usize];
+    let mut cands = vec![format!("{stem}-{style}"), format!("{stem}-{alt}")];
+    if !bold && !italic {
+        cands.insert(0, stem.clone());
+    }
+    for c in &cands {
+        for ext in ["ttf", "otf"] {
+            let f = format!("{c}.{ext}");
+            if font_files().contains_key(&f) {
+                return f;
+            }
+        }
+    }
+    format!("{stem}.ttf")
+}
+
+/// An internal style for a font + oblique combination (used for formatted MTEXT runs);
+/// registered on first use. Returns its name.
+pub fn ensure_style(font: &str, oblique: f64) -> String {
+    let name = format!("@{font}|{:.6}", oblique);
+    if !registry().read().unwrap().contains_key(&name.to_uppercase()) {
+        let s = TextStyle { oblique, ..TextStyle::new(&name, font) };
+        register_styles([&s]);
+    }
+    name
+}
+
+/// The font file behind a style name (used when MTEXT changes only bold/italic or slant).
+pub fn style_font_spec(style: &str) -> Option<String> {
+    SPECS.read().unwrap().get(&style.to_uppercase()).cloned()
+}
+
+static SPECS: std::sync::LazyLock<RwLock<HashMap<String, String>>> = std::sync::LazyLock::new(Default::default);
+
 // ------------------------------------------------------------------ registry
 
 struct StyleFont {
@@ -476,6 +533,7 @@ pub fn register_styles<'a>(styles: impl IntoIterator<Item = &'a TextStyle>) {
     let mut map = registry().write().unwrap();
     for s in styles {
         let key = s.name.to_uppercase();
+        SPECS.write().unwrap().insert(key.clone(), s.font.clone());
         let same =
             map.get(&key).is_some_and(|f| f.oblique == s.oblique && Arc::ptr_eq(&f.font, &resolve_font(&s.font)));
         if !same {
@@ -491,6 +549,11 @@ fn style_font(style: &str) -> Arc<StyleFont> {
     }
     drop(map);
     Arc::new(StyleFont { font: resolve_font(&TextStyle::default().font), oblique: 0.0 })
+}
+
+/// The oblique angle of a registered style (0 if unknown).
+pub fn style_oblique(style: &str) -> f64 {
+    style_font(style).oblique
 }
 
 /// The font behind a style name (for display in the UI).

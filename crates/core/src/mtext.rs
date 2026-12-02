@@ -130,40 +130,332 @@ pub fn attach_parts(attach: u8) -> (usize, usize) {
     (a / 3, a % 3)
 }
 
-/// Lay out an MText shape as single-line text shapes (one per displayed line).
+/// Character formatting in effect for a run of MTEXT.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Fmt {
+    /// Font file (`arial.ttf`, `simplex.shx` …).
+    pub font: String,
+    pub height: f64,
+    pub width: f64,
+    pub oblique: f64,
+    pub underline: bool,
+    pub overline: bool,
+    pub strike: bool,
+}
+
+/// A piece of text with one format.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Run {
+    pub text: String,
+    pub fmt: Fmt,
+}
+
+/// Parse MTEXT contents into paragraphs of formatted runs. Understood codes: `\P` paragraph,
+/// `\f` font family with `|b1|i1` bold/italic, `\F` font file, `\H` height (absolute or
+/// `x` relative), `\W` width factor, `\Q` oblique angle, `\L \l \O \o \K \k` underline,
+/// overline and strike, `\S` stacked fractions, `\~` non-breaking space, `\U+XXXX`, and `{ }`
+/// groups (formatting inside reverts at the closing brace). `\A \C \c \T \p` are accepted
+/// and ignored (alignment, color, tracking, paragraph settings).
+pub fn parse_runs(raw: &str, base: &Fmt) -> Vec<Vec<Run>> {
+    let mut paras: Vec<Vec<Run>> = vec![vec![]];
+    let mut stack: Vec<Fmt> = vec![];
+    let mut cur = base.clone();
+    let push = |paras: &mut Vec<Vec<Run>>, fmt: &Fmt, c: &str| {
+        let p = paras.last_mut().unwrap();
+        match p.last_mut() {
+            Some(r) if r.fmt == *fmt => r.text.push_str(c),
+            _ => p.push(Run { text: c.to_string(), fmt: fmt.clone() }),
+        }
+    };
+    let mut it = raw.chars().peekable();
+    while let Some(c) = it.next() {
+        match c {
+            '{' => stack.push(cur.clone()),
+            '}' => cur = stack.pop().unwrap_or_else(|| base.clone()),
+            '\\' => match it.next() {
+                Some('P') => paras.push(vec![]),
+                Some('~') => push(&mut paras, &cur, "\u{a0}"),
+                Some(c @ ('\\' | '{' | '}')) => push(&mut paras, &cur, &c.to_string()),
+                Some('S') => {
+                    let arg: String = it.by_ref().take_while(|&c| c != ';').collect();
+                    let frac = arg.replace(['^', '#'], "/").trim().to_string();
+                    let text = match vulgar_fraction(&frac) {
+                        Some(ch) => ch.to_string(),
+                        None => {
+                            let after_digit = paras
+                                .last()
+                                .and_then(|p| p.last())
+                                .is_some_and(|r| r.text.ends_with(|c: char| c.is_ascii_digit()));
+                            if after_digit {
+                                format!(" {frac}")
+                            } else {
+                                frac
+                            }
+                        }
+                    };
+                    push(&mut paras, &cur, &text);
+                }
+                Some(code @ ('f' | 'F' | 'H' | 'W' | 'Q' | 'A' | 'C' | 'c' | 'T' | 'p')) => {
+                    let arg: String = it.by_ref().take_while(|&c| c != ';').collect();
+                    apply_code(&mut cur, base, code, &arg);
+                }
+                Some('L') => cur.underline = true,
+                Some('l') => cur.underline = false,
+                Some('O') => cur.overline = true,
+                Some('o') => cur.overline = false,
+                Some('K') => cur.strike = true,
+                Some('k') => cur.strike = false,
+                Some('U') if it.peek() == Some(&'+') => {
+                    it.next();
+                    let hex: String = it.by_ref().take(4).collect();
+                    if let Some(ch) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                        push(&mut paras, &cur, &ch.to_string());
+                    }
+                }
+                Some(other) => push(&mut paras, &cur, &format!("\\{other}")),
+                None => {}
+            },
+            '\n' => paras.push(vec![]),
+            '\r' => {}
+            c => push(&mut paras, &cur, &c.to_string()),
+        }
+    }
+    for p in &mut paras {
+        for r in p.iter_mut() {
+            r.text = decode_percent_codes(&r.text);
+        }
+    }
+    paras
+}
+
+fn apply_code(cur: &mut Fmt, base: &Fmt, code: char, arg: &str) {
+    match code {
+        'f' => {
+            let mut parts = arg.split('|');
+            let family = parts.next().unwrap_or("").trim();
+            let (mut bold, mut italic) = (false, false);
+            for p in parts {
+                match p.trim() {
+                    "b1" => bold = true,
+                    "i1" => italic = true,
+                    _ => {}
+                }
+            }
+            if family.to_ascii_lowercase().ends_with(".shx") {
+                cur.font = family.to_string();
+            } else if !family.is_empty() {
+                cur.font = crate::font::family_font_spec(family, bold, italic);
+            }
+        }
+        'F' => {
+            let file = arg.split('|').next().unwrap_or("").trim();
+            if !file.is_empty() {
+                cur.font = if file.contains('.') { file.to_string() } else { format!("{file}.shx") };
+            }
+        }
+        'H' => {
+            let a = arg.trim();
+            if let Some(rel) = a.strip_suffix(['x', 'X']) {
+                if let Ok(k) = rel.trim().parse::<f64>() {
+                    if k > 0.0 {
+                        cur.height *= k;
+                    }
+                }
+            } else if let Ok(h) = a.parse::<f64>() {
+                if h > 0.0 {
+                    cur.height = h;
+                }
+            }
+        }
+        'W' => {
+            if let Ok(w) = arg.trim().trim_end_matches(['x', 'X']).parse::<f64>() {
+                if w > 0.0 {
+                    cur.width = w;
+                }
+            }
+        }
+        'Q' => {
+            if let Ok(q) = arg.trim().parse::<f64>() {
+                cur.oblique = q.clamp(-85.0, 85.0).to_radians();
+            }
+        }
+        _ => {}
+    }
+    let _ = base;
+}
+
+/// The style name (registered internally) that draws a run's font and slant.
+fn run_style(f: &Fmt, base_style: &str, base: &Fmt) -> String {
+    if f.font == base.font && f.oblique == base.oblique {
+        base_style.to_string()
+    } else {
+        crate::font::ensure_style(&f.font, f.oblique)
+    }
+}
+
+/// Lay out an MText shape as single-line text shapes: one per run of uniform formatting,
+/// plus lines for underline/overline/strike-through. Wrapping uses measured widths.
 pub fn layout(s: &Shape) -> Vec<Shape> {
     let Shape::MText { pos, height, width, rotation, attach, contents, style, line_spacing } = s else {
         return vec![];
     };
-    let measure = |s: &str| crate::font::text_width(s, style, *height, 1.0);
-    let lines: Vec<String> = plain_paragraphs(contents).iter().flat_map(|p| wrap_by(p, *width, measure)).collect();
-    let pitch = height * 5.0 / 3.0 * line_spacing.max(0.25);
-    let block_h = (lines.len() as f64 - 1.0) * pitch + height;
+    let st = crate::font::style_font_spec(style).unwrap_or_else(|| crate::font::TextStyle::default().font);
+    let oblique = crate::font::style_oblique(style);
+    let base = Fmt { font: st, height: *height, width: 1.0, oblique, underline: false, overline: false, strike: false };
+    let measure = |r: &Run| -> f64 {
+        crate::font::text_width(&r.text, &run_style(&r.fmt, style, &base), r.fmt.height, r.fmt.width)
+    };
+    // Wrap: split runs into words (keeping the spaces) and fill lines greedily.
+    let mut lines: Vec<Vec<Run>> = vec![];
+    for para in parse_runs(contents, &base) {
+        let mut tokens: Vec<Run> = vec![];
+        for r in para {
+            let mut word = String::new();
+            for c in r.text.chars() {
+                if c == ' ' {
+                    if !word.is_empty() {
+                        tokens.push(Run { text: std::mem::take(&mut word), fmt: r.fmt.clone() });
+                    }
+                    tokens.push(Run { text: " ".into(), fmt: r.fmt.clone() });
+                } else {
+                    word.push(c);
+                }
+            }
+            if !word.is_empty() {
+                tokens.push(Run { text: word, fmt: r.fmt.clone() });
+            }
+        }
+        let mut line: Vec<Run> = vec![];
+        let mut line_w = 0.0;
+        for t in tokens {
+            let w = measure(&t);
+            let is_space = t.text == " ";
+            if *width > 0.0 && !is_space && line_w + w > *width && line.iter().any(|r| r.text != " ") {
+                while line.last().is_some_and(|r| r.text == " ") {
+                    line.pop();
+                }
+                lines.push(std::mem::take(&mut line));
+                line_w = 0.0;
+            }
+            if is_space && line.is_empty() && !lines.is_empty() && *width > 0.0 {
+                continue; // no leading spaces on wrapped lines
+            }
+            // A word wider than the whole box is split between characters.
+            if *width > 0.0 && !is_space && w > *width {
+                let mut piece = String::new();
+                for c in t.text.chars() {
+                    let mut cand = piece.clone();
+                    cand.push(c);
+                    let cw = measure(&Run { text: cand.clone(), fmt: t.fmt.clone() });
+                    if !piece.is_empty() && line_w + cw > *width {
+                        line.push(Run { text: std::mem::take(&mut piece), fmt: t.fmt.clone() });
+                        lines.push(std::mem::take(&mut line));
+                        line_w = 0.0;
+                        piece.push(c);
+                    } else {
+                        piece = cand;
+                    }
+                }
+                let pw = measure(&Run { text: piece.clone(), fmt: t.fmt.clone() });
+                line.push(Run { text: piece, fmt: t.fmt.clone() });
+                line_w += pw;
+                continue;
+            }
+            line_w += w;
+            line.push(t);
+        }
+        lines.push(line);
+    }
+
+    // Vertical metrics: each line is as tall as its tallest run.
+    let line_h: Vec<f64> = lines
+        .iter()
+        .map(|l| l.iter().map(|r| r.fmt.height).fold(0.0, f64::max).max(if l.is_empty() { *height } else { 0.0 }))
+        .collect();
+    let spacing = line_spacing.max(0.25);
+    // Baseline of line i, measured down from the top of the block.
+    let mut baselines = vec![];
+    let mut y = 0.0;
+    for (i, h) in line_h.iter().enumerate() {
+        y += if i == 0 { *h } else { h * 5.0 / 3.0 * spacing };
+        baselines.push(y);
+    }
+    let block_h = baselines.last().copied().unwrap_or(*height);
     let (row, col) = attach_parts(*attach);
     let dir = Vec2::from_polar(1.0, *rotation);
     let up = dir.perp();
-    // First baseline relative to the attachment point.
-    let top_to_first = -height;
-    let first = match row {
-        0 => top_to_first,
-        1 => block_h / 2.0 + top_to_first,
-        _ => block_h + top_to_first,
+    let top = match row {
+        0 => 0.0,
+        1 => block_h / 2.0,
+        _ => block_h,
     };
     let halign = [HAlign::Left, HAlign::Center, HAlign::Right][col];
-    lines
-        .into_iter()
-        .enumerate()
-        .map(|(i, value)| Shape::Text {
-            pos: *pos + up * (first - i as f64 * pitch),
-            height: *height,
-            rotation: *rotation,
-            value,
-            style: style.clone(),
-            width_factor: 1.0,
-            halign,
-            valign: VAlign::Baseline,
-        })
-        .collect()
+    let mut out = vec![];
+    for (i, line) in lines.into_iter().enumerate() {
+        let base_pt = *pos + up * (top - baselines[i]);
+        // Single-format lines keep the column alignment (exact for TEXTEDIT and snaps).
+        if line.len() <= 1 {
+            let value = line.first().map(|r| r.text.clone()).unwrap_or_default();
+            let f = line.first().map(|r| r.fmt.clone()).unwrap_or_else(|| base.clone());
+            let t = Shape::Text {
+                pos: base_pt,
+                height: f.height,
+                rotation: *rotation,
+                value,
+                style: run_style(&f, style, &base),
+                width_factor: f.width,
+                halign,
+                valign: VAlign::Baseline,
+            };
+            decorate(&t, &f, &mut out);
+            out.push(t);
+            continue;
+        }
+        let widths: Vec<f64> = line.iter().map(&measure).collect();
+        let total: f64 = widths.iter().sum();
+        let mut x = match col {
+            0 => 0.0,
+            1 => -total / 2.0,
+            _ => -total,
+        };
+        for (r, w) in line.into_iter().zip(widths) {
+            let t = Shape::Text {
+                pos: base_pt + dir * x,
+                height: r.fmt.height,
+                rotation: *rotation,
+                value: r.text,
+                style: run_style(&r.fmt, style, &base),
+                width_factor: r.fmt.width,
+                halign: HAlign::Left,
+                valign: VAlign::Baseline,
+            };
+            decorate(&t, &r.fmt, &mut out);
+            out.push(t);
+            x += w;
+        }
+    }
+    out
+}
+
+/// Underline, overline and strike-through for a run, as lines.
+fn decorate(t: &Shape, f: &Fmt, out: &mut Vec<Shape>) {
+    let Some(fr) = t.text_frame() else { return };
+    if fr.width <= 0.0 {
+        return;
+    }
+    let mut rule = |k: f64| {
+        let a = fr.origin + fr.up * (k * fr.height);
+        out.push(Shape::Line { a, b: a + fr.dir * fr.width });
+    };
+    if f.underline {
+        rule(-0.25);
+    }
+    if f.overline {
+        rule(1.25);
+    }
+    if f.strike {
+        rule(0.5);
+    }
 }
 
 #[cfg(test)]
@@ -213,5 +505,65 @@ mod tests {
         }
         let Shape::Text { pos, halign, .. } = &layout(&br)[1] else { panic!() };
         assert!(pos.dist(v2(0., 0.)) < 1e-12 && *halign == HAlign::Right);
+    }
+
+    #[test]
+    fn formatted_runs() {
+        let base = Fmt {
+            font: "simplex.shx".into(),
+            height: 2.0,
+            width: 1.0,
+            oblique: 0.0,
+            underline: false,
+            overline: false,
+            strike: false,
+        };
+        let p = parse_runs(r"plain {\H1.5x;\LBIG} {\fArial|b1;bold \W0.5;narrow} %%d", &base);
+        assert_eq!(p.len(), 1);
+        let runs: Vec<(&str, f64, bool, f64)> =
+            p[0].iter().map(|r| (r.text.as_str(), r.fmt.height, r.fmt.underline, r.fmt.width)).collect();
+        assert_eq!(
+            runs,
+            vec![
+                ("plain ", 2.0, false, 1.0),
+                ("BIG", 3.0, true, 1.0),
+                (" ", 2.0, false, 1.0),
+                ("bold ", 2.0, false, 1.0),
+                ("narrow", 2.0, false, 0.5),
+                (" °", 2.0, false, 1.0)
+            ]
+        );
+        assert_eq!(p[0][3].fmt.font, "arialbd.ttf");
+        assert_eq!(p[0][2].fmt.font, "simplex.shx", "the group's font ends at its brace");
+    }
+
+    #[test]
+    fn formatted_layout_places_runs_and_rules() {
+        crate::font::register_styles([&crate::font::TextStyle::new("MT-SIMPLEX", "simplex.shx")]);
+        let m = Shape::MText {
+            pos: v2(0., 0.),
+            height: 2.0,
+            width: 0.0,
+            rotation: 0.0,
+            attach: 1,
+            contents: r"ab{\H2x;\Lcd}ef".into(),
+            style: "MT-Simplex".into(),
+            line_spacing: 1.0,
+        };
+        let out = layout(&m);
+        let texts: Vec<(String, f64, f64)> = out
+            .iter()
+            .filter_map(|s| match s {
+                Shape::Text { value, pos, height, .. } => Some((value.clone(), pos.x, *height)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts.iter().map(|t| t.0.as_str()).collect::<Vec<_>>(), vec!["ab", "cd", "ef"]);
+        // Runs follow each other; the line's baseline sits one (tallest) height below the top.
+        let w_ab = crate::font::text_width("ab", "MT-Simplex", 2.0, 1.0);
+        assert!((texts[1].1 - w_ab).abs() < 1e-9 && texts[1].2 == 4.0);
+        let Shape::Text { pos, .. } = &out.iter().find(|s| matches!(s, Shape::Text { .. })).unwrap() else { panic!() };
+        assert!((pos.y + 4.0).abs() < 1e-9, "{pos:?}");
+        assert_eq!(out.iter().filter(|s| matches!(s, Shape::Line { .. })).count(), 1, "underline under cd");
     }
 }
