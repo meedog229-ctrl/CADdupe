@@ -502,7 +502,7 @@ mod tests {
 
         let dir = std::env::temp_dir();
         let pdf = dir.join(format!("lwk-plot-{}.pdf", std::process::id()));
-        for t in ["plot", &pdf.display().to_string(), "y"] {
+        for t in ["plot", &pdf.display().to_string(), "m"] {
             p.submit_text(t, &mut doc, None);
         }
         assert!(std::fs::read(&pdf).unwrap().starts_with(b"%PDF"));
