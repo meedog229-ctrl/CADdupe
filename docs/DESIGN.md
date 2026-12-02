@@ -353,6 +353,13 @@ A line's geometry is each glyph's points mapped through `origin + dir·((x0 + x 
 
 **MATCHPROP.** Copies layer, color, linetype, linetype scale and lineweight from a source object to the selected objects. Between objects of the same kind it also copies the text style (text and MTEXT), the dimension style, and the hatch pattern, scale and angle.
 
+## Leaders (implemented)
+
+A leader is a dimension kind, `DimKind::Leader { points }`, with the note as the dimension's text (MTEXT codes allowed). It therefore shares the dimension machinery: the style supplies arrow size, text height and gap; graphics are cached and refreshed when the style changes; grips, MOVE and STRETCH work on its points.
+- The graphics are the path, a solid arrowhead at the first point, and a horizontal landing one arrow-length long (unless the last segment is already horizontal).
+- The note is laid out as MTEXT beside the landing, on the side the leader arrives from, with the middle of its first line level with the landing.
+- DXF writes it as AutoCAD stores it: a LEADER entity (vertices, style, "with text" flag) whose 340 handle points to a separate MTEXT. On reading, model-space LEADERs are joined to their MTEXT by that handle, so the note comes back as part of the leader. ezdxf's auditor reports 0 errors.
+
 ## Algorithms for the next phases
 
 GPU batching (wgpu) would only pay off well past 100k entities: tessellation is already cached per zoom level, and drawing is culled through the R-tree. Incremental `.lwk` saves would write only the entities changed since the last save (from the version stamps). With full saves at about 50 ms for 21k entities, they aren't needed yet.
@@ -387,7 +394,7 @@ GPU batching (wgpu) would only pay off well past 100k entities: tessellation is 
 - Polylines have one constant width (no per-segment start/end widths); wide polylines are drawn as filled bands with mitered joins.
 - MTEXT uses its style's font throughout: fonts, colors, heights and underlines set by inline codes are ignored, though the codes are kept.
 - Hatches are not associative (they don't follow boundary edits). Fit-point-only spline edges in imported hatches are interpolated by us and may differ slightly from the source program's curve.
-- Dimensions are not associative; ordinate dimensions and leaders aren't supported yet. Imported dimensions are redrawn with our style rules, so their look may differ while the measurement is the same.
+- Dimensions are not associative; ordinate dimensions and multileaders (MLEADER) aren't supported yet. Leaders are straight (no spline path) and always have an arrowhead. Imported dimensions are redrawn with our style rules, so their look may differ while the measurement is the same.
 - Layouts: viewports are views only (model space is edited on the Model tab); there are no per-viewport layer freezes, plot style tables or multi-page plots. DXF export includes the first layout's paper space only.
 - The searchable text layer in PDFs is limited to the Windows-1252 character set (the visible glyphs are not).
 - EXPLODE works one level at a time. Block definitions aren't part of undo (references are).

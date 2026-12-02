@@ -101,6 +101,7 @@ pub fn sample_drawing() -> Drawing {
         dim(DimKind::Angular { center: v2(0., 0.), a: v2(10., 0.), b: v2(5., 9.), arc: v2(12., 6.) }, None, "Standard"),
         dim(DimKind::Radius { center: v2(5., 5.), point: v2(7.5, 5.) }, None, "Standard"),
         dim(DimKind::Diameter { center: v2(5., 5.), point: v2(5., 7.5) }, Some("2 holes"), "Arch"),
+        dim(DimKind::Leader { points: vec![v2(30., 12.), v2(36., 20.)] }, Some(r"Weld here\Pboth sides"), "Standard"),
         Shape::Insert {
             block: "Tag".into(),
             pos: v2(50., 50.),

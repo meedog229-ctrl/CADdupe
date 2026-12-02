@@ -494,3 +494,81 @@ mod tests {
         assert_eq!(values(&doc)[..3], ["30".to_string(), "40".into(), "50".into()]);
     }
 }
+
+// ------------------------------------------------------------------- QLEADER
+
+/// QLEADER: pick the arrow point and further points (Enter ends), then type the annotation
+/// one line at a time (an empty line ends; no text gives a bare leader).
+pub struct LeaderCmd {
+    points: Vec<Vec2>,
+    lines: Vec<String>,
+    typing: bool,
+}
+
+impl LeaderCmd {
+    pub fn new() -> LeaderCmd {
+        LeaderCmd { points: vec![], lines: vec![], typing: false }
+    }
+
+    fn prompt(&self) -> Step {
+        Step::Next(if self.typing {
+            if self.lines.is_empty() {
+                Prompt::text("Enter first line of annotation text <none>")
+            } else {
+                Prompt::text("Enter next line of annotation text")
+            }
+        } else {
+            match self.points.last() {
+                None => Prompt::point("Specify first leader point (arrow)"),
+                Some(&p) => Prompt::point("Specify next point").base(p),
+            }
+        })
+    }
+
+    fn shape(&self, doc: &Document, extra: Option<Vec2>) -> Option<Shape> {
+        let mut points = self.points.clone();
+        points.extend(extra);
+        (points.len() >= 2).then(|| {
+            let text = (!self.lines.is_empty()).then(|| self.lines.join("\\P"));
+            dim_shape(doc, DimKind::Leader { points }, text)
+        })
+    }
+}
+
+impl Default for LeaderCmd {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Command for LeaderCmd {
+    fn start(&mut self, _cx: &mut Ctx) -> Step {
+        self.prompt()
+    }
+
+    fn input(&mut self, input: Input, cx: &mut Ctx) -> Step {
+        match (self.typing, input) {
+            (false, Input::Point(p)) => {
+                if self.points.last() != Some(&p) {
+                    self.points.push(p);
+                }
+            }
+            (false, Input::Enter) if self.points.len() >= 2 => self.typing = true,
+            (false, Input::Enter) => return Step::Done,
+            (true, Input::Text(t)) => self.lines.push(crate::draw_cmds::decode_percent_codes(t.trim_end())),
+            (true, _) => {
+                if let Some(s) = self.shape(cx.doc, None) {
+                    cx.doc.add_shape(s);
+                }
+                return Step::Done;
+            }
+            _ => cx.message("Invalid input."),
+        }
+        self.prompt()
+    }
+
+    fn preview(&self, cursor: Vec2, doc: &Document) -> Vec<Shape> {
+        let extra = (!self.typing).then_some(cursor);
+        self.shape(doc, extra).into_iter().collect()
+    }
+}

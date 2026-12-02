@@ -224,6 +224,10 @@ pub fn read_dxf(bytes: &[u8]) -> Result<(Drawing, DxfReport), DxfError> {
     let mut block: Option<BlockDef> = None;
     let mut block_skip = false;
     let mut pending_insert: Option<Entity> = None;
+    // Leaders and their annotation MTEXT are separate entities linked by handle (340);
+    // they are joined after reading. Source handle → our handle, for model-space MTEXT.
+    let mut mtext_by_src: HashMap<String, Handle> = HashMap::new();
+    let mut leader_notes: Vec<(Handle, String)> = vec![];
     let mut best_layout_tab = i64::MAX;
 
     for r in &records {
@@ -449,11 +453,30 @@ pub fn read_dxf(bytes: &[u8]) -> Result<(Drawing, DxfReport), DxfError> {
                     if r.kind == "INSERT" && r.int(66)? == Some(1) {
                         pending_insert = Some(e);
                     } else {
+                        let before = d.next_handle;
                         emit(&mut d, &mut rep, &mut block, sink, e);
+                        if d.next_handle != before {
+                            match (r.kind, r.str(5), r.str(340)) {
+                                ("MTEXT", Some(src), _) => {
+                                    mtext_by_src.insert(src.to_ascii_uppercase(), before);
+                                }
+                                ("LEADER", _, Some(note)) => leader_notes.push((before, note.to_ascii_uppercase())),
+                                _ => {}
+                            }
+                        }
                     }
                 }
             }
             _ => {}
+        }
+    }
+    for (lh, note) in leader_notes {
+        let Some(mh) = mtext_by_src.get(&note) else { continue };
+        let Some(Shape::MText { contents, .. }) = d.entities.get(mh).map(|e| e.shape.clone()) else { continue };
+        if let Some(Shape::Dimension { text, .. }) = d.entities.get_mut(&lh).map(|e| &mut e.shape) {
+            *text = Some(contents);
+            d.entities.remove(mh);
+            rep.entities_read -= 1;
         }
     }
     if let Some(h) = current_layer_name.and_then(|n| d.layer_by_name(&n)) {
@@ -667,6 +690,20 @@ fn read_entity(r: &Record, d: &mut Drawing, rep: &mut DxfReport) -> Result<Optio
                 kind,
                 text,
                 text_pos: if flags & 128 != 0 { Some(r.point(11)?) } else { None },
+                style: r.str(3).unwrap_or("Standard").to_string(),
+                cache: vec![],
+            }
+        }
+        "LEADER" => {
+            let points = r.points(10)?;
+            if points.len() < 2 {
+                rep.warnings.push("Skipped a LEADER with fewer than two vertices".into());
+                return Ok(None);
+            }
+            Shape::Dimension {
+                kind: crate::dim::DimKind::Leader { points },
+                text: None,
+                text_pos: None,
                 style: r.str(3).unwrap_or("Standard").to_string(),
                 cache: vec![],
             }
@@ -1049,6 +1086,8 @@ struct W {
     dim_blocks: HashMap<Handle, String>,
     /// Id of the viewport being written (2, 3, …; 1 is the sheet's overall viewport).
     vp_id: i32,
+    /// Dimension styles (leaders need theirs to place the annotation MTEXT).
+    dimstyles: BTreeMap<String, crate::dim::DimStyle>,
 }
 
 impl W {
@@ -1094,13 +1133,21 @@ impl W {
 
 pub fn write_dxf(d: &Drawing) -> String {
     // Fixed objects get handles above every drawing handle, so nothing can collide.
-    let mut w = W { out: String::new(), next: d.next_handle.max(0x100), dim_blocks: HashMap::new(), vp_id: 1 };
+    let mut w = W {
+        out: String::new(),
+        next: d.next_handle.max(0x100),
+        dim_blocks: HashMap::new(),
+        vp_id: 1,
+        dimstyles: d.dimstyles.clone(),
+    };
     // Each dimension's graphics go in an anonymous block "*Dn", as DXF consumers expect.
     let l0 = d.layer_zero();
     let dim_defs: Vec<BlockDef> = d
         .entities
         .iter()
         .filter_map(|(h, e)| match &e.shape {
+            // Leaders are LEADER entities, which have no graphics block.
+            Shape::Dimension { kind: crate::dim::DimKind::Leader { .. }, .. } => None,
             Shape::Dimension { cache, .. } => Some((h, cache)),
             _ => None,
         })
@@ -1580,6 +1627,31 @@ fn write_entity(w: &mut W, h: Handle, owner: Handle, layer: &str, e: &Entity) {
             w.pair(73, 1);
             w.real(44, *line_spacing);
         }
+        // A leader is a LEADER entity followed by its annotation MTEXT (linked by 340).
+        Shape::Dimension { kind: crate::dim::DimKind::Leader { points }, text, style, .. } => {
+            let ds = w.dimstyles.get(&style.to_ascii_uppercase()).cloned().unwrap_or_default();
+            let note = text.as_deref().filter(|t| !t.is_empty());
+            let mh = note.map(|_| w.handle());
+            w.pair(100, "AcDbLeader");
+            w.pair(3, style);
+            w.pair(71, 1); // arrowhead
+            w.pair(72, 0); // straight segments
+            w.pair(73, if note.is_some() { 0 } else { 3 }); // with text / no annotation
+            w.pair(74, 0);
+            w.pair(75, 0);
+            w.real(40, ds.text_height * ds.scale);
+            w.real(41, 0.0);
+            w.pair(76, points.len());
+            for p in points {
+                w.point(10, *p);
+            }
+            if let (Some(mh), Some(t)) = (mh, note) {
+                w.hex(340, mh);
+                if let Some((_, _, mtext)) = crate::dim::leader_note(points, t, &ds) {
+                    write_entity(w, mh, owner, layer, &Entity { shape: mtext, ..e.clone() });
+                }
+            }
+        }
         Shape::Dimension { kind, text, text_pos, style, cache } => {
             use crate::dim::DimKind;
             let mid = cache
@@ -1602,6 +1674,7 @@ fn write_entity(w: &mut W, h: Handle, owner: Handle, layer: &str, e: &Entity) {
                 DimKind::Angular { arc, .. } => (5, *arc),
                 DimKind::Radius { center, .. } => (4, *center),
                 DimKind::Diameter { center, point } => (3, *center * 2.0 - *point),
+                DimKind::Leader { .. } => unreachable!("leaders are written as LEADER above"),
             };
             w.pair(100, "AcDbDimension");
             w.pair(2, w.dim_blocks.get(&h).cloned().unwrap_or_default());
@@ -1642,6 +1715,7 @@ fn write_entity(w: &mut W, h: Handle, owner: Handle, layer: &str, e: &Entity) {
                     w.point(15, *point);
                     w.real(40, 0.0);
                 }
+                DimKind::Leader { .. } => {}
             }
         }
         Shape::Viewport { center, width, height, view_center, scale } => {

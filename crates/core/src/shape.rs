@@ -265,6 +265,7 @@ impl Shape {
             Shape::MText { .. } => "MTEXT",
             Shape::Insert { .. } => "INSERT",
             Shape::Hatch { .. } => "HATCH",
+            Shape::Dimension { kind: crate::dim::DimKind::Leader { .. }, .. } => "LEADER",
             Shape::Dimension { .. } => "DIMENSION",
             Shape::Viewport { .. } => "VIEWPORT",
             Shape::AttDef { .. } => "ATTDEF",
@@ -693,6 +694,9 @@ impl Shape {
                 fin(pos) && fin(scale) && scale.x != 0.0 && scale.y != 0.0 && rotation.is_finite()
             }
             Shape::AttDef { tag, text, .. } => !tag.is_empty() && !tag.contains(' ') && text.is_valid(),
+            Shape::Dimension { kind: crate::dim::DimKind::Leader { points }, .. } => {
+                points.iter().all(fin) && points.windows(2).any(|w| w[0] != w[1])
+            }
             Shape::Dimension { kind, .. } => kind.points().iter().all(fin) && kind.measure() > 0.0,
             Shape::Viewport { center, width, height, view_center, scale } => {
                 fin(center) && fin(view_center) && *width > 0.0 && *height > 0.0 && *scale > 0.0 && scale.is_finite()

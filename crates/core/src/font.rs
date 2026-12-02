@@ -116,6 +116,13 @@ impl Font {
         if c.is_whitespace() || c.is_control() {
             return self.own_glyph(' ').unwrap_or_else(|| Arc::new(Glyph { advance: 0.6, ..Default::default() }));
         }
+        // The diameter sign (%%c) is missing from most text fonts; CAD programs show the
+        // font's Ø there.
+        if matches!(c, '⌀' | '∅') {
+            if let Some(g) = self.own_glyph('Ø') {
+                return g;
+            }
+        }
         if let Some(fb) = fallback_outline() {
             if !std::ptr::eq(fb.as_ref(), self) {
                 if let Some(g) = fb.own_glyph(c) {
@@ -647,6 +654,8 @@ mod tests {
             .sum();
         let ring = crate::hatch::polygon_area(&o.contours[0]).abs() - crate::hatch::polygon_area(&o.contours[1]).abs();
         assert!((area - ring.abs()).abs() < 1e-6 * area.max(1.0), "{area} vs {ring}");
+        // The diameter sign falls back to the font's Ø rather than "?".
+        assert!(Arc::ptr_eq(&f.glyph('⌀'), &f.glyph('Ø')));
         // Arial's "W" is wider than its "i".
         assert!(f.glyph('W').advance > 2.0 * f.glyph('i').advance);
     }

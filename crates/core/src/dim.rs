@@ -83,6 +83,11 @@ pub enum DimKind {
         center: Vec2,
         point: Vec2,
     },
+    /// A leader: an arrow at `points[0]`, a path through the points, and the annotation
+    /// text (the dimension's text, MTEXT codes allowed) beside the last point.
+    Leader {
+        points: Vec<Vec2>,
+    },
 }
 
 impl DimKind {
@@ -91,6 +96,7 @@ impl DimKind {
             DimKind::Linear { a, b, line, .. } | DimKind::Aligned { a, b, line } => vec![*a, *b, *line],
             DimKind::Angular { center, a, b, arc } => vec![*center, *a, *b, *arc],
             DimKind::Radius { center, point } | DimKind::Diameter { center, point } => vec![*center, *point],
+            DimKind::Leader { points } => points.clone(),
         }
     }
 
@@ -99,6 +105,7 @@ impl DimKind {
             DimKind::Linear { a, b, line, .. } | DimKind::Aligned { a, b, line } => vec![a, b, line],
             DimKind::Angular { center, a, b, arc } => vec![center, a, b, arc],
             DimKind::Radius { center, point } | DimKind::Diameter { center, point } => vec![center, point],
+            DimKind::Leader { points } => points.iter_mut().collect(),
         }
     }
 
@@ -128,6 +135,7 @@ impl DimKind {
             DimKind::Angular { center, a, b, arc } => angular_sweep(*center, *a, *b, *arc).1,
             DimKind::Radius { center, point } => center.dist(*point),
             DimKind::Diameter { center, point } => 2.0 * center.dist(*point),
+            DimKind::Leader { .. } => 0.0,
         }
     }
 }
@@ -146,6 +154,9 @@ fn angular_sweep(c: Vec2, a: Vec2, b: Vec2, arc: Vec2) -> (f64, f64) {
 
 /// Measurement text with the style's precision, honoring an override (`<>` = the value).
 pub fn format_value(kind: &DimKind, style: &DimStyle, text: Option<&str>) -> String {
+    if let DimKind::Leader { .. } = kind {
+        return text.unwrap_or("").to_string(); // a leader's text is its annotation
+    }
     let v = kind.measure();
     let dec = style.decimals as usize;
     let mut s = match kind {
@@ -217,6 +228,19 @@ pub fn geometry(kind: &DimKind, style: &DimStyle, text_override: Option<&str>, t
     let label = format_value(kind, style, text_override);
     let mut out = vec![];
     match kind {
+        DimKind::Leader { points } => {
+            out.extend(points.windows(2).map(|w| Shape::Line { a: w[0], b: w[1] }));
+            if let [tip, next, ..] = points[..] {
+                out.extend(arrow(tip, next, asz));
+            }
+            if let Some(note) = leader_note(points, &label, style) {
+                let (hook_from, hook_to, mtext) = note;
+                if hook_from != hook_to {
+                    out.push(Shape::Line { a: hook_from, b: hook_to });
+                }
+                out.extend(crate::mtext::layout(&mtext));
+            }
+        }
         DimKind::Linear { .. } | DimKind::Aligned { .. } => {
             let (a, b, line, d) = match kind {
                 DimKind::Linear { a, b, line, angle } => (*a, *b, *line, Vec2::from_polar(1.0, *angle)),
@@ -302,6 +326,47 @@ pub fn geometry(kind: &DimKind, style: &DimStyle, text_override: Option<&str>, t
         }
     }
     out
+}
+
+/// A leader's landing ("hook") line and its annotation as MTEXT: the text sits beside the
+/// last point, on the side the leader arrives from, with the middle of its first line level
+/// with the landing. The landing is a horizontal stub one arrow long, drawn unless the last
+/// segment is already horizontal.
+pub fn leader_note(points: &[Vec2], text: &str, style: &DimStyle) -> Option<(Vec2, Vec2, Shape)> {
+    let k = style.scale.max(1e-9);
+    let (asz, th, gap) = (style.arrow * k, style.text_height * k, style.gap * k);
+    let last = *points.last()?;
+    let prev = points.get(points.len().wrapping_sub(2)).copied().unwrap_or(last - v2(1.0, 0.0));
+    let dir = if last.x >= prev.x { 1.0 } else { -1.0 };
+    let horizontal = (last.y - prev.y).abs() <= 1e-9 * (1.0 + last.x.abs());
+    let hook_to = if horizontal { last } else { last + v2(dir * asz, 0.0) };
+    if text.is_empty() {
+        return Some((
+            last,
+            hook_to,
+            Shape::MText {
+                pos: hook_to,
+                height: th,
+                width: 0.0,
+                rotation: 0.0,
+                attach: 1,
+                contents: String::new(),
+                style: "Standard".into(),
+                line_spacing: 1.0,
+            },
+        ));
+    }
+    let mtext = Shape::MText {
+        pos: hook_to + v2(dir * gap, th / 2.0),
+        height: th,
+        width: 0.0,
+        rotation: 0.0,
+        attach: if dir > 0.0 { 1 } else { 3 }, // top-left / top-right
+        contents: text.to_string(),
+        style: "Standard".into(),
+        line_spacing: 1.0,
+    };
+    Some((last, hook_to, mtext))
 }
 
 /// Every dimension angle stays in [0, 2π).

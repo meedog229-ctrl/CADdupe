@@ -638,6 +638,7 @@ impl LineWorkApp {
                     ("Angular", "DIMANGULAR"),
                     ("Radius", "DIMRADIUS"),
                     ("Diameter", "DIMDIAMETER"),
+                    ("Leader", "QLEADER"),
                     ("Dimension Style", "DIMSTYLE"),
                 ] {
                     if ui.button(label).clicked() {
@@ -759,6 +760,7 @@ impl LineWorkApp {
                 ("∠ Angular", "DIMANGULAR", "DIMANGULAR (DAN)"),
                 ("R Radius", "DIMRADIUS", "DIMRADIUS (DRA)"),
                 ("⌀ Diameter", "DIMDIAMETER", "DIMDIAMETER (DDI)"),
+                ("↖ Leader", "QLEADER", "QLEADER (LE): arrow, points, note"),
                 ("▨ Hatch", "HATCH", "HATCH (H)"),
                 ("⧈ Block", "BLOCK", "BLOCK (B)"),
                 ("⊕ Insert", "INSERT", "INSERT (I)"),
