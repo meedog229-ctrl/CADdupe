@@ -215,15 +215,46 @@ CHAMFER uses the two distances along the same directions. The Polyline option ap
 
 Clicking a grip moves every selected object that has a grip on that spot, so shared corners stay connected.
 
+## Phase 3 algorithms (implemented)
+
+**Generated geometry.** Block references and dimensions store only their definition (block name, insertion point, scale and rotation; or definition points and style). Their world-space geometry is generated and cached on the shape (`cache`, never saved). `Drawing::resolve` rebuilds it, and the Document calls that on every store, on load, and when a block or dimension style is redefined. Everything downstream (snaps, picking, crossing selection, bounding boxes, the R-tree, rendering, EXPLODE) uses the cached shapes like any others.
+
+**Block expansion.**
+- The reference transform is `T(pos) · R(rotation) · S(sx, sy) · T(−base)`. Nested references compose matrices; recursion stops on cycles and beyond 16 levels.
+- Under a non-uniform scale, a circle or ellipse becomes the ellipse spanned by the transformed conjugate semi-diameters u and v. Its principal axes come from rotating the parameter by `½·atan2(2u·v, |u|²−|v|²)`.
+- Arc parameter ranges are shifted to match, and reversed when the transform mirrors.
+- Bulged polylines are split into lines and elliptical arcs; splines just transform their control points.
+- Similarity transforms of references follow `M·R(θ)·S`: a rotation adds to θ; a mirror R(2α)·diag(1,−1) gives rotation 2α−θ and a negated Y scale.
+
+**Hatch boundary detection.**
+1. Flatten every visible curve, relative to its own size.
+2. Split all segments at their mutual intersections (grid-bucketed), and merge endpoints into nodes.
+3. Prune dangling edges (overshoots).
+4. Sort each node's edges by angle, then trace faces: from half-edge u→v, continue with the edge just clockwise of v→u. Bounded faces come out counter-clockwise.
+5. The boundary is the smallest bounded face containing the pick.
+6. Islands are the clockwise outer contours of other connected pieces that lie inside it.
+
+Fill and pattern use the even-odd rule, so nested islands alternate.
+
+**Hatch patterns.** A family is the lines `base + k·offset` in direction `angle`, with a dash pattern starting at each line's base point. That is the DXF representation, so imported patterns render exactly.
+- Clipping: intersect each line with all loop edges, sort the hits, and take inside spans in pairs. The dash walk starts from the period boundary before the span.
+- Solid fills: triangulated with earcut, each hole paired with its enclosing loop by nesting depth.
+
+**Dimensions.**
+- Linear: extension-line feet are projections onto the dimension line through the location point.
+- Angular: the arc point picks the side (the CCW sweep a→b if the point lies in it, otherwise b→a).
+- Text is kept readable by flipping baselines that point into the left half-plane.
+- Arrowheads are small solid hatches, so they render, plot and export like any fill.
+- On DXF import, dimensions are rebuilt from their definition points with our style; the `*D` blocks are ignored. For the two-line angular type, the arc location is moved into the wedge the lines define, because the stored line directions decide that angle.
+
+**MTEXT.** Contents keep their raw inline codes for round trips. Display parses them to paragraphs:
+- `\P` breaks a paragraph; argument codes ending in `;` are dropped; stacks `\S a^b;` become `a/b` or a single-character fraction.
+- Paragraphs word-wrap to the box width in the monospace text model.
+- Each displayed line becomes a TEXT shape, so rendering and picking are shared with TEXT.
+
+**Linetypes.** Patterns are applied along the flattened, cached path in world units × LTSCALE × object scale. A pattern whose repeat is under 4 px on screen is drawn continuous.
+
 ## Algorithms for the next phases
-
-**HATCH boundary detection.**
-1. Split nearby curves at their mutual intersections into a planar half-edge graph.
-2. Trace the faces of that graph.
-3. Pick the smallest face containing the pick point; faces nested inside it are islands.
-4. Fill with pattern lines clipped by an even-odd scanline.
-
-**Tangent snap.** The tangent points from the base point P to a circle are where the circle with diameter P–center meets the target circle (`circle_circle`, already implemented).
 
 ## Roadmap
 
@@ -239,7 +270,7 @@ Clicking a grip moves every selected object that has a grip on that spot, so sha
    - Grips and a properties palette.
    - `Affine2` transforms in the kernel.
    - Deferred: STRETCH (crossing-window vertex move), a properties palette, MATCHPROP, FILLET/CHAMFER on arcs and curves, EXTEND in edge mode, OFFSET self-intersection cleanup for polylines, and grip modes other than stretch.
-3. **Phase 3 — Annotation and organization:**
+3. **Phase 3 — Annotation and organization (done):**
    - MTEXT (TrueType via rustybuzz), HATCH, dimensions with DIMSTYLE, blocks and attributes.
    - Linetype patterns and lineweight display.
    - DXF writer upgraded to R2000+ (handles, BLOCK_RECORD, OBJECTS).
@@ -253,7 +284,10 @@ Clicking a grip moves every selected object that has a grip on that spot, so sha
 
 - Linetype patterns aren't modelled yet; the names are kept. Lineweights are stored and exported but drawn at 1 px.
 - Polyline widths are stored and exported but not drawn.
-- MTEXT, INSERT/blocks, dimensions and hatches are skipped on import, with a count (Phase 3).
+- MTEXT is displayed as plain text in one monospace face: fonts, colors, heights and underlines set by inline codes are ignored, though the codes are kept.
+- Hatches are not associative (they don't follow boundary edits). Fit-point-only spline edges in imported hatches are interpolated by us and may differ slightly from the source program's curve.
+- Dimensions are not associative; ordinate dimensions and leaders aren't supported yet. Imported dimensions are redrawn with our style rules, so their look may differ while the measurement is the same.
+- EXPLODE works one level at a time. Block definitions aren't part of undo (references are).
 - Binary DXF isn't supported.
 - Text uses one built-in monospace font for every style; real font files come with MTEXT in Phase 3.
 - Typed angles for ELLIPSE arcs are measured from the X axis, not from the major axis.

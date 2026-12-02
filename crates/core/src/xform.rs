@@ -145,6 +145,22 @@ impl Shape {
                         .collect(),
                 }
             }
+            Shape::Dimension { kind, text, text_pos, style, cache } => {
+                let mut kind = kind.clone();
+                if let crate::dim::DimKind::Linear { angle, .. } = &mut kind {
+                    *angle = normalize_angle(m.apply_vec(Vec2::from_polar(1.0, *angle)).angle());
+                }
+                for p in kind.points_mut() {
+                    *p = m.apply(*p);
+                }
+                Shape::Dimension {
+                    kind,
+                    text: text.clone(),
+                    text_pos: text_pos.map(|p| m.apply(p)),
+                    style: style.clone(),
+                    cache: cache.iter().map(|s| s.transformed(m)).collect(),
+                }
+            }
             Shape::Hatch { loops, solid, pattern, angle, scale, lines } => Shape::Hatch {
                 loops: loops
                     .iter()
@@ -259,6 +275,11 @@ impl Shape {
             Shape::Text { pos, .. } | Shape::MText { pos, .. } | Shape::Insert { pos, .. } => vec![*pos],
             Shape::AttDef { text, .. } => text.grips(),
             Shape::Hatch { .. } => vec![self.bbox().center()],
+            Shape::Dimension { kind, text_pos, .. } => {
+                let mut g = kind.points();
+                g.extend(*text_pos);
+                g
+            }
         }
     }
 
@@ -354,6 +375,17 @@ impl Shape {
                 }
             }
             Shape::Point { .. } => Shape::Point { p },
+            Shape::Dimension { kind, text, text_pos, style, .. } => {
+                let mut kind = kind.clone();
+                let mut tp = *text_pos;
+                let n = kind.points().len();
+                if i < n {
+                    *kind.points_mut()[i] = p;
+                } else {
+                    tp = Some(p);
+                }
+                Shape::Dimension { kind, text: text.clone(), text_pos: tp, style: style.clone(), cache: vec![] }
+            }
             Shape::Text { .. }
             | Shape::MText { .. }
             | Shape::Insert { .. }

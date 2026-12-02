@@ -134,6 +134,19 @@ pub enum Shape {
         #[serde(default)]
         lines: Vec<crate::hatch::PatLine>,
     },
+    /// A dimension: definition points plus generated graphics in `cache` (never saved).
+    Dimension {
+        kind: crate::dim::DimKind,
+        /// Text override; `<>` stands for the measured value.
+        #[serde(default)]
+        text: Option<String>,
+        /// User-placed text position.
+        #[serde(default)]
+        text_pos: Option<Vec2>,
+        style: String,
+        #[serde(skip)]
+        cache: Vec<Shape>,
+    },
     /// Attribute definition (inside blocks). `text` is a `Text` whose value is the default.
     AttDef {
         tag: String,
@@ -240,6 +253,7 @@ impl Shape {
             Shape::MText { .. } => "MTEXT",
             Shape::Insert { .. } => "INSERT",
             Shape::Hatch { .. } => "HATCH",
+            Shape::Dimension { .. } => "DIMENSION",
             Shape::AttDef { .. } => "ATTDEF",
         }
     }
@@ -248,6 +262,7 @@ impl Shape {
     pub fn prims(&self) -> Vec<Prim<'_>> {
         match self {
             Shape::Insert { cache, .. } => cache.iter().flat_map(|e| e.shape.prims()).collect(),
+            Shape::Dimension { cache, .. } => cache.iter().flat_map(|s| s.prims()).collect(),
             Shape::AttDef { .. } => vec![],
             Shape::Hatch { loops, .. } => loops
                 .iter()
@@ -306,6 +321,7 @@ impl Shape {
             Shape::Insert { cache, attribs, .. } => {
                 Box::new(cache.iter().map(|e| &e.shape).chain(attribs.iter().filter(|a| !a.invisible).map(|a| &a.text)))
             }
+            Shape::Dimension { cache, .. } => Box::new(cache.iter()),
             _ => Box::new(std::iter::empty()),
         }
     }
@@ -379,6 +395,11 @@ impl Shape {
             Shape::Insert { pos, .. } => {
                 self.children().map(Shape::bbox).reduce(Aabb::union).unwrap_or(Aabb::from_points(*pos, *pos))
             }
+            Shape::Dimension { kind, .. } => {
+                let p = kind.points();
+                let b = p.iter().fold(Aabb::from_points(p[0], p[0]), |b, q| b.union(Aabb::from_points(*q, *q)));
+                self.children().map(Shape::bbox).fold(b, Aabb::union)
+            }
             Shape::AttDef { .. } => {
                 self.attdef_display().map_or(Aabb::from_points(v2(0., 0.), v2(0., 0.)), |t| t.bbox())
             }
@@ -407,6 +428,7 @@ impl Shape {
     pub fn distance_to(&self, p: Vec2) -> f64 {
         match self {
             Shape::Insert { pos, .. } => self.children().map(|c| c.distance_to(p)).fold(pos.dist(p), f64::min),
+            Shape::Dimension { .. } => self.children().map(|c| c.distance_to(p)).fold(f64::MAX, f64::min),
             Shape::AttDef { .. } => self.attdef_display().map_or(f64::MAX, |t| t.distance_to(p)),
             // Clicking anywhere inside a hatch picks it.
             Shape::Hatch { .. } if crate::hatch::inside(&self.hatch_polygons(), p) => 0.0,
@@ -433,6 +455,7 @@ impl Shape {
         }
         match self {
             Shape::Insert { pos, .. } => r.contains_point(*pos) || self.children().any(|c| c.touches_rect(r)),
+            Shape::Dimension { .. } => self.children().any(|c| c.touches_rect(r)),
             Shape::AttDef { .. } => self.attdef_display().is_some_and(|t| t.touches_rect(r)),
             Shape::Hatch { .. } if crate::hatch::inside(&self.hatch_polygons(), r.center()) => true,
             Shape::Point { p } => r.contains_point(*p),
@@ -469,6 +492,13 @@ impl Shape {
                 }
             }
             Shape::AttDef { text, .. } => text.snap_points(out),
+            Shape::Dimension { kind, .. } => {
+                // Definition points snap as nodes; the graphics add their own points.
+                out.extend(kind.points().into_iter().map(|p| (Node, p)));
+                for c in self.children() {
+                    c.snap_points(out);
+                }
+            }
             Shape::Polyline { vertices, .. } => {
                 out.extend(vertices.iter().map(|v| (Endpoint, v.p)));
                 for pr in self.prims() {
@@ -515,7 +545,7 @@ impl Shape {
     pub fn flatten(&self, tol: f64) -> Vec<Vec<Vec2>> {
         match self {
             Shape::Point { .. } | Shape::Text { .. } | Shape::MText { .. } | Shape::AttDef { .. } => vec![],
-            Shape::Insert { .. } => self.children().flat_map(|c| c.flatten(tol)).collect(),
+            Shape::Insert { .. } | Shape::Dimension { .. } => self.children().flat_map(|c| c.flatten(tol)).collect(),
             // The boundary (renderers draw the fill/pattern instead).
             Shape::Hatch { loops, .. } => crate::hatch::loop_polygons(loops, tol)
                 .into_iter()
@@ -578,6 +608,7 @@ impl Shape {
                 fin(pos) && fin(scale) && scale.x != 0.0 && scale.y != 0.0 && rotation.is_finite()
             }
             Shape::AttDef { tag, text, .. } => !tag.is_empty() && !tag.contains(' ') && text.is_valid(),
+            Shape::Dimension { kind, .. } => kind.points().iter().all(fin) && kind.measure() > 0.0,
             Shape::Hatch { loops, scale, .. } => {
                 !loops.is_empty() && loops.iter().all(|l| l.len() >= 2 && l.iter().all(|v| fin(&v.p))) && *scale > 0.0
             }

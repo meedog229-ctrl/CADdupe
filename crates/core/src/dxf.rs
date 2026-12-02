@@ -18,12 +18,12 @@
 use crate::block::{Attrib, BlockDef};
 use crate::curve::normalize_angle;
 use crate::draw_cmds::decode_percent_codes;
-use crate::geom::{v2, Vec2};
+use crate::geom::{line_line, v2, LineLine, Vec2};
 use crate::model::{
     Color, Drawing, Entity, HAlign, Handle, Layer, Linetype, PolyVertex, Shape, VAlign, LW_BYLAYER, LW_DEFAULT,
 };
 use crate::nurbs::{self, Nurbs};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::f64::consts::{PI, TAU};
 use std::fmt::Write as _;
 
@@ -238,6 +238,7 @@ pub fn read_dxf(bytes: &[u8]) -> Result<(Drawing, DxfReport), DxfError> {
                             (9, _) => var = p.value,
                             (1, "$ACADVER") => rep.version = Some(p.value.to_string()),
                             (8, "$CLAYER") => current_layer_name = Some(p.value.to_string()),
+                            (2, "$DIMSTYLE") => d.current_dimstyle = p.value.to_string(),
                             (40, "$LTSCALE") => d.ltscale = parse_f64(p)?,
                             (62, "$CECOLOR") => d.cecolor = Color::from_dxf(parse_f64(p)? as i16),
                             (6, "$CELTYPE") => {
@@ -258,6 +259,23 @@ pub fn read_dxf(bytes: &[u8]) -> Result<(Drawing, DxfReport), DxfError> {
         }
         match section {
             "TABLES" if r.kind == "LAYER" => read_layer(r, &mut d)?,
+            "TABLES" if r.kind == "DIMSTYLE" => {
+                if let Some(name) = r.str(2).filter(|n| !n.is_empty()) {
+                    let def = crate::dim::DimStyle::default();
+                    let ds = crate::dim::DimStyle {
+                        name: name.to_string(),
+                        scale: r.f64(40)?.filter(|v| *v > 0.0).unwrap_or(def.scale),
+                        arrow: r.f64(41)?.unwrap_or(def.arrow),
+                        ext_offset: r.f64(42)?.unwrap_or(def.ext_offset),
+                        ext_extend: r.f64(44)?.unwrap_or(def.ext_extend),
+                        text_height: r.f64(140)?.unwrap_or(def.text_height),
+                        center_mark: r.f64(141)?.unwrap_or(def.center_mark),
+                        gap: r.f64(147)?.unwrap_or(def.gap),
+                        decimals: r.int(271)?.map_or(def.decimals, |v| v.clamp(0, 8) as u8),
+                    };
+                    d.dimstyles.insert(name.to_ascii_uppercase(), ds);
+                }
+            }
             "TABLES" if r.kind == "LTYPE" => {
                 let name = r.str(2).unwrap_or("");
                 if !name.is_empty() && !["BYLAYER", "BYBLOCK"].contains(&name.to_ascii_uppercase().as_str()) {
@@ -491,7 +509,7 @@ fn read_entity(r: &Record, d: &mut Drawing, rep: &mut DxfReport) -> Result<Optio
     let nxy = v2(r.f64(210)?.unwrap_or(0.0), r.f64(220)?.unwrap_or(0.0));
     let tilted = nxy.len() > 1e-9 || nz.abs() < 1e-9;
     let mirrored = nz < 0.0;
-    let ocs_types = ["CIRCLE", "ARC", "LWPOLYLINE", "TEXT", "MTEXT", "INSERT", "ATTDEF"];
+    let ocs_types = ["CIRCLE", "ARC", "LWPOLYLINE", "TEXT", "MTEXT", "INSERT", "ATTDEF", "SOLID", "TRACE"];
     if tilted && ocs_types.contains(&r.kind) {
         rep.warnings.push(format!("Skipped a {} that is not parallel to the XY plane", r.kind));
         return Ok(None);
@@ -563,6 +581,73 @@ fn read_entity(r: &Record, d: &mut Drawing, rep: &mut DxfReport) -> Result<Optio
                 return Ok(None);
             }
             Shape::Ellipse { center: r.point(10)?, major: r.point(11)?, ratio: r.f64(40)?.unwrap_or(1.0), start, end }
+        }
+        "DIMENSION" => {
+            use crate::dim::DimKind;
+            let flags = r.int(70)?.unwrap_or(0);
+            let kind = match flags & 7 {
+                0 => DimKind::Linear {
+                    a: r.point(13)?,
+                    b: r.point(14)?,
+                    line: r.point(10)?,
+                    angle: r.f64(50)?.unwrap_or(0.0).to_radians(),
+                },
+                1 => DimKind::Aligned { a: r.point(13)?, b: r.point(14)?, line: r.point(10)? },
+                5 => DimKind::Angular { center: r.point(15)?, a: r.point(13)?, b: r.point(14)?, arc: r.point(10)? },
+                2 => {
+                    // Two-line angular: vertex where the lines meet; rays to their far points.
+                    let (p1, p2, p3, p4) = (r.point(13)?, r.point(14)?, r.point(15)?, r.point(10)?);
+                    let LineLine::Point { t, .. } = line_line(p1, p2, p3, p4) else {
+                        rep.warnings.push("Skipped an angular dimension with parallel lines".into());
+                        return Ok(None);
+                    };
+                    let x = p1.lerp(p2, t);
+                    let far = |a: Vec2, b: Vec2| if a.dist(x) > b.dist(x) { a } else { b };
+                    let (a, b) = (far(p1, p2), far(p3, p4));
+                    // The angle measured is the one between the lines' directions (< 180°); the
+                    // arc location only sets the radius. Keep it inside that wedge.
+                    let loc = r.point(16)?;
+                    let (aa, ab) = ((a - x).angle(), (b - x).angle());
+                    let sw = crate::curve::sweep_between(aa, ab);
+                    let (start, sweep) = if sw <= PI { (aa, sw) } else { (ab, TAU - sw) };
+                    let arc = x + Vec2::from_polar(loc.dist(x).max(1e-9), start + sweep / 2.0);
+                    DimKind::Angular { center: x, a, b, arc }
+                }
+                4 => DimKind::Radius { center: r.point(10)?, point: r.point(15)? },
+                3 => {
+                    let (p, q) = (r.point(15)?, r.point(10)?);
+                    DimKind::Diameter { center: p.mid(q), point: p }
+                }
+                _ => {
+                    rep.skip("ordinate dimension");
+                    return Ok(None);
+                }
+            };
+            let text = r.str(1).map(decode_text).filter(|t| !t.is_empty() && t != "<>");
+            Shape::Dimension {
+                kind,
+                text,
+                text_pos: if flags & 128 != 0 { Some(r.point(11)?) } else { None },
+                style: r.str(3).unwrap_or("Standard").to_string(),
+                cache: vec![],
+            }
+        }
+        "SOLID" | "TRACE" => {
+            // Corners are stored in "bow-tie" order 1, 2, 4, 3; a triangle repeats the last.
+            let (p1, p2, p3, p4) = (m(r.point(10)?), m(r.point(11)?), m(r.point(12)?), m(r.point(13)?));
+            let mut ring = vec![p1, p2, p4, p3];
+            ring.dedup();
+            if ring.len() > 1 && ring[0] == *ring.last().unwrap() {
+                ring.pop();
+            }
+            Shape::Hatch {
+                loops: vec![ring.into_iter().map(|p| PolyVertex { p, bulge: 0.0 }).collect()],
+                solid: true,
+                pattern: "SOLID".into(),
+                angle: 0.0,
+                scale: 1.0,
+                lines: vec![],
+            }
         }
         "HATCH" => match read_hatch(r)? {
             Some(h) => h,
@@ -906,6 +991,8 @@ fn real(v: f64) -> String {
 struct W {
     out: String,
     next: Handle,
+    /// Anonymous block holding each dimension's graphics, by entity handle.
+    dim_blocks: HashMap<Handle, String>,
 }
 
 impl W {
@@ -951,7 +1038,25 @@ impl W {
 
 pub fn write_dxf(d: &Drawing) -> String {
     // Fixed objects get handles above every drawing handle, so nothing can collide.
-    let mut w = W { out: String::new(), next: d.next_handle.max(0x100) };
+    let mut w = W { out: String::new(), next: d.next_handle.max(0x100), dim_blocks: HashMap::new() };
+    // Each dimension's graphics go in an anonymous block "*Dn", as DXF consumers expect.
+    let l0 = d.layer_zero();
+    let dim_defs: Vec<BlockDef> = d
+        .entities
+        .iter()
+        .filter_map(|(h, e)| match &e.shape {
+            Shape::Dimension { cache, .. } => Some((h, cache)),
+            _ => None,
+        })
+        .enumerate()
+        .map(|(i, (h, cache))| {
+            let name = format!("*D{}", i + 1);
+            w.dim_blocks.insert(*h, name.clone());
+            let entities =
+                cache.iter().map(|s| Entity { color: Color::ByBlock, ..Entity::new(l0, s.clone()) }).collect();
+            BlockDef { name, base: Vec2::ZERO, entities }
+        })
+        .collect();
     let layer_name = |h| d.layers.get(&h).map_or("0", |l: &Layer| l.name.as_str());
     let ext = d.extents();
 
@@ -1009,6 +1114,8 @@ pub fn write_dxf(d: &Drawing) -> String {
         w.pair(9, "$EXTMAX");
         w.point(10, ext.max);
     }
+    w.pair(9, "$DIMSTYLE");
+    w.pair(2, &d.current_dimstyle);
     w.pair(9, "$CLAYER");
     w.pair(8, layer_name(d.current_layer));
     w.pair(9, "$LTSCALE");
@@ -1110,21 +1217,31 @@ pub fn write_dxf(d: &Drawing) -> String {
     w.pair(70, 0);
     w.pair(0, "ENDTAB");
 
-    let t = w.table("DIMSTYLE", 1);
+    let t = w.table("DIMSTYLE", d.dimstyles.len());
     w.pair(100, "AcDbDimStyleTable");
-    let h = w.handle();
-    w.record("DIMSTYLE", h, t, "AcDbDimStyleTableRecord");
-    w.pair(2, "Standard");
-    w.pair(70, 0);
+    for ds in d.dimstyles.values() {
+        let h = w.handle();
+        w.record("DIMSTYLE", h, t, "AcDbDimStyleTableRecord");
+        w.pair(2, &ds.name);
+        w.pair(70, 0);
+        w.real(40, ds.scale);
+        w.real(41, ds.arrow);
+        w.real(42, ds.ext_offset);
+        w.real(44, ds.ext_extend);
+        w.real(140, ds.text_height);
+        w.real(141, ds.center_mark);
+        w.real(147, ds.gap);
+        w.pair(271, ds.decimals);
+    }
     w.pair(0, "ENDTAB");
 
-    let t = w.table("BLOCK_RECORD", 2 + d.blocks.len());
+    let t = w.table("BLOCK_RECORD", 2 + d.blocks.len() + dim_defs.len());
     for (h, name) in [(ms_record, "*Model_Space"), (ps_record, "*Paper_Space")] {
         w.record("BLOCK_RECORD", h, t, "AcDbBlockTableRecord");
         w.pair(2, name);
     }
     let mut block_records = vec![];
-    for b in d.blocks.values() {
+    for b in d.blocks.values().chain(dim_defs.iter()) {
         let h = w.handle();
         w.record("BLOCK_RECORD", h, t, "AcDbBlockTableRecord");
         w.pair(2, &b.name);
@@ -1172,7 +1289,17 @@ pub fn write_dxf(d: &Drawing) -> String {
         w.pair(8, "0");
         w.pair(100, "AcDbBlockBegin");
         w.pair(2, &b.name);
-        w.pair(70, if b.attdefs().next().is_some() { 2 } else { 0 });
+        // 1 = anonymous (dimension graphics), 2 = has attribute definitions.
+        w.pair(
+            70,
+            if b.name.starts_with('*') {
+                1
+            } else if b.attdefs().next().is_some() {
+                2
+            } else {
+                0
+            },
+        );
         w.point(10, b.base);
         w.pair(3, &b.name);
         w.pair(1, "");
@@ -1373,6 +1500,70 @@ fn write_entity(w: &mut W, h: Handle, owner: Handle, layer: &str, e: &Entity) {
             w.pair(73, 1);
             w.real(44, *line_spacing);
         }
+        Shape::Dimension { kind, text, text_pos, style, cache } => {
+            use crate::dim::DimKind;
+            let mid = cache
+                .iter()
+                .rev()
+                .find_map(|s| match s {
+                    Shape::Text { pos, .. } => Some(*pos),
+                    _ => None,
+                })
+                .unwrap_or(Vec2::ZERO);
+            let (ty, def) = match kind {
+                DimKind::Linear { b, line, angle, .. } => {
+                    let d = Vec2::from_polar(1.0, *angle);
+                    (0, *line + d * (*b - *line).dot(d))
+                }
+                DimKind::Aligned { a, b, line } => {
+                    let n = (*b - *a).normalized().unwrap_or(v2(1.0, 0.0)).perp();
+                    (1, *b + n * (*line - *a).dot(n))
+                }
+                DimKind::Angular { arc, .. } => (5, *arc),
+                DimKind::Radius { center, .. } => (4, *center),
+                DimKind::Diameter { center, point } => (3, *center * 2.0 - *point),
+            };
+            w.pair(100, "AcDbDimension");
+            w.pair(2, w.dim_blocks.get(&h).cloned().unwrap_or_default());
+            w.point(10, def);
+            w.point(11, text_pos.unwrap_or(mid));
+            w.pair(70, ty | 32 | if text_pos.is_some() { 128 } else { 0 });
+            if let Some(t) = text {
+                w.pair(1, encode_text(t));
+            }
+            w.pair(3, style);
+            w.real(42, kind.measure());
+            match kind {
+                DimKind::Linear { a, b, angle, .. } => {
+                    w.pair(100, "AcDbAlignedDimension");
+                    w.point(13, *a);
+                    w.point(14, *b);
+                    w.real(50, angle.to_degrees());
+                    w.pair(100, "AcDbRotatedDimension");
+                }
+                DimKind::Aligned { a, b, .. } => {
+                    w.pair(100, "AcDbAlignedDimension");
+                    w.point(13, *a);
+                    w.point(14, *b);
+                }
+                DimKind::Angular { center, a, b, .. } => {
+                    w.pair(100, "AcDb3PointAngularDimension");
+                    w.point(13, *a);
+                    w.point(14, *b);
+                    w.point(15, *center);
+                }
+                DimKind::Radius { point, .. } => {
+                    w.pair(100, "AcDbRadialDimension");
+                    w.point(15, *point);
+                    w.real(40, 0.0);
+                }
+                DimKind::Diameter { point, .. } => {
+                    w.pair(100, "AcDbDiametricDimension");
+                    w.point(15, *point);
+                    w.real(40, 0.0);
+                }
+            }
+        }
         Shape::Hatch { loops, solid, pattern, angle, scale, lines } => {
             w.pair(100, "AcDbHatch");
             w.point(10, Vec2::ZERO);
@@ -1506,6 +1697,7 @@ mod tests {
         assert_eq!(back.layers[&back.current_layer].name, d.layers[&d.current_layer].name);
         assert_eq!(back.linetypes, d.linetypes);
         assert_eq!(back.blocks, d.blocks);
+        assert_eq!(back.dimstyles, d.dimstyles);
         assert_eq!(back.ltscale, d.ltscale);
         // $HANDSEED is above every handle in the file.
         let seed = text.split("$HANDSEED\n  5\n").nth(1).unwrap().lines().next().unwrap();
@@ -1534,6 +1726,11 @@ mod tests {
             if let Shape::Hatch { .. } = &e.shape {
                 let a: f64 = e.shape.hatch_polygons().iter().map(|p| crate::hatch::polygon_area(p).abs()).sum();
                 println!("  hatch area {a:.3}");
+            }
+            if let Shape::Dimension { kind, .. } = &e.shape {
+                let v = kind.measure();
+                let v = if matches!(kind, crate::dim::DimKind::Angular { .. }) { v.to_degrees() } else { v };
+                println!("  measure {v:.4}");
             }
         }
     }
@@ -1597,6 +1794,16 @@ mod tests {
         assert_eq!(*pos, v2(3., 4.));
         assert_eq!((*halign, *valign), (HAlign::Center, VAlign::Middle));
         assert_eq!(encode_text("45° été"), "45%%d \\U+00E9t\\U+00E9");
+    }
+
+    #[test]
+    fn solid_becomes_filled_hatch() {
+        let text = "0\nSECTION\n2\nENTITIES\n0\nSOLID\n10\n0\n20\n0\n11\n4\n21\n0\n12\n0\n22\n3\n13\n4\n23\n3\n0\nENDSEC\n0\nEOF\n";
+        let (d, _) = read_dxf(text.as_bytes()).unwrap();
+        let Shape::Hatch { loops, solid, .. } = &d.entities.values().next().unwrap().shape else { panic!() };
+        assert!(*solid);
+        let pts: Vec<Vec2> = loops[0].iter().map(|v| v.p).collect();
+        assert_eq!(pts, vec![v2(0., 0.), v2(4., 0.), v2(4., 3.), v2(0., 3.)], "bow-tie order untangled");
     }
 
     #[test]

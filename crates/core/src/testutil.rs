@@ -74,7 +74,30 @@ pub fn sample_drawing() -> Drawing {
         valign: VAlign::Top,
     };
 
+    doc.drawing_mut_for_tests().dimstyles.insert(
+        "ARCH".into(),
+        crate::dim::DimStyle { name: "Arch".into(), scale: 2.0, decimals: 0, arrow: 3.0, ..Default::default() },
+    );
+    let dim = |kind, text: Option<&str>, style: &str| Shape::Dimension {
+        kind,
+        text: text.map(str::to_string),
+        text_pos: None,
+        style: style.into(),
+        cache: vec![],
+    };
+    use crate::dim::DimKind;
+
     let shapes = vec![
+        dim(DimKind::Linear { a: v2(0., 0.), b: v2(30., 12.), line: v2(5., -8.), angle: 0.0 }, None, "Standard"),
+        dim(
+            DimKind::Linear { a: v2(0., 0.), b: v2(30., 12.), line: v2(40., 0.), angle: std::f64::consts::FRAC_PI_2 },
+            Some("<> max"),
+            "Arch",
+        ),
+        dim(DimKind::Aligned { a: v2(0., 0.), b: v2(30., 12.), line: v2(-3., 8.) }, None, "Standard"),
+        dim(DimKind::Angular { center: v2(0., 0.), a: v2(10., 0.), b: v2(5., 9.), arc: v2(12., 6.) }, None, "Standard"),
+        dim(DimKind::Radius { center: v2(5., 5.), point: v2(7.5, 5.) }, None, "Standard"),
+        dim(DimKind::Diameter { center: v2(5., 5.), point: v2(5., 7.5) }, Some("2 holes"), "Arch"),
         Shape::Insert {
             block: "Tag".into(),
             pos: v2(50., 50.),
@@ -255,6 +278,7 @@ fn translate(s: &mut Shape, d: crate::geom::Vec2) {
         }
         Shape::Point { p } => *p += d,
         Shape::Text { pos, .. } | Shape::MText { pos, .. } | Shape::Insert { pos, .. } => *pos += d,
+        Shape::Dimension { kind, .. } => kind.points_mut().into_iter().for_each(|p| *p += d),
         Shape::Hatch { loops, lines, .. } => {
             loops.iter_mut().flatten().for_each(|v| v.p += d);
             lines.iter_mut().for_each(|l| l.base += d);

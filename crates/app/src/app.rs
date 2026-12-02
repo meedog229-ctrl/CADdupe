@@ -436,6 +436,20 @@ impl LineWorkApp {
                     }
                 }
             });
+            ui.menu_button("Dimension", |ui| {
+                for (label, cmd) in [
+                    ("Linear", "DIMLINEAR"),
+                    ("Aligned", "DIMALIGNED"),
+                    ("Angular", "DIMANGULAR"),
+                    ("Radius", "DIMRADIUS"),
+                    ("Diameter", "DIMDIAMETER"),
+                    ("Dimension Style", "DIMSTYLE"),
+                ] {
+                    if ui.button(label).clicked() {
+                        self.command(cmd);
+                    }
+                }
+            });
             ui.menu_button("Insert", |ui| {
                 for (label, cmd) in [
                     ("Block…", "INSERT"),
@@ -514,11 +528,24 @@ impl LineWorkApp {
                 ("⇥ Extend", "EXTEND", "EXTEND (EX)"),
                 ("◜ Fillet", "FILLET", "FILLET (F)"),
                 ("◺ Chamfer", "CHAMFER", "CHAMFER (CHA)"),
+                ("✸ Explode", "EXPLODE", "EXPLODE (X)"),
+                ("✖ Erase", "ERASE", "ERASE (E)"),
+            ] {
+                if ui.button(label).on_hover_text(tip).clicked() {
+                    self.command(cmd);
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            for (label, cmd, tip) in [
+                ("↔ Linear", "DIMLINEAR", "DIMLINEAR (DLI)"),
+                ("⤡ Aligned", "DIMALIGNED", "DIMALIGNED (DAL)"),
+                ("∠ Angular", "DIMANGULAR", "DIMANGULAR (DAN)"),
+                ("R Radius", "DIMRADIUS", "DIMRADIUS (DRA)"),
+                ("⌀ Diameter", "DIMDIAMETER", "DIMDIAMETER (DDI)"),
                 ("▨ Hatch", "HATCH", "HATCH (H)"),
                 ("⧈ Block", "BLOCK", "BLOCK (B)"),
                 ("⊕ Insert", "INSERT", "INSERT (I)"),
-                ("✸ Explode", "EXPLODE", "EXPLODE (X)"),
-                ("✖ Erase", "ERASE", "ERASE (E)"),
             ] {
                 if ui.button(label).on_hover_text(tip).clicked() {
                     self.command(cmd);
@@ -921,6 +948,22 @@ impl LineWorkApp {
                     for path in e.shape.flatten(self.view.px(0.3)) {
                         let pts: Vec<Pos2> = path.iter().map(|p| self.view.to_screen(*p, rect)).collect();
                         painter.extend(EShape::dashed_line(&pts, Stroke::new(1.5, color), 6.0, 4.0));
+                    }
+                }
+            } else if let Shape::Dimension { cache, .. } = &e.shape {
+                let version = self.doc.version_of(h);
+                for (i, child) in cache.iter().enumerate() {
+                    match child {
+                        Shape::Hatch { .. } => {
+                            let tris =
+                                self.tess.get_with((h, i as u32 + 1), version, || triangulate(&child.hatch_polygons()));
+                            painter.add(mesh_of(tris, &self.view, rect, color));
+                        }
+                        Shape::Text { .. } => draw_shape(painter, &self.view, rect, child, stroke, false),
+                        _ => {
+                            let paths = self.tess.get((h, i as u32 + 1), version, child, &(vec![], 1.0), &self.view);
+                            draw_paths(painter, &self.view, rect, paths, stroke, selected);
+                        }
                     }
                 }
             } else if let Shape::Insert { cache, attribs, .. } = &e.shape {
@@ -1480,6 +1523,15 @@ fn draw_shape(painter: &egui::Painter, view: &View, rect: Rect, s: &Shape, strok
             }
         }
         Shape::Text { .. } => draw_text(painter, view, rect, s, stroke, dashed),
+        // Previews of block references and dimensions: draw what they contain.
+        Shape::Insert { .. } | Shape::Dimension { .. } => {
+            for c in s.children() {
+                draw_shape(painter, view, rect, c, stroke, dashed);
+            }
+        }
+        Shape::Hatch { solid: true, .. } => {
+            painter.add(mesh_of(&triangulate(&s.hatch_polygons()), view, rect, stroke.color));
+        }
         Shape::AttDef { .. } => {
             if let Some(t) = s.attdef_display() {
                 draw_text(painter, view, rect, &t, stroke, dashed);
@@ -1809,7 +1861,7 @@ fn triangulate(polys: &[Vec<Vec2>]) -> Vec<Vec<Vec2>> {
         .map(|(i, p)| polys.iter().enumerate().filter(|(j, q)| *j != i && !p.is_empty() && inside(p[0], q)).count())
         .collect();
     let mut out = vec![];
-    for (i, outer) in polys.iter().enumerate().filter(|(i, _)| depth[*i] % 2 == 0) {
+    for (i, outer) in polys.iter().enumerate().filter(|(i, _)| depth[*i].is_multiple_of(2)) {
         // Holes: loops one level deeper that sit inside this outer loop.
         let holes: Vec<&Vec<Vec2>> = polys
             .iter()

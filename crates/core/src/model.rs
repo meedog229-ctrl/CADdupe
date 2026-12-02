@@ -119,6 +119,10 @@ pub struct Drawing {
     pub linetypes: BTreeMap<String, Linetype>,
     /// Block definitions by upper-case name.
     pub blocks: BTreeMap<String, crate::block::BlockDef>,
+    /// Dimension styles by upper-case name (always contains "STANDARD").
+    pub dimstyles: BTreeMap<String, crate::dim::DimStyle>,
+    /// DIMSTYLE: the style new dimensions use.
+    pub current_dimstyle: String,
     /// LTSCALE: global linetype scale.
     pub ltscale: f64,
     /// Properties given to new objects (CECOLOR, CELTYPE, CELWEIGHT).
@@ -145,6 +149,8 @@ impl Drawing {
             current_layer: 0x10,
             linetypes: crate::linetype::builtin().into_iter().map(|l| (l.name.to_ascii_uppercase(), l)).collect(),
             blocks: BTreeMap::new(),
+            dimstyles: BTreeMap::from([("STANDARD".to_string(), crate::dim::DimStyle::default())]),
+            current_dimstyle: "Standard".into(),
             ltscale: 1.0,
             cecolor: Color::ByLayer,
             celtype: None,

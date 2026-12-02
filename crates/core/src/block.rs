@@ -161,6 +161,22 @@ impl Shape {
                 }
                 vec![t]
             }
+            Shape::Dimension { kind, text, text_pos, style, cache } => {
+                let mut kind = kind.clone();
+                if let crate::dim::DimKind::Linear { angle, .. } = &mut kind {
+                    *angle = m.apply_vec(Vec2::from_polar(1.0, *angle)).angle();
+                }
+                for p in kind.points_mut() {
+                    *p = m.apply(*p);
+                }
+                vec![Shape::Dimension {
+                    kind,
+                    text: text.clone(),
+                    text_pos: text_pos.map(|p| m.apply(p)),
+                    style: style.clone(),
+                    cache: cache.iter().flat_map(|s| s.transformed_affine(m)).collect(),
+                }]
+            }
             Shape::Hatch { loops, solid, pattern, angle, scale, lines } => {
                 // Bulges can't survive a non-uniform scale: flatten the loops first.
                 let polys = self.hatch_polygons();
@@ -254,8 +270,17 @@ impl Drawing {
         out
     }
 
-    /// Rebuild cached geometry of an Insert (no-op for other shapes).
+    pub fn dimstyle(&self, name: &str) -> crate::dim::DimStyle {
+        self.dimstyles.get(&name.to_ascii_uppercase()).cloned().unwrap_or_default()
+    }
+
+    /// Rebuild cached geometry of block references and dimensions (no-op for other shapes).
     pub fn resolve(&self, shape: &mut Shape) {
+        if let Shape::Dimension { kind, text, text_pos, style, cache } = shape {
+            kind.canonicalize();
+            *cache = crate::dim::geometry(kind, &self.dimstyle(style), text.as_deref(), *text_pos);
+            return;
+        }
         if let Shape::Insert { block, pos, scale, rotation, cache, .. } = shape {
             let base = self.blocks.get(&block.to_ascii_uppercase()).map_or(Vec2::ZERO, |b| b.base);
             let m = insert_matrix(base, *pos, *scale, *rotation);
@@ -276,6 +301,9 @@ impl Drawing {
     /// entities placed in the drawing (nested references stay references) plus attribute
     /// values as plain text. `None` if the shape isn't a block reference.
     pub fn explode(&self, e: &Entity) -> Option<Vec<Entity>> {
+        if let Shape::Dimension { cache, .. } = &e.shape {
+            return Some(cache.iter().map(|s| Entity { shape: s.clone(), ..e.clone() }).collect());
+        }
         let Shape::Insert { block, pos, scale, rotation, attribs, .. } = &e.shape else { return None };
         let def = self.blocks.get(&block.to_ascii_uppercase())?;
         let m = insert_matrix(def.base, *pos, *scale, *rotation);

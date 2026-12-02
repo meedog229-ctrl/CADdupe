@@ -89,6 +89,9 @@ pub fn save(d: &Drawing, settings: &DraftSettings, path: &Path) -> Result<(), St
             for b in d.blocks.values() {
                 ts.execute(params!["block", b.name, json(b)?])?;
             }
+            for ds in d.dimstyles.values() {
+                ts.execute(params!["dimstyle", ds.name, json(ds)?])?;
+            }
 
             let mut ls = tx.prepare("INSERT INTO layers VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)")?;
             for (h, l) in &d.layers {
@@ -202,6 +205,11 @@ pub fn load(path: &Path) -> Result<(Drawing, Option<DraftSettings>), StoreError>
     }
     if ver >= 2 {
         for (kind, data) in read_tables(&db)? {
+            if kind == "dimstyle" {
+                let ds: crate::dim::DimStyle =
+                    serde_json::from_str(&data).map_err(|e| StoreError::Corrupt(e.to_string()))?;
+                d.dimstyles.insert(ds.name.to_ascii_uppercase(), ds);
+            }
             if kind == "block" {
                 let b: crate::block::BlockDef =
                     serde_json::from_str(&data).map_err(|e| StoreError::Corrupt(e.to_string()))?;
@@ -236,6 +244,7 @@ struct Header {
     cecolor: Option<Color>,
     celtype: Option<String>,
     celweight: Option<i16>,
+    dimstyle: Option<String>,
 }
 
 impl Header {
@@ -245,6 +254,7 @@ impl Header {
             cecolor: Some(d.cecolor),
             celtype: d.celtype.clone(),
             celweight: Some(d.celweight),
+            dimstyle: Some(d.current_dimstyle.clone()),
         }
     }
     fn apply(self, d: &mut Drawing) {
@@ -252,6 +262,9 @@ impl Header {
         d.cecolor = self.cecolor.unwrap_or(Color::ByLayer);
         d.celtype = self.celtype;
         d.celweight = self.celweight.unwrap_or(crate::model::LW_BYLAYER);
+        if let Some(s) = self.dimstyle {
+            d.current_dimstyle = s;
+        }
     }
 }
 
@@ -321,6 +334,7 @@ mod tests {
         let (mut back, _) = load(&path).unwrap();
         back.resolve_all();
         assert_eq!(back.blocks, all.blocks);
+        assert_eq!(back.dimstyles, all.dimstyles);
         assert_eq!(back.entities, all.entities);
         assert_eq!(back.layers, all.layers);
         assert_eq!(back.linetypes, all.linetypes);

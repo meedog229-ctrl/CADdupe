@@ -6,13 +6,16 @@ Built only from public documentation (the DXF reference), open standards and tex
 
 ![Phase 1 entities: polyline with tangent arc, 3-point arc, ellipses, spline, circle, point and justified text](docs/img/phase1-entities.png)
 
-## Status: Phase 2 (editing) complete
+## Status: Phase 3 (annotation and organization) complete
 
 | Area | What works |
 |---|---|
 | Canvas | Wheel zoom about the cursor, middle-drag pan, middle double-click = zoom extents, adaptive grid with colored axes. Tessellation is cached per entity and zoom level. |
 | Draw | `LINE`, `CIRCLE` (radius, Diameter, 2P, 3P), `ARC` (3-point, Start-Center-End/Angle, Center-Start-End/Angle, Start-End-Center/Angle/Radius), `PLINE` (lines and tangent arcs, Close, Undo), `ELLIPSE` (axis or Center; elliptical Arc), `SPLINE` (through fit points, or by control vertices via Method; Close), `POINT`, `TEXT` (13 justifications, multi-line, `%%d %%p %%c`) |
 | Modify | `MOVE`, `COPY` (multiple), `ROTATE` and `SCALE` (Copy, Reference), `MIRROR` (keep or erase the source; text stays readable), `ARRAY` (Rectangular, Polar), `OFFSET` (distance or Through; lines, arcs, circles, polylines with arcs, and ellipses/splines as fitted splines), `TRIM` and `EXTEND` (quick mode or chosen edges; work on every curve type; Undo inside the command), `FILLET` and `CHAMFER` (two lines, or every corner of a Polyline), `ERASE` |
+| Annotation | `MTEXT` (wrapping paragraph text, 9 attachment points; inline format codes understood), `TEXTEDIT`/double-click editing, `HATCH` (pick internal points with automatic island detection, or select closed objects; solid or pattern; Pattern/sCale/Angle), dimensions `DIMLINEAR` (automatic horizontal/vertical or rotated), `DIMALIGNED`, `DIMANGULAR` (two lines, arc, circle or three points), `DIMRADIUS`, `DIMDIAMETER`, dimension styles (`DIMSTYLE`, `DIMSCALE`, `DIMASZ`, `DIMTXT`, `DIMDEC`…; changing a style updates its dimensions) |
+| Blocks | `BLOCK` (selection becomes a reference; redefining updates all references), `INSERT` with preview and attribute prompts, `ATTDEF`, `EXPLODE`, attribute editing; nested blocks; non-uniform scale (circles become ellipses exactly); snapping and picking inside block references |
+| Linetypes and properties | Built-in linetypes (own definitions) and DXF-loaded patterns, per-object linetype and scale, `LTSCALE`, lineweight display (LWT), Properties palette (Ctrl+1) for layer, color, linetype, lineweight and scale of the selection or of new objects |
 | Grips | Selected objects show grips (ends, midpoints, centers, quadrants, vertices, axis ends, fit/control points). Click a grip to stretch it; objects sharing that point move together. |
 | Other commands | `ZOOM` (Extents/Window), `U`/`UNDO`/`REDO`, `LAYER`, `CLAYER`, `SNAP`, `POLARANG`, `OSNAP`, `NEW`/`OPEN`/`SAVE`/`SAVEAS`/`DXFOUT`, `HELP` |
 | Input | `x,y` · `@dx,dy` · `d<angle` · `@d<angle` · direct distance (a bare number goes along the cursor/polar direction) · keywords by prefix or capital letters · one-shot snap overrides (`END`, `MID`, `TAN`…) · Enter/Space repeats the last command · ↑/↓ recall |
@@ -20,13 +23,17 @@ Built only from public documentation (the DXF reference), open standards and tex
 | Drafting aids | Ortho (F8), polar tracking with a chosen increment (F10), grid snap (F9), grid display (F7), and a Drafting Settings dialog. Settings are saved with the drawing. |
 | Selection | Pick, window (drag left→right), crossing (drag right→left), Shift to remove, Esc to clear, Del to erase, rollover highlight. At Select objects prompts: `ALL`, `L` (last), `P` (previous). Commands accept a pre-made selection (pickfirst). |
 | Layers | Color, linetype name, lineweight, on/off, freeze, lock, plot; rename/new/delete; all undoable |
-| Files | Native `.lwk` (SQLite, atomic save, bit-exact). DXF import: ASCII R12 to current, UTF-8 or Windows-1252, mirrored-OCS entities converted. DXF export: R2000 with handles, tables and lineweights; ezdxf's auditor reports 0 errors. |
+| Files | Native `.lwk` (SQLite, atomic save, bit-exact; v1 files still open). DXF import: ASCII R12 to current, UTF-8 or Windows-1252, mirrored-OCS entities converted; blocks, attributes, hatches (all boundary edge types), dimensions, MTEXT, SOLID. DXF export: R2000 with handles, tables, blocks, anonymous dimension blocks and lineweights; ezdxf's auditor reports 0 errors. |
 
 | Tangent snap (typed `TAN` override) | Polar tracking at 45° |
 |---|---|
 | ![Tangent snap](docs/img/tangent-snap.png) | ![Polar tracking](docs/img/polar-tracking.png) |
 | **Grip stretch of a shared corner** | **TRIM, FILLET Polyline and OFFSET** |
 | ![Grip stretch](docs/img/grip-stretch.png) | ![Trim, fillet, offset](docs/img/trim-fillet-offset.png) |
+| **Dimensions** | **HATCH: pick point with island, two patterns** |
+| ![Dimensions](docs/img/dimensions.png) | ![Hatch](docs/img/hatch.png) |
+| **Block references, non-uniform scale and attributes** | **Linetypes and the Properties palette** |
+| ![Blocks](docs/img/blocks.png) | ![Linetypes](docs/img/linetypes-properties.png) |
 
 ## Build and run
 
@@ -73,6 +80,14 @@ crates/core   linework-core: no GUI dependencies, fully unit-tested
   xform.rs      similarity transforms (move/rotate/scale/mirror) and grip editing
   edit.rs       path parameters, TRIM, EXTEND, OFFSET, FILLET, CHAMFER geometry
   modify_cmds.rs  MOVE … CHAMFER commands and the grip-stretch command
+  linetype.rs   linetype patterns and dashing
+  mtext.rs      MTEXT format codes, wrapping, layout
+  block.rs      block definitions, references, expansion, general affine transforms
+  block_cmds.rs BLOCK, INSERT, ATTDEF, EXPLODE
+  hatch.rs      hatch patterns, clipping, boundary detection
+  hatch_cmd.rs  HATCH
+  dim.rs        dimension kinds, styles and generated graphics
+  dim_cmds.rs   DIM* commands and style variables
   dxf.rs        DXF reader (R12–current) and R2000 writer
   store.rs      native SQLite format
 crates/app    linework: eframe/egui shell (view, canvas, tessellation cache, panels)

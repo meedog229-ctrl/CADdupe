@@ -10,6 +10,8 @@ pub mod command;
 pub mod commands;
 pub mod coords;
 pub mod curve;
+pub mod dim;
+pub mod dim_cmds;
 pub mod document;
 pub mod draw_cmds;
 pub mod dxf;

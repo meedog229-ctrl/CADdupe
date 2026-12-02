@@ -1,0 +1,496 @@
+//! Dimension commands and dimension-style variables.
+
+use crate::command::{Command, Ctx, Input, Prompt, Step};
+use crate::commands::fmt_len;
+use crate::dim::{DimKind, DimStyle};
+use crate::document::Document;
+use crate::geom::{line_line, LineLine, Vec2};
+use crate::model::{Handle, Shape};
+use std::f64::consts::FRAC_PI_2;
+
+fn dim_shape(doc: &Document, kind: DimKind, text: Option<String>) -> Shape {
+    let mut s =
+        Shape::Dimension { kind, text, text_pos: None, style: doc.drawing().current_dimstyle.clone(), cache: vec![] };
+    doc.drawing().resolve(&mut s);
+    s
+}
+
+/// Horizontal or vertical, from where the dimension line is placed relative to the points.
+fn auto_angle(a: Vec2, b: Vec2, p: Vec2) -> f64 {
+    let in_x = p.x >= a.x.min(b.x) && p.x <= a.x.max(b.x);
+    let in_y = p.y >= a.y.min(b.y) && p.y <= a.y.max(b.y);
+    match (in_x, in_y) {
+        (true, false) => 0.0,
+        (false, true) => FRAC_PI_2,
+        _ if (b.x - a.x).abs() >= (b.y - a.y).abs() => 0.0,
+        _ => FRAC_PI_2,
+    }
+}
+
+/// End points of a picked object, for "select object" dimensioning.
+fn object_ends(s: &Shape) -> Option<(Vec2, Vec2)> {
+    match s {
+        Shape::Line { a, b } => Some((*a, *b)),
+        Shape::Arc { .. } => {
+            let p = s.prims()[0];
+            Some((p.start_point(), p.end_point()))
+        }
+        Shape::Circle { center, radius } => {
+            Some((*center - Vec2 { x: *radius, y: 0.0 }, *center + Vec2 { x: *radius, y: 0.0 }))
+        }
+        _ => None,
+    }
+}
+
+// ------------------------------------------------------ DIMLINEAR/ALIGNED
+
+#[derive(Clone, Copy)]
+enum LinState {
+    First,
+    Object,
+    Second(Vec2),
+    Location(Vec2, Vec2),
+    Text(Vec2, Vec2),
+    Angle(Vec2, Vec2),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Orient {
+    Auto,
+    Fixed(f64),
+}
+
+pub struct DimLinearCmd {
+    aligned: bool,
+    state: LinState,
+    orient: Orient,
+    text: Option<String>,
+}
+
+impl DimLinearCmd {
+    pub fn new(aligned: bool) -> DimLinearCmd {
+        DimLinearCmd { aligned, state: LinState::First, orient: Orient::Auto, text: None }
+    }
+
+    fn kind(&self, a: Vec2, b: Vec2, p: Vec2) -> DimKind {
+        if self.aligned {
+            DimKind::Aligned { a, b, line: p }
+        } else {
+            let angle = match self.orient {
+                Orient::Auto => auto_angle(a, b, p),
+                Orient::Fixed(x) => x,
+            };
+            DimKind::Linear { a, b, line: p, angle }
+        }
+    }
+
+    fn prompt(&self) -> Step {
+        use LinState::*;
+        Step::Next(match self.state {
+            First => Prompt::point("Specify first extension line origin or <select object>"),
+            Object => Prompt::entity("Select object to dimension"),
+            Second(a) => Prompt::point("Specify second extension line origin").base(a),
+            Location(..) if self.aligned => Prompt::point("Specify dimension line location").keywords(&["Text"]),
+            Location(..) => {
+                Prompt::point("Specify dimension line location").keywords(&["Text", "Angle", "Horizontal", "Vertical"])
+            }
+            Text(..) => Prompt::text("Enter dimension text (<> = measured value)"),
+            Angle(a, _) => Prompt::angle("Specify angle of dimension line", a),
+        })
+    }
+}
+
+impl Command for DimLinearCmd {
+    fn start(&mut self, _: &mut Ctx) -> Step {
+        self.prompt()
+    }
+
+    fn input(&mut self, input: Input, cx: &mut Ctx) -> Step {
+        use LinState::*;
+        self.state = match (self.state, input) {
+            (First, Input::Point(a)) => Second(a),
+            (First, Input::Enter) => Object,
+            (Object, Input::Entity { handle, .. }) => match object_ends(&cx.doc.drawing().entities[&handle].shape) {
+                Some((a, b)) => Location(a, b),
+                None => {
+                    cx.message("Select a line, arc or circle.");
+                    Object
+                }
+            },
+            (Second(a), Input::Point(b)) if a != b => Location(a, b),
+            (Location(a, b), Input::Point(p)) => {
+                let s = dim_shape(cx.doc, self.kind(a, b, p), self.text.clone());
+                cx.doc.add_shape(s);
+                return Step::Done;
+            }
+            (Location(a, b), Input::Keyword("Text")) => Text(a, b),
+            (Location(a, b), Input::Keyword("Angle")) => Angle(a, b),
+            (Location(a, b), Input::Keyword("Horizontal")) => {
+                self.orient = Orient::Fixed(0.0);
+                Location(a, b)
+            }
+            (Location(a, b), Input::Keyword("Vertical")) => {
+                self.orient = Orient::Fixed(FRAC_PI_2);
+                Location(a, b)
+            }
+            (Text(a, b), input) => {
+                if let Input::Text(t) = input {
+                    self.text = Some(t);
+                }
+                Location(a, b)
+            }
+            (Angle(a, b), Input::Angle(x)) => {
+                self.orient = Orient::Fixed(x);
+                Location(a, b)
+            }
+            (_, Input::Enter) => return Step::Done,
+            (st, _) => {
+                cx.message("Invalid input.");
+                st
+            }
+        };
+        self.prompt()
+    }
+
+    fn preview(&self, cursor: Vec2, doc: &Document) -> Vec<Shape> {
+        match self.state {
+            LinState::Second(a) => vec![Shape::Line { a, b: cursor }],
+            LinState::Location(a, b) => {
+                let k = self.kind(a, b, cursor);
+                if k.measure() > 0.0 {
+                    vec![dim_shape(doc, k, self.text.clone())]
+                } else {
+                    vec![]
+                }
+            }
+            _ => vec![],
+        }
+    }
+}
+
+// ------------------------------------------------------------- DIMANGULAR
+
+#[derive(Clone, Copy)]
+enum AngState {
+    Pick,
+    SecondLine(Handle, Vec2),
+    CircleSecond(Vec2, Vec2),
+    Vertex,
+    VA(Vec2),
+    VB(Vec2, Vec2),
+    Location(Vec2, Vec2, Vec2),
+}
+
+pub struct DimAngularCmd {
+    state: AngState,
+}
+
+impl Default for DimAngularCmd {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DimAngularCmd {
+    pub fn new() -> DimAngularCmd {
+        DimAngularCmd { state: AngState::Pick }
+    }
+
+    fn prompt(&self) -> Step {
+        use AngState::*;
+        Step::Next(match self.state {
+            Pick => Prompt::entity("Select arc, circle, line, or <specify vertex>"),
+            SecondLine(..) => Prompt::entity("Select second line"),
+            CircleSecond(c, _) => Prompt::point("Specify second angle endpoint").base(c),
+            Vertex => Prompt::point("Specify angle vertex"),
+            VA(c) => Prompt::point("Specify first angle endpoint").base(c),
+            VB(c, _) => Prompt::point("Specify second angle endpoint").base(c),
+            Location(c, ..) => Prompt::point("Specify dimension arc line location").base(c),
+        })
+    }
+}
+
+impl Command for DimAngularCmd {
+    fn start(&mut self, _: &mut Ctx) -> Step {
+        self.prompt()
+    }
+
+    fn input(&mut self, input: Input, cx: &mut Ctx) -> Step {
+        use AngState::*;
+        self.state = match (self.state, input) {
+            (Pick, Input::Entity { handle, at }) => match &cx.doc.drawing().entities[&handle].shape {
+                Shape::Line { .. } => SecondLine(handle, at),
+                s @ Shape::Arc { center, .. } => {
+                    let p = s.prims()[0];
+                    Location(*center, p.start_point(), p.end_point())
+                }
+                Shape::Circle { center, radius } => {
+                    let a = *center + (at - *center).normalized().unwrap_or(Vec2 { x: 1.0, y: 0.0 }) * *radius;
+                    CircleSecond(*center, a)
+                }
+                _ => {
+                    cx.message("Select an arc, circle or line.");
+                    Pick
+                }
+            },
+            (Pick, Input::Enter) => Vertex,
+            (SecondLine(h1, at1), Input::Entity { handle, at }) => {
+                let shapes = (&cx.doc.drawing().entities[&h1].shape, &cx.doc.drawing().entities[&handle].shape);
+                let (Shape::Line { a: p1, b: p2 }, Shape::Line { a: q1, b: q2 }) = shapes else {
+                    cx.message("Select a line.");
+                    return self.prompt();
+                };
+                let LineLine::Point { t, .. } = line_line(*p1, *p2, *q1, *q2) else {
+                    cx.message("Lines are parallel.");
+                    return self.prompt();
+                };
+                let x = p1.lerp(*p2, t);
+                // The rays go from the vertex towards the picked points.
+                let proj = |a: Vec2, b: Vec2, q: Vec2| a.lerp(b, crate::geom::segment_closest_param(a, b, q));
+                Location(x, proj(*p1, *p2, at1), proj(*q1, *q2, at))
+            }
+            (CircleSecond(c, a), Input::Point(b)) => Location(c, a, b),
+            (Vertex, Input::Point(c)) => VA(c),
+            (VA(c), Input::Point(a)) => VB(c, a),
+            (VB(c, a), Input::Point(b)) => Location(c, a, b),
+            (Location(center, a, b), Input::Point(arc)) => {
+                let s = dim_shape(cx.doc, DimKind::Angular { center, a, b, arc }, None);
+                cx.doc.add_shape(s);
+                return Step::Done;
+            }
+            (_, Input::Enter) => return Step::Done,
+            (st, _) => {
+                cx.message("Invalid input.");
+                st
+            }
+        };
+        self.prompt()
+    }
+
+    fn preview(&self, cursor: Vec2, doc: &Document) -> Vec<Shape> {
+        match self.state {
+            AngState::Location(center, a, b) if cursor != center => {
+                vec![dim_shape(doc, DimKind::Angular { center, a, b, arc: cursor }, None)]
+            }
+            AngState::VA(c) | AngState::VB(c, _) | AngState::CircleSecond(c, _) => {
+                vec![Shape::Line { a: c, b: cursor }]
+            }
+            _ => vec![],
+        }
+    }
+}
+
+// --------------------------------------------------- DIMRADIUS/DIAMETER
+
+pub struct DimRadialCmd {
+    diameter: bool,
+    target: Option<(Vec2, f64)>,
+}
+
+impl DimRadialCmd {
+    pub fn new(diameter: bool) -> DimRadialCmd {
+        DimRadialCmd { diameter, target: None }
+    }
+
+    /// Placed outside the circle, the text goes where the user clicked (with a leader).
+    fn shape(&self, doc: &Document, kind: DimKind, at: Vec2) -> Shape {
+        let mut s = dim_shape(doc, kind, None);
+        if let (Some((c, r)), Shape::Dimension { text_pos, .. }) = (self.target, &mut s) {
+            if at.dist(c) > r * 1.05 {
+                *text_pos = Some(at);
+                doc.drawing().resolve(&mut s);
+            }
+        }
+        s
+    }
+
+    fn kind(&self, cursor: Vec2) -> Option<DimKind> {
+        let (c, r) = self.target?;
+        let point = c + (cursor - c).normalized()? * r;
+        Some(if self.diameter { DimKind::Diameter { center: c, point } } else { DimKind::Radius { center: c, point } })
+    }
+}
+
+impl Command for DimRadialCmd {
+    fn start(&mut self, _: &mut Ctx) -> Step {
+        Step::Next(Prompt::entity("Select arc or circle"))
+    }
+
+    fn input(&mut self, input: Input, cx: &mut Ctx) -> Step {
+        match (self.target, input) {
+            (None, Input::Entity { handle, .. }) => match cx.doc.drawing().entities[&handle].shape {
+                Shape::Circle { center, radius } | Shape::Arc { center, radius, .. } => {
+                    self.target = Some((center, radius))
+                }
+                _ => cx.message("Select an arc or circle."),
+            },
+            (Some(_), Input::Point(p)) => {
+                if let Some(k) = self.kind(p) {
+                    let s = self.shape(cx.doc, k, p);
+                    cx.doc.add_shape(s);
+                }
+                return Step::Done;
+            }
+            (_, Input::Enter) => return Step::Done,
+            _ => {}
+        }
+        Step::Next(match self.target {
+            None => Prompt::entity("Select arc or circle"),
+            Some((c, _)) => Prompt::point("Specify dimension line location").base(c),
+        })
+    }
+
+    fn preview(&self, cursor: Vec2, doc: &Document) -> Vec<Shape> {
+        self.kind(cursor).map(|k| vec![self.shape(doc, k, cursor)]).unwrap_or_default()
+    }
+}
+
+// ------------------------------------------------- style variables, DIMSTYLE
+
+/// DIMSCALE, DIMASZ, DIMTXT, DIMDEC, DIMGAP, DIMEXO, DIMEXE, DIMCEN on the current style.
+pub struct DimVarCmd(pub &'static str);
+
+fn get_var(ds: &DimStyle, v: &str) -> f64 {
+    match v {
+        "DIMSCALE" => ds.scale,
+        "DIMASZ" => ds.arrow,
+        "DIMTXT" => ds.text_height,
+        "DIMDEC" => ds.decimals as f64,
+        "DIMGAP" => ds.gap,
+        "DIMEXO" => ds.ext_offset,
+        "DIMEXE" => ds.ext_extend,
+        _ => ds.center_mark,
+    }
+}
+
+impl Command for DimVarCmd {
+    fn start(&mut self, cx: &mut Ctx) -> Step {
+        let d = cx.doc.drawing();
+        let ds = d.dimstyle(&d.current_dimstyle);
+        let mut p = Prompt::new_distance_free(format!("Enter new value for {} (style {})", self.0, ds.name));
+        p.default = Some(fmt_len(get_var(&ds, self.0)));
+        Step::Next(p)
+    }
+    fn input(&mut self, input: Input, cx: &mut Ctx) -> Step {
+        let Input::Distance(v) = input else { return Step::Done };
+        let d = cx.doc.drawing();
+        let mut ds = d.dimstyle(&d.current_dimstyle);
+        let ok = match self.0 {
+            "DIMSCALE" if v > 0.0 => {
+                ds.scale = v;
+                true
+            }
+            "DIMASZ" if v >= 0.0 => {
+                ds.arrow = v;
+                true
+            }
+            "DIMTXT" if v > 0.0 => {
+                ds.text_height = v;
+                true
+            }
+            "DIMDEC" if (0.0..=8.0).contains(&v) => {
+                ds.decimals = v as u8;
+                true
+            }
+            "DIMGAP" if v >= 0.0 => {
+                ds.gap = v;
+                true
+            }
+            "DIMEXO" if v >= 0.0 => {
+                ds.ext_offset = v;
+                true
+            }
+            "DIMEXE" if v >= 0.0 => {
+                ds.ext_extend = v;
+                true
+            }
+            "DIMCEN" if v >= 0.0 => {
+                ds.center_mark = v;
+                true
+            }
+            _ => false,
+        };
+        if ok {
+            cx.doc.set_dimstyle(ds);
+        } else {
+            cx.message("Value out of range.");
+        }
+        Step::Done
+    }
+}
+
+pub struct DimStyleCmd;
+
+impl Command for DimStyleCmd {
+    fn start(&mut self, cx: &mut Ctx) -> Step {
+        let d = cx.doc.drawing();
+        let names: Vec<String> = d.dimstyles.values().map(|s| s.name.clone()).collect();
+        let current = d.current_dimstyle.clone();
+        cx.message(format!("Dimension styles: {}", names.join(", ")));
+        Step::Next(
+            Prompt::text("Enter style name to make current (a new name copies the current style)")
+                .default_value(current),
+        )
+    }
+    fn input(&mut self, input: Input, cx: &mut Ctx) -> Step {
+        if let Input::Text(t) = input {
+            let name = t.trim().to_string();
+            let d = cx.doc.drawing();
+            if !d.dimstyles.contains_key(&name.to_ascii_uppercase()) {
+                let ds = DimStyle { name: name.clone(), ..d.dimstyle(&d.current_dimstyle) };
+                cx.doc.set_dimstyle(ds);
+                cx.message(format!("Created dimension style \"{name}\"."));
+            }
+            cx.doc.set_current_dimstyle(&name);
+        }
+        Step::Done
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::command::Processor;
+    use crate::document::Document;
+    use crate::geom::v2;
+    use crate::model::Shape;
+
+    fn values(doc: &Document) -> Vec<String> {
+        doc.drawing()
+            .entities
+            .values()
+            .filter_map(|e| match &e.shape {
+                Shape::Dimension { cache, .. } => cache.iter().find_map(|s| match s {
+                    Shape::Text { value, .. } => Some(value.clone()),
+                    _ => None,
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn dimension_commands() {
+        let mut doc = Document::default();
+        let mut p = Processor::default();
+        for t in ["dli", "0,0", "30,40", "15,60", "dli", "0,0", "30,40", "-10,20", "dal", "0,0", "30,40", "-5,5"] {
+            p.submit_text(t, &mut doc, None);
+        }
+        assert_eq!(values(&doc), vec!["30.00", "40.00", "50.00"], "auto horizontal, auto vertical, aligned");
+        for t in ["dan", "", "0,0", "10,0", "0,10", "5,5"] {
+            p.submit_text(t, &mut doc, None);
+        }
+        let c = doc.add_shape(Shape::Circle { center: v2(100., 0.), radius: 7.5 });
+        p.submit_text("dra", &mut doc, None);
+        p.submit_entity(c, v2(107.5, 0.), &mut doc);
+        p.submit_point(v2(110., 10.), &mut doc);
+        p.submit_text("ddi", &mut doc, None);
+        p.submit_entity(c, v2(107.5, 0.), &mut doc);
+        p.submit_point(v2(90., 0.), &mut doc);
+        assert_eq!(values(&doc)[3..], ["90.00°".to_string(), "R7.50".into(), "⌀15.00".into()]);
+        // Changing the style regenerates every dimension; it's one undo step per command.
+        for t in ["dimdec", "0"] {
+            p.submit_text(t, &mut doc, None);
+        }
+        assert_eq!(values(&doc)[..3], ["30".to_string(), "40".into(), "50".into()]);
+    }
+}

@@ -739,7 +739,9 @@ impl GripCmd {
             .iter()
             .filter_map(|&(h, i)| {
                 let e = doc.drawing().entities.get(&h)?;
-                Some((h, Entity { shape: e.shape.with_grip_moved(i, p)?, ..e.clone() }))
+                let mut shape = e.shape.with_grip_moved(i, p)?;
+                doc.drawing().resolve(&mut shape); // regenerate dimension/block graphics for the preview
+                Some((h, Entity { shape, ..e.clone() }))
             })
             .collect()
     }

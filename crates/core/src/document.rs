@@ -313,6 +313,28 @@ impl Document {
         }
     }
 
+    /// Add or change a dimension style; dimensions using it are regenerated (undoable edits).
+    pub fn set_dimstyle(&mut self, ds: crate::dim::DimStyle) {
+        let key = ds.name.to_ascii_uppercase();
+        self.drawing.dimstyles.insert(key.clone(), ds);
+        self.revision += 1;
+        let users: Vec<(Handle, Entity)> = self
+            .drawing
+            .entities
+            .iter()
+            .filter(|(_, e)| matches!(&e.shape, Shape::Dimension { style, .. } if style.to_ascii_uppercase() == key))
+            .map(|(h, e)| (*h, e.clone()))
+            .collect();
+        for (h, e) in users {
+            self.record(h, Some(Object::Entity(e)));
+        }
+    }
+
+    pub fn set_current_dimstyle(&mut self, name: &str) {
+        self.drawing.current_dimstyle = name.to_string();
+        self.revision += 1;
+    }
+
     /// Delete a layer. Refuses layer 0, the current layer, and layers that still hold objects.
     pub fn delete_layer(&mut self, h: Handle) -> Result<(), &'static str> {
         let d = &self.drawing;
