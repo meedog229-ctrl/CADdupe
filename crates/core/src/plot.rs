@@ -50,18 +50,50 @@ pub struct PlotJob {
     pub items: Vec<Item>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PlotOptions {
-    /// Plot everything in black.
-    pub monochrome: bool,
+/// Color-dependent plot styles, like a CAD program's .ctb tables: what each palette color
+/// prints as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PlotStyles {
+    /// Colors as drawn (white prints black on white paper).
+    #[default]
+    None,
+    /// Everything black.
+    Monochrome,
+    /// Each color as the gray of its brightness.
+    Grayscale,
+    /// The drawing's pen table (`PENS`): per color an output color, lineweight and screening.
+    Pens,
 }
 
-/// Paper ink color for a palette index: index 7 ("white") plots black on white paper.
-fn ink(index: u8, opts: &PlotOptions) -> [u8; 3] {
-    if opts.monochrome || index == 7 {
-        [0, 0, 0]
-    } else {
-        aci_rgb(index)
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlotOptions {
+    pub styles: PlotStyles,
+}
+
+/// Paper ink color and pen width (mm) for an object of palette color `index` drawn with
+/// lineweight `lw`, under the plot style table.
+fn pen(d: &Drawing, index: u8, lw: f64, styles: PlotStyles) -> ([u8; 3], f64) {
+    let natural = if index == 7 { [0, 0, 0] } else { aci_rgb(index) };
+    match styles {
+        PlotStyles::None => (natural, lw),
+        PlotStyles::Monochrome => ([0, 0, 0], lw),
+        PlotStyles::Grayscale => {
+            let [r, g, b] = natural;
+            let y = (0.299 * r as f64 + 0.587 * g as f64 + 0.114 * b as f64).round() as u8;
+            ([y, y, y], lw)
+        }
+        PlotStyles::Pens => {
+            let Some(p) = d.pens.get(&index) else { return (natural, lw) };
+            let base = match p.color {
+                Some(0) => [0, 0, 0],
+                Some(c) => pen(d, c, lw, PlotStyles::None).0,
+                None => natural,
+            };
+            // Screening blends toward white paper (100 % = full ink).
+            let s = p.screening.min(100) as f64 / 100.0;
+            let screened = base.map(|c| (255.0 - (255.0 - c as f64) * s).round() as u8);
+            (screened, p.lineweight.unwrap_or(lw))
+        }
     }
 }
 
@@ -82,7 +114,7 @@ impl Emitter<'_> {
     }
 
     fn entity(&mut self, e: &Entity, color: u8, lw_mm: f64) {
-        let rgb = ink(color, &self.opts);
+        let (rgb, lw_mm) = pen(self.d, color, lw_mm, self.opts.styles);
         let m = self.m;
         match &e.shape {
             Shape::Insert { cache, attribs, .. } => {
@@ -564,21 +596,23 @@ mod tests {
     fn model_plot_scales_and_centers() {
         let d = drawing();
         let area = d.extents().unwrap();
-        let (job, k) = plot_model(&d, area, (420.0, 297.0), Some(1.0), PlotOptions { monochrome: false });
+        let (job, k) =
+            plot_model(&d, area, (420.0, 297.0), Some(1.0), PlotOptions { styles: crate::plot::PlotStyles::None });
         assert_eq!(k, 1.0);
         let Item::Path { pts, width, rgb } = &job.items[1] else { panic!("{:?}", job.items[1]) };
         // 100 units at 1:1 → 100 mm, centred on the sheet; default lineweight 0.25 mm; white → black.
         assert!((pts[1].x - pts[0].x - 100.0).abs() < 1e-9);
         assert!((pts[0].x + pts[1].x - 420.0).abs() < 1e-9);
         assert_eq!((*width, *rgb), (0.25, [0, 0, 0]));
-        let (_, fit) = plot_model(&d, area, (420.0, 297.0), None, PlotOptions { monochrome: true });
+        let (_, fit) =
+            plot_model(&d, area, (420.0, 297.0), None, PlotOptions { styles: crate::plot::PlotStyles::Monochrome });
         assert!((fit - 4.0).abs() < 1e-9, "100 units fit in 400 mm: {fit}");
     }
 
     #[test]
     fn layout_plot_clips_viewports_and_outputs_parse() {
         let d = drawing();
-        let job = plot_layout(&d, 1, PlotOptions { monochrome: false }).unwrap();
+        let job = plot_layout(&d, 1, PlotOptions { styles: crate::plot::PlotStyles::None }).unwrap();
         assert!(matches!(job.items[0], Item::ClipBegin(_)));
         // Model line through the viewport at 2:1: model (0,0) → paper (210 − 100, 148.5 − 50).
         let Item::Path { pts, .. } = &job.items[1] else { panic!() };

@@ -460,6 +460,15 @@ impl Document {
         self.commit();
     }
 
+    /// Set (Some) or clear (None) the pen for a palette color in the plot pen table.
+    pub fn set_pen(&mut self, color: u8, pen: Option<crate::model::Pen>) {
+        match pen {
+            Some(p) => self.drawing.pens.insert(color, p),
+            None => self.drawing.pens.remove(&color),
+        };
+        self.revision += 1;
+    }
+
     pub fn set_current_text_style(&mut self, name: &str) {
         self.drawing.current_text_style = name.to_string();
         self.revision += 1;

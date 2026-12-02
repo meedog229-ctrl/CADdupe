@@ -391,7 +391,7 @@ fn perf_edits(mut doc: Document) {
         all,
         (420.0, 297.0),
         None,
-        crate::plot::PlotOptions { monochrome: false },
+        crate::plot::PlotOptions { styles: crate::plot::PlotStyles::None },
     );
     time("plot model", t);
     let t = Instant::now();
@@ -439,11 +439,11 @@ fn plot_sample() {
         crate::geom::Aabb::from_points(area.min, crate::geom::v2(80., 60.)),
         (420.0, 297.0),
         None,
-        PlotOptions { monochrome: false },
+        PlotOptions { styles: crate::plot::PlotStyles::None },
     );
     std::fs::write(dir.join("model.pdf"), to_pdf(&job)).unwrap();
     std::fs::write(dir.join("model.svg"), to_svg(&job)).unwrap();
-    let job = plot_layout(&d, 1, PlotOptions { monochrome: false }).unwrap();
+    let job = plot_layout(&d, 1, PlotOptions { styles: crate::plot::PlotStyles::None }).unwrap();
     std::fs::write(dir.join("layout.pdf"), to_pdf(&job)).unwrap();
     std::fs::write(dir.join("layout.svg"), to_svg(&job)).unwrap();
 }

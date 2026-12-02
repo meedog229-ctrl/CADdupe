@@ -101,6 +101,17 @@ impl Entity {
     }
 }
 
+/// How one palette color plots under a pen table.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Pen {
+    /// Output color (palette index; 0 = black); None = the object's own color.
+    pub color: Option<u8>,
+    /// Pen width in mm; None = the object's lineweight.
+    pub lineweight: Option<f64>,
+    /// Ink intensity in percent (100 = full; lower values print lighter).
+    pub screening: u8,
+}
+
 /// Lineweight used for "Default" (LWDEFAULT), in hundredths of a millimetre.
 pub const LW_DEFAULT_VALUE: i16 = 25;
 
@@ -132,6 +143,8 @@ pub struct Drawing {
     pub text_styles: BTreeMap<String, crate::font::TextStyle>,
     /// TEXTSTYLE: the style new text uses.
     pub current_text_style: String,
+    /// Pen table for plotting with `PlotStyles::Pens`, by palette color.
+    pub pens: BTreeMap<u8, Pen>,
     /// LTSCALE: global linetype scale.
     pub ltscale: f64,
     /// Properties given to new objects (CECOLOR, CELTYPE, CELWEIGHT).
@@ -163,6 +176,7 @@ impl Drawing {
             current_dimstyle: "Standard".into(),
             text_styles: BTreeMap::from([("STANDARD".to_string(), crate::font::TextStyle::default())]),
             current_text_style: "Standard".into(),
+            pens: BTreeMap::new(),
             ltscale: 1.0,
             cecolor: Color::ByLayer,
             celtype: None,

@@ -372,6 +372,8 @@ The updates are recorded in the same transaction, so one undo reverts the edit a
 
 **Per-viewport layer freeze.** A viewport holds a list of layer handles frozen in it only, set with `VPLAYER` (wildcards; the current, all, or a picked viewport) or with the layer manager's "VP Freeze" column in MSPACE. Drawing through a viewport, on screen or in plots, skips objects on those layers. In DXF the list is VIEWPORT code 341, pointing to LAYER handles; on reading, those are mapped to the new layers.
 
+**Plot style tables.** Plotting maps each object's palette color and lineweight to an ink and a pen width, as a CAD program's color-dependent (.ctb) table does. The choices are None (colors as drawn, with white printing black), Monochrome, Grayscale (the luminance 0.299 R + 0.587 G + 0.114 B), or Pens. Pens is the drawing's table, saved in the `.lwk` file and edited with `PENS`; for each color it gives an output color (or the object's own), a pen width (or the object's lineweight) and screening, which blends the ink toward white paper: c' = 255 − (255 − c)·s.
+
 **MATCHPROP.** Copies layer, color, linetype, linetype scale and lineweight from a source object to the selected objects. Between objects of the same kind it also copies the text style (text and MTEXT), the dimension style, and the hatch pattern, scale and angle.
 
 ## Leaders (implemented)
@@ -416,7 +418,7 @@ GPU batching (wgpu) would only pay off well past 100k entities: tessellation is 
 - MTEXT inline colors (`\C`, `\c`), tracking (`\T`), paragraph indents/tabs (`\p`) and per-paragraph alignment (`\A`) are kept but not displayed; columns aren't supported.
 - Hatch associativity is kept in `.lwk` files; DXF export writes hatches as non-associative. A copy of a hatch made with COPY isn't associative. Fit-point-only spline edges in imported hatches are interpolated by us and may differ slightly from the source program's curve.
 - Dimensions are not associative; ordinate dimensions and multileaders (MLEADER) aren't supported yet. Leaders are straight (no spline path) and always have an arrowhead. Imported dimensions are redrawn with our style rules, so their look may differ while the measurement is the same.
-- Layouts: viewports are rectangular (no clipping boundaries of other shapes); plot style tables or multi-page plots.
+- Layouts: viewports are rectangular (no clipping boundaries of other shapes); multi-page plots, and plot styles are color-dependent only (no named plot styles).
 - The searchable text layer in PDFs is limited to the Windows-1252 character set (the visible glyphs are not).
 - EXPLODE works one level at a time. Block definitions aren't part of undo (references are).
 - Binary DXF isn't supported.

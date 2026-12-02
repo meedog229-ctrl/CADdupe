@@ -94,6 +94,9 @@ pub fn save(d: &Drawing, settings: &DraftSettings, path: &Path) -> Result<(), St
             for st in d.text_styles.values() {
                 ts.execute(params!["textstyle", st.name, json(st)?])?;
             }
+            for (i, p) in &d.pens {
+                ts.execute(params!["pen", i.to_string(), json(p)?])?;
+            }
             for ds in d.dimstyles.values() {
                 ts.execute(params!["dimstyle", ds.name, json(ds)?])?;
             }
@@ -216,7 +219,7 @@ pub fn load(path: &Path) -> Result<(Drawing, Option<DraftSettings>), StoreError>
     }
     if ver >= 2 {
         let mut layouts_read = false;
-        for (kind, data) in read_tables(&db)? {
+        for (kind, name, data) in read_tables(&db)? {
             if kind == "layout" {
                 let l: crate::layout::Layout =
                     serde_json::from_str(&data).map_err(|e| StoreError::Corrupt(e.to_string()))?;
@@ -225,6 +228,13 @@ pub fn load(path: &Path) -> Result<(Drawing, Option<DraftSettings>), StoreError>
                     layouts_read = true;
                 }
                 d.layouts.push(l);
+            }
+            if kind == "pen" {
+                let p: crate::model::Pen =
+                    serde_json::from_str(&data).map_err(|e| StoreError::Corrupt(e.to_string()))?;
+                if let Ok(i) = name.parse::<u8>() {
+                    d.pens.insert(i, p);
+                }
             }
             if kind == "textstyle" {
                 let st: crate::font::TextStyle =
@@ -253,9 +263,9 @@ pub fn load(path: &Path) -> Result<(Drawing, Option<DraftSettings>), StoreError>
     Ok((d, settings))
 }
 
-fn read_tables(db: &Connection) -> Result<Vec<(String, String)>, StoreError> {
-    let mut st = db.prepare("SELECT kind, data FROM tables ORDER BY kind, name")?;
-    let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+fn read_tables(db: &Connection) -> Result<Vec<(String, String, String)>, StoreError> {
+    let mut st = db.prepare("SELECT kind, name, data FROM tables ORDER BY kind, name")?;
+    let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
 

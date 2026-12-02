@@ -374,12 +374,14 @@ impl PlotCmd {
                 Prompt::point("Orientation").keywords(&["Landscape", "Portrait"]).default_value("Landscape")
             }
             PlState::Scale(..) => Prompt::text("Plot scale (1:50, 2:1, factor) or Fit").default_value("Fit"),
-            PlState::Mono(_) => Prompt::point("Plot in black only?").keywords(&["Yes", "No"]).default_value("No"),
+            PlState::Mono(_) => Prompt::point("Plot style table")
+                .keywords(&["None", "Monochrome", "Grayscale", "Pens"])
+                .default_value(if doc.drawing().pens.is_empty() { "None" } else { "Pens" }),
         })
     }
 
-    fn write(&self, cx: &mut Ctx, model: Option<(usize, bool, Option<f64>)>, mono: bool) -> Step {
-        let opts = PlotOptions { monochrome: mono };
+    fn write(&self, cx: &mut Ctx, model: Option<(usize, bool, Option<f64>)>, styles: crate::plot::PlotStyles) -> Step {
+        let opts = PlotOptions { styles };
         let d = cx.doc.drawing();
         let job = match model {
             Some((paper, landscape, scale)) => {
@@ -444,7 +446,18 @@ impl Command for PlotCmd {
                 };
                 self.state = Mono(Some((p, l, scale)));
             }
-            (Mono(m), i) => return self.write(cx, m, matches!(i, Input::Keyword("Yes"))),
+            (Mono(m), i) => {
+                use crate::plot::PlotStyles as S;
+                let styles = match i {
+                    Input::Keyword("Monochrome") => S::Monochrome,
+                    Input::Keyword("Grayscale") => S::Grayscale,
+                    Input::Keyword("Pens") => S::Pens,
+                    Input::Keyword(_) => S::None,
+                    _ if cx.doc.drawing().pens.is_empty() => S::None,
+                    _ => S::Pens,
+                };
+                return self.write(cx, m, styles);
+            }
             _ => {}
         }
         self.prompt(cx.doc)
@@ -702,7 +715,12 @@ mod vplayer_tests {
         assert_eq!(frozen(&doc, vps[0]), vec![walls]);
         assert!(frozen(&doc, vps[1]).is_empty(), "other viewports unaffected");
         // The plot of layout 1 leaves out the frozen layer inside that viewport.
-        let job = crate::plot::plot_layout(doc.drawing(), 1, crate::plot::PlotOptions { monochrome: false }).unwrap();
+        let job = crate::plot::plot_layout(
+            doc.drawing(),
+            1,
+            crate::plot::PlotOptions { styles: crate::plot::PlotStyles::None },
+        )
+        .unwrap();
         let red = job.items.iter().any(|i| matches!(i, crate::plot::Item::Path { rgb, .. } if *rgb == [255, 0, 0]));
         assert!(!red, "Walls (red) is frozen in the only viewport of layout 1");
         // Round trip through DXF keeps the list (layer handles remapped).
@@ -718,5 +736,214 @@ mod vplayer_tests {
         }
         assert!(frozen(&doc, vps[0]).is_empty());
         assert!(super::wildcard("w?ll*", "Walls") && !super::wildcard("x*", "Walls"));
+    }
+}
+
+// ------------------------------------------------------------------- PENS
+
+/// PENS: edit the drawing's pen table (used by PLOT with the "Pens" plot style): for a
+/// palette color, what it prints as (another color, black, or itself), with which pen
+/// width, and how intense. `List` shows the table; `Reset` clears it.
+pub struct PensCmd {
+    state: PenState,
+    color: u8,
+    pen: crate::model::Pen,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum PenState {
+    Color,
+    Output,
+    Weight,
+    Screen,
+}
+
+impl PensCmd {
+    pub fn new() -> PensCmd {
+        PensCmd {
+            state: PenState::Color,
+            color: 1,
+            pen: crate::model::Pen { color: None, lineweight: None, screening: 100 },
+        }
+    }
+
+    fn prompt(&self) -> Step {
+        let p = &self.pen;
+        Step::Next(match self.state {
+            PenState::Color => Prompt::text("Enter color number to set (1-255) or [List/Reset]"),
+            PenState::Output => {
+                Prompt::text("Plot as color number (0 = black) or Object").default_value(match p.color {
+                    Some(c) => c.to_string(),
+                    None => "Object".into(),
+                })
+            }
+            PenState::Weight => Prompt::text("Pen width in mm or Object").default_value(match p.lineweight {
+                Some(w) => fmt_mm(w),
+                None => "Object".into(),
+            }),
+            PenState::Screen => {
+                Prompt::text("Screening percent (100 = full ink)").default_value(p.screening.to_string())
+            }
+        })
+    }
+}
+
+fn fmt_mm(w: f64) -> String {
+    let s = format!("{w:.3}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+impl Default for PensCmd {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Command for PensCmd {
+    fn start(&mut self, _cx: &mut Ctx) -> Step {
+        self.prompt()
+    }
+
+    fn input(&mut self, input: Input, cx: &mut Ctx) -> Step {
+        let text = match input {
+            Input::Text(t) => t.trim().to_string(),
+            _ => String::new(),
+        };
+        let object = text.is_empty() || "object".starts_with(&text.to_ascii_lowercase());
+        match self.state {
+            PenState::Color => {
+                let lower = text.to_ascii_lowercase();
+                if text.is_empty() {
+                    return Step::Done;
+                } else if "list".starts_with(&lower) {
+                    let pens = cx.doc.drawing().pens.clone();
+                    if pens.is_empty() {
+                        cx.message("The pen table is empty (every color plots as itself).");
+                    }
+                    for (c, p) in &pens {
+                        cx.message(format!(
+                            "  color {c}: plots as {}, width {}, {} %",
+                            p.color.map_or("object color".into(), |o| if o == 0 {
+                                "black".into()
+                            } else {
+                                format!("color {o}")
+                            }),
+                            p.lineweight.map_or("object lineweight".into(), |w| format!("{} mm", fmt_mm(w))),
+                            p.screening
+                        ));
+                    }
+                } else if "reset".starts_with(&lower) {
+                    let colors: Vec<u8> = cx.doc.drawing().pens.keys().copied().collect();
+                    for c in colors {
+                        cx.doc.set_pen(c, None);
+                    }
+                    cx.message("Pen table cleared.");
+                    return Step::Done;
+                } else {
+                    match text.parse::<u8>() {
+                        Ok(c) if c >= 1 => {
+                            self.color = c;
+                            if let Some(p) = cx.doc.drawing().pens.get(&c) {
+                                self.pen = *p;
+                            }
+                            self.state = PenState::Output;
+                        }
+                        _ => cx.message("Enter a color number from 1 to 255."),
+                    }
+                }
+            }
+            PenState::Output => {
+                if object {
+                    self.pen.color = None;
+                    self.state = PenState::Weight;
+                } else if let Ok(c) = text.parse::<u8>() {
+                    self.pen.color = Some(c);
+                    self.state = PenState::Weight;
+                } else {
+                    cx.message("Enter a color number (0 = black) or Object.");
+                }
+            }
+            PenState::Weight => {
+                if object {
+                    self.pen.lineweight = None;
+                    self.state = PenState::Screen;
+                } else if let Some(w) =
+                    text.trim_end_matches("mm").trim().parse::<f64>().ok().filter(|w| *w >= 0.0 && *w <= 10.0)
+                {
+                    self.pen.lineweight = Some(w);
+                    self.state = PenState::Screen;
+                } else {
+                    cx.message("Enter a width in mm (0 to 10) or Object.");
+                }
+            }
+            PenState::Screen => {
+                let s = if text.is_empty() {
+                    Some(self.pen.screening)
+                } else {
+                    text.trim_end_matches('%').trim().parse::<u8>().ok()
+                };
+                match s.filter(|s| *s <= 100) {
+                    Some(s) => {
+                        self.pen.screening = s;
+                        cx.doc.set_pen(self.color, Some(self.pen));
+                        cx.message(format!("Color {} set; PLOT with the Pens style to use it.", self.color));
+                        return Step::Done;
+                    }
+                    None => cx.message("Enter a percentage from 0 to 100."),
+                }
+            }
+        }
+        self.prompt()
+    }
+
+    fn transactional(&self) -> bool {
+        false
+    }
+}
+
+#[cfg(test)]
+mod pen_tests {
+    use crate::command::Processor;
+    use crate::plot::{plot_model, Item, PlotOptions, PlotStyles};
+
+    #[test]
+    fn pens_change_plotted_color_and_width() {
+        let mut doc = crate::document::Document::default();
+        let mut e = crate::model::Entity::new(
+            doc.drawing().layer_zero(),
+            crate::model::Shape::Line { a: crate::geom::v2(0., 0.), b: crate::geom::v2(10., 0.) },
+        );
+        e.color = crate::model::Color::Aci(1); // red
+        doc.add_entity(e);
+        let mut p = Processor::default();
+        for t in ["pens", "1", "0", "0.7", "50"] {
+            p.submit_text(t, &mut doc, None);
+        }
+        let pen = doc.drawing().pens[&1];
+        assert_eq!((pen.color, pen.lineweight, pen.screening), (Some(0), Some(0.7), 50));
+        let area = doc.drawing().extents_in(0).unwrap();
+        let path = |styles| {
+            let (job, _) = plot_model(doc.drawing(), area, (297.0, 210.0), Some(1.0), PlotOptions { styles });
+            job.items
+                .into_iter()
+                .find_map(|i| match i {
+                    Item::Path { rgb, width, .. } => Some((rgb, width)),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert_eq!(path(PlotStyles::None).0, [255, 0, 0]);
+        assert_eq!(path(PlotStyles::Pens), ([128, 128, 128], 0.7), "black at 50 % screening, 0.7 mm");
+        assert_eq!(path(PlotStyles::Monochrome).0, [0, 0, 0]);
+        let g = path(PlotStyles::Grayscale).0;
+        assert!(g[0] == g[1] && g[1] == g[2] && g[0] > 0 && g[0] < 255);
+        // The table is saved with the drawing.
+        let dir = std::env::temp_dir().join(format!("lwk-pens-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("p.lwk");
+        crate::store::save(doc.drawing(), &doc.settings, &file).unwrap();
+        let (back, _) = crate::store::load(&file).unwrap();
+        assert_eq!(back.pens, doc.drawing().pens);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
