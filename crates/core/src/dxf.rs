@@ -236,6 +236,11 @@ pub fn read_dxf(bytes: &[u8]) -> Result<(Drawing, DxfReport), DxfError> {
     let mut paper_blocks: HashMap<String, Vec<Entity>> = HashMap::new();
     // Layer handles in the file → ours (viewports name their frozen layers by handle).
     let mut layer_by_src: HashMap<Handle, Handle> = HashMap::new();
+    // Groups: model-space entities by source handle, dictionary names by object handle, and
+    // GROUP objects (handle, member handles).
+    let mut ent_by_src: HashMap<String, Handle> = HashMap::new();
+    let mut dict_names: HashMap<String, String> = HashMap::new();
+    let mut group_objs: Vec<(String, Vec<String>)> = vec![];
 
     for r in &records {
         match r.kind {
@@ -279,9 +284,53 @@ pub fn read_dxf(bytes: &[u8]) -> Result<(Drawing, DxfReport), DxfError> {
                     }
                 }
             }
+            "TABLES" if r.kind == "VIEW" => {
+                if let Some(name) = r.str(2).filter(|n| !n.is_empty()) {
+                    let (w, h) = (r.f64(41)?.unwrap_or(0.0), r.f64(40)?.unwrap_or(0.0));
+                    if w > 0.0 && h > 0.0 {
+                        let space = if r.int(70)?.unwrap_or(0) & 1 != 0 { 1 } else { 0 };
+                        let center = v2(r.f64(10)?.unwrap_or(0.0), r.f64(20)?.unwrap_or(0.0));
+                        // Model views: the center is in view coordinates relative to the target
+                        // (12); with the plan view we write, that is world XY.
+                        let target = v2(r.f64(12)?.unwrap_or(0.0), r.f64(22)?.unwrap_or(0.0));
+                        d.views.insert(
+                            name.to_ascii_uppercase(),
+                            crate::model::NamedView {
+                                name: name.to_string(),
+                                center: center + target,
+                                width: w,
+                                height: h,
+                                space,
+                            },
+                        );
+                    }
+                }
+            }
             "TABLES" if r.kind == "BLOCK_RECORD" => {
                 if let (Some(h), Some(n)) = (r.str(5), r.str(2)) {
                     record_names.insert(h.to_ascii_uppercase(), n.to_ascii_uppercase());
+                }
+            }
+            "OBJECTS" if r.kind == "DICTIONARY" => {
+                // Entries are (3 name, 350 handle) pairs.
+                let mut name: Option<&str> = None;
+                for p in &r.pairs {
+                    match p.code {
+                        3 => name = Some(p.value),
+                        350 | 360 => {
+                            if let Some(n) = name.take() {
+                                dict_names.insert(p.value.to_ascii_uppercase(), n.to_string());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "OBJECTS" if r.kind == "GROUP" => {
+                if let Some(h) = r.str(5) {
+                    let members =
+                        r.pairs.iter().filter(|p| p.code == 340).map(|p| p.value.to_ascii_uppercase()).collect();
+                    group_objs.push((h.to_ascii_uppercase(), members));
                 }
             }
             "OBJECTS" if r.kind == "LAYOUT" => {
@@ -482,6 +531,9 @@ pub fn read_dxf(bytes: &[u8]) -> Result<(Drawing, DxfReport), DxfError> {
                         let before = d.next_handle;
                         emit(&mut d, &mut rep, &mut block, sink, e);
                         if d.next_handle != before {
+                            if let Some(src) = r.str(5) {
+                                ent_by_src.insert(src.to_ascii_uppercase(), before);
+                            }
                             match (r.kind, r.str(5), r.str(340)) {
                                 ("MTEXT", Some(src), _) => {
                                     mtext_by_src.insert(src.to_ascii_uppercase(), before);
@@ -497,6 +549,13 @@ pub fn read_dxf(bytes: &[u8]) -> Result<(Drawing, DxfReport), DxfError> {
         }
     }
     rep.entities_read += read_layouts(&mut d, layout_objs, &record_names, paper_blocks);
+    for (h, members) in group_objs {
+        let ours: Vec<Handle> = members.iter().filter_map(|m| ent_by_src.get(m).copied()).collect();
+        if ours.len() >= 2 {
+            let name = dict_names.get(&h).cloned().unwrap_or_else(|| format!("*A{}", d.groups.len() + 1));
+            d.groups.insert(name, ours);
+        }
+    }
     for e in d.entities.values_mut() {
         if let Shape::Viewport { frozen, .. } = &mut e.shape {
             *frozen = frozen.iter().filter_map(|h| layer_by_src.get(h).copied()).collect();
@@ -1178,6 +1237,8 @@ struct W {
     dim_blocks: HashMap<Handle, String>,
     /// Id of the viewport being written (2, 3, …; 1 is the sheet's overall viewport).
     vp_id: i32,
+    /// Groups each entity belongs to (written as its persistent reactors).
+    reactors: HashMap<Handle, Vec<Handle>>,
     /// Dimension styles (leaders need theirs to place the annotation MTEXT).
     dimstyles: BTreeMap<String, crate::dim::DimStyle>,
 }
@@ -1231,6 +1292,7 @@ pub fn write_dxf(d: &Drawing) -> String {
         dim_blocks: HashMap::new(),
         vp_id: 1,
         dimstyles: d.dimstyles.clone(),
+        reactors: HashMap::new(),
     };
     // Each dimension's graphics go in an anonymous block "*Dn", as DXF consumers expect.
     let l0 = d.layer_zero();
@@ -1262,6 +1324,17 @@ pub fn write_dxf(d: &Drawing) -> String {
     let ps_record = w.handle();
     let root_dict = w.handle();
     let group_dict = w.handle();
+    // Groups: their handles are needed by the member entities (reactors) and the dictionary.
+    let group_handles: Vec<(String, Handle, Vec<Handle>)> = d
+        .groups
+        .iter()
+        .map(|(n, m)| (n.clone(), w.handle(), m.iter().copied().filter(|h| d.entities.contains_key(h)).collect()))
+        .collect();
+    for (_, g, members) in &group_handles {
+        for m in members {
+            w.reactors.entry(*m).or_default().push(*g);
+        }
+    }
     // Layouts: the first is the active paper space (*Paper_Space, in ENTITIES); each further
     // one is a *Paper_SpaceN block. Every tab (Model included) gets a LAYOUT object.
     let layout_dict = w.handle();
@@ -1425,10 +1498,30 @@ pub fn write_dxf(d: &Drawing) -> String {
     }
     w.pair(0, "ENDTAB");
 
-    for name in ["VIEW", "UCS"] {
-        w.table(name, 0);
-        w.pair(0, "ENDTAB");
+    let t = w.table("VIEW", d.views.len());
+    for v in d.views.values() {
+        let h = w.handle();
+        w.record("VIEW", h, t, "AcDbViewTableRecord");
+        w.pair(2, &v.name);
+        w.pair(70, if v.space != 0 { 1 } else { 0 }); // 1 = paper space view
+        w.real(40, v.height);
+        w.real(10, v.center.x);
+        w.real(20, v.center.y);
+        w.real(41, v.width);
+        w.point(11, v2(0.0, 0.0));
+        w.real(31, 1.0); // view direction (0,0,1)
+        w.point(12, v2(0.0, 0.0));
+        w.real(42, 50.0);
+        w.real(43, 0.0);
+        w.real(44, 0.0);
+        w.real(50, 0.0);
+        w.pair(71, 0);
+        w.pair(281, 0);
+        w.pair(72, 0);
     }
+    w.pair(0, "ENDTAB");
+    w.table("UCS", 0);
+    w.pair(0, "ENDTAB");
 
     let t = w.table("APPID", 1);
     let h = w.handle();
@@ -1616,6 +1709,25 @@ pub fn write_dxf(d: &Drawing) -> String {
     w.hex(330, root_dict);
     w.pair(100, "AcDbDictionary");
     w.pair(281, 1);
+    for (n, h, _) in &group_handles {
+        w.pair(3, n);
+        w.hex(350, *h);
+    }
+    for (_, h, members) in &group_handles {
+        w.pair(0, "GROUP");
+        w.hex(5, *h);
+        w.pair(102, "{ACAD_REACTORS");
+        w.hex(330, group_dict);
+        w.pair(102, "}");
+        w.hex(330, group_dict);
+        w.pair(100, "AcDbGroup");
+        w.pair(300, "");
+        w.pair(70, 0); // named
+        w.pair(71, 1); // selectable
+        for m in members {
+            w.hex(340, *m);
+        }
+    }
     w.pair(0, "DICTIONARY");
     w.hex(5, layout_dict);
     w.hex(330, root_dict);
@@ -1763,6 +1875,13 @@ fn write_entity(w: &mut W, h: Handle, owner: Handle, layer: &str, e: &Entity) {
     let s = &e.shape;
     w.pair(0, s.kind_name());
     w.hex(5, h);
+    if let Some(groups) = w.reactors.get(&h).cloned() {
+        w.pair(102, "{ACAD_REACTORS");
+        for g in groups {
+            w.hex(330, g);
+        }
+        w.pair(102, "}");
+    }
     w.hex(330, owner);
     w.pair(100, "AcDbEntity");
     if e.space != 0 {
@@ -2141,6 +2260,31 @@ mod tests {
         assert_eq!(back.blocks, d.blocks);
         assert_eq!(back.dimstyles, d.dimstyles);
         assert_eq!(back.layouts, d.layouts, "every layout, in tab order, with its sheet");
+        assert_eq!(back.views, d.views);
+        // Groups keep their names and members (handles are renumbered on reading).
+        let members = |dr: &Drawing| -> Vec<(String, Vec<Shape>)> {
+            dr.groups
+                .iter()
+                .map(|(n, m)| (n.clone(), m.iter().map(|h| dr.entities[h].shape.clone()).collect()))
+                .collect()
+        };
+        let mut b_shapes = members(&back);
+        for g in &mut b_shapes {
+            for s in &mut g.1 {
+                if let Shape::Dimension { cache, .. } = s {
+                    cache.clear();
+                }
+            }
+        }
+        let mut a_shapes = members(&d);
+        for g in &mut a_shapes {
+            for s in &mut g.1 {
+                if let Shape::Dimension { cache, .. } = s {
+                    cache.clear();
+                }
+            }
+        }
+        assert_eq!(b_shapes, a_shapes);
         assert_eq!(back.text_styles.len(), d.text_styles.len());
         for (k, s) in &d.text_styles {
             let b = &back.text_styles[k];

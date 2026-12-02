@@ -140,6 +140,8 @@ pub enum Request {
     SaveAs(PathBuf),
     /// Write a DXF copy without changing the document's file.
     ExportDxf(PathBuf),
+    /// Show exactly this window (VIEW Restore).
+    RestoreView(Aabb),
     /// Show a plot before (optionally) writing it to `path`.
     PlotPreview {
         job: crate::plot::PlotJob,

@@ -101,6 +101,17 @@ impl Entity {
     }
 }
 
+/// A saved view: the window it shows, in model space (0) or a layout.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NamedView {
+    pub name: String,
+    pub center: crate::geom::Vec2,
+    pub width: f64,
+    pub height: f64,
+    #[serde(default)]
+    pub space: u32,
+}
+
 /// How one palette color plots under a pen table.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Pen {
@@ -145,6 +156,10 @@ pub struct Drawing {
     pub current_text_style: String,
     /// Pen table for plotting with `PlotStyles::Pens`, by palette color.
     pub pens: BTreeMap<u8, Pen>,
+    /// Named views (VIEW) by upper-case name.
+    pub views: BTreeMap<String, NamedView>,
+    /// Groups (GROUP): name → member handles. Picking a member selects the group.
+    pub groups: BTreeMap<String, Vec<Handle>>,
     /// LTSCALE: global linetype scale.
     pub ltscale: f64,
     /// Properties given to new objects (CECOLOR, CELTYPE, CELWEIGHT).
@@ -177,6 +192,8 @@ impl Drawing {
             text_styles: BTreeMap::from([("STANDARD".to_string(), crate::font::TextStyle::default())]),
             current_text_style: "Standard".into(),
             pens: BTreeMap::new(),
+            views: BTreeMap::new(),
+            groups: BTreeMap::new(),
             ltscale: 1.0,
             cecolor: Color::ByLayer,
             celtype: None,

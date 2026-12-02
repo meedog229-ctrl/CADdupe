@@ -740,6 +740,12 @@ impl LineWorkApp {
             match req {
                 Request::ZoomExtents => self.zoom_extents(),
                 Request::ZoomWindow(r) => self.view.fit(r, self.canvas_rect),
+                Request::RestoreView(r) => {
+                    self.sync_space();
+                    let c = self.canvas_rect;
+                    let s = (c.width() as f64 / r.size().x.max(1e-12)).min(c.height() as f64 / r.size().y.max(1e-12));
+                    self.view = View { center: r.center(), scale: s };
+                }
                 Request::ShowLayers => self.show_layers = true,
                 Request::ShowDraftSettings => self.show_settings = true,
                 Request::ShowProperties => self.show_props = true,
@@ -1747,7 +1753,10 @@ impl LineWorkApp {
                             self.doc.selection.remove(&h);
                         }
                         Some(h) => {
-                            self.doc.selection.insert(h);
+                            // A grouped object brings its whole group.
+                            for m in self.doc.with_group(h) {
+                                self.doc.selection.insert(m);
+                            }
                         }
                         None => self.window_start = Some(w),
                     },
@@ -1880,7 +1889,12 @@ impl LineWorkApp {
     fn finish_window(&mut self, a: Vec2, b: Vec2, remove: bool) {
         let crossing = b.x < a.x; // right-to-left drag = crossing
         self.doc.last_crossing = (crossing && !remove).then(|| Aabb::from_points(a, b));
-        let found = self.doc.select_rect(Aabb::from_points(a, b), crossing);
+        let found: Vec<Handle> = self
+            .doc
+            .select_rect(Aabb::from_points(a, b), crossing)
+            .into_iter()
+            .flat_map(|h| self.doc.with_group(h))
+            .collect();
         for h in found {
             if remove {
                 self.doc.selection.remove(&h);
@@ -2552,6 +2566,7 @@ impl eframe::App for LineWorkApp {
         egui::Panel::bottom("tabs").resizable(false).show(ui, |ui| self.tabs_bar(ui));
         self.sync_space();
         self.doc.active_viewport = self.mspace.map(|m| m.1);
+        self.doc.view_area = Some(self.view.visible(self.canvas_rect));
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| self.canvas(ui));
 
         self.layer_window(&ctx);

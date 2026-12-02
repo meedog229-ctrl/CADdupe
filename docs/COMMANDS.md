@@ -46,6 +46,8 @@ Type a command or its alias at the command line and press Enter or Space. Enter 
 | `INSERT (I)` | Place a block: point, scale, rotation, attribute values |
 | `ATTDEF (ATT)` | Attribute definition (tag, prompt, default) |
 | `EXPLODE (X)` | Blocks into their objects (one level), polylines into lines/arcs |
+| `VIEW (V)` | Named views: Save the current view, Restore, Delete, ? to list |
+| `GROUP (G), UNGROUP` | Name a selection as a group (picking one member selects all); UNGROUP dissolves it |
 | `MOVE (M), COPY (CO)` | Base point → second point (COPY repeats) |
 | `BREAK (BR)` | Remove the part of an object between two points, or split it at one (@) |
 | `JOIN (J)` | Join collinear lines, arcs of one circle, or touching lines/arcs/polylines into one |
@@ -102,6 +104,7 @@ Type a command or its alias at the command line and press Enter or Space. Enter 
 | `EL` | `ELLIPSE` |
 | `EX` | `EXTEND` |
 | `F` | `FILLET` |
+| `G` | `GROUP` |
 | `H` | `HATCH` |
 | `I` | `INSERT` |
 | `J` | `JOIN` |
@@ -136,6 +139,7 @@ Type a command or its alias at the command line and press Enter or Space. Enter 
 | `T` | `MTEXT` |
 | `TR` | `TRIM` |
 | `TX` | `TEXT` |
+| `V` | `VIEW` |
 | `X` | `EXPLODE` |
 | `Z` | `ZOOM` |
 

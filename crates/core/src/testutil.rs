@@ -253,6 +253,19 @@ pub fn sample_drawing() -> Drawing {
         frozen: vec![],
     });
     doc.active_space = 0;
+    // A group of the first two model objects and a named view.
+    let firsts: Vec<_> = doc.drawing().entities.iter().filter(|(_, e)| e.space == 0).map(|(h, _)| *h).take(2).collect();
+    doc.set_group("Pair of things", Some(firsts));
+    doc.set_view(
+        "Detail A",
+        Some(crate::model::NamedView {
+            name: "Detail A".into(),
+            center: v2(5., 5.),
+            width: 40.0,
+            height: 30.0,
+            space: 0,
+        }),
+    );
     doc.set_current_layer(w);
     doc.drawing().clone()
 }

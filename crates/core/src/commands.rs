@@ -23,6 +23,8 @@ const ALIASES: &[(&str, &str)] = &[
     ("TX", "TEXT"),
     ("SN", "SNAP"),
     ("M", "MOVE"),
+    ("V", "VIEW"),
+    ("G", "GROUP"),
     ("S", "STRETCH"),
     ("BR", "BREAK"),
     ("J", "JOIN"),
@@ -115,6 +117,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("INSERT (I)", "Place a block: point, scale, rotation, attribute values"),
     ("ATTDEF (ATT)", "Attribute definition (tag, prompt, default)"),
     ("EXPLODE (X)", "Blocks into their objects (one level), polylines into lines/arcs"),
+    ("VIEW (V)", "Named views: Save the current view, Restore, Delete, ? to list"),
+    ("GROUP (G), UNGROUP", "Name a selection as a group (picking one member selects all); UNGROUP dissolves it"),
     ("MOVE (M), COPY (CO)", "Base point → second point (COPY repeats)"),
     ("BREAK (BR)", "Remove the part of an object between two points, or split it at one (@)"),
     ("JOIN (J)", "Join collinear lines, arcs of one circle, or touching lines/arcs/polylines into one"),
@@ -232,6 +236,9 @@ pub fn create(name: &str) -> Option<Box<dyn Command>> {
         "DXFOUT" => Box::new(FileCmd { msg: "Export DXF file name", make: Request::ExportDxf }),
         "DWGOUT" => Box::new(FileCmd { msg: "Export DWG file name", make: Request::ExportDwg }),
         "CLAYER" => Box::new(CLayerCmd),
+        "VIEW" => Box::new(ViewCmd { op: None }),
+        "GROUP" => Box::new(GroupCmd { name: None }),
+        "UNGROUP" => Box::new(UngroupCmd),
         _ => return None,
     })
 }
@@ -723,6 +730,163 @@ pub fn command_reference_markdown() -> String {
          | Double-click text | Edit it |\n\
          | Double-click inside a layout viewport / outside it | Model space through the viewport / back to paper |\n";
     s
+}
+
+/// VIEW: save the current view under a name, restore or delete one, or list them.
+struct ViewCmd {
+    op: Option<&'static str>,
+}
+
+impl Command for ViewCmd {
+    fn start(&mut self, _cx: &mut Ctx) -> Step {
+        Step::Next(
+            Prompt::point("Enter an option").keywords(&["?", "Save", "Restore", "Delete"]).default_value("Restore"),
+        )
+    }
+
+    fn input(&mut self, input: Input, cx: &mut Ctx) -> Step {
+        let Some(op) = self.op else {
+            let op = match input {
+                Input::Keyword(k) => k,
+                Input::Enter => "Restore",
+                Input::Text(t) if t.trim() == "?" => "?",
+                _ => return Step::Done,
+            };
+            if op == "?" {
+                let names: Vec<String> = cx.doc.drawing().views.values().map(|v| v.name.clone()).collect();
+                cx.message(if names.is_empty() {
+                    "No named views.".into()
+                } else {
+                    format!("Views: {}", names.join(", "))
+                });
+                return Step::Done;
+            }
+            self.op = Some(op);
+            return Step::Next(Prompt::text(format!("Enter view name to {}", op.to_lowercase())));
+        };
+        let Input::Text(t) = input else { return Step::Done };
+        let name = t.trim();
+        if name.is_empty() {
+            return Step::Done;
+        }
+        match op {
+            "Save" => match cx.doc.view_area {
+                Some(a) => {
+                    let v = crate::model::NamedView {
+                        name: name.to_string(),
+                        center: a.center(),
+                        width: a.size().x,
+                        height: a.size().y,
+                        space: cx.doc.active_space,
+                    };
+                    cx.doc.set_view(name, Some(v));
+                    cx.message(format!("View {name} saved."));
+                }
+                None => cx.message("No view to save."),
+            },
+            "Delete" => {
+                if cx.doc.drawing().views.contains_key(&name.to_ascii_uppercase()) {
+                    cx.doc.set_view(name, None);
+                    cx.message(format!("View {name} deleted."));
+                } else {
+                    cx.message(format!("No view named {name}."));
+                }
+            }
+            _ => match cx.doc.drawing().views.get(&name.to_ascii_uppercase()).cloned() {
+                Some(v) => {
+                    if v.space != cx.doc.active_space {
+                        cx.doc.set_active_space(v.space);
+                    }
+                    let half = v2(v.width / 2.0, v.height / 2.0);
+                    cx.requests.push(Request::RestoreView(Aabb::from_points(v.center - half, v.center + half)));
+                }
+                None => cx.message(format!("No view named {name}.")),
+            },
+        }
+        Step::Done
+    }
+
+    fn transactional(&self) -> bool {
+        false
+    }
+}
+
+/// GROUP: name the selection as a group.
+struct GroupCmd {
+    name: Option<String>,
+}
+
+impl Command for GroupCmd {
+    fn start(&mut self, cx: &mut Ctx) -> Step {
+        let n = (1..).map(|i| format!("Group{i}")).find(|n| !cx.doc.drawing().groups.contains_key(n)).unwrap();
+        Step::Next(Prompt::text("Enter group name").default_value(n))
+    }
+
+    fn input(&mut self, input: Input, cx: &mut Ctx) -> Step {
+        if self.name.is_none() {
+            let name = match input {
+                Input::Text(t) if !t.trim().is_empty() => t.trim().to_string(),
+                _ => (1..).map(|i| format!("Group{i}")).find(|n| !cx.doc.drawing().groups.contains_key(n)).unwrap(),
+            };
+            self.name = Some(name);
+            if !cx.doc.selection.is_empty() {
+                return self.finish(cx);
+            }
+            let mut p = Prompt::selection();
+            p.message = "Select objects for the group".into();
+            return Step::Next(p);
+        }
+        match input {
+            Input::Enter => self.finish(cx),
+            _ => Step::Next(Prompt::selection()),
+        }
+    }
+
+    fn transactional(&self) -> bool {
+        false
+    }
+}
+
+impl GroupCmd {
+    fn finish(&mut self, cx: &mut Ctx) -> Step {
+        let members = cx.doc.take_selection();
+        let name = self.name.take().unwrap_or_default();
+        if members.len() < 2 {
+            cx.message("A group needs at least two objects.");
+            return Step::Done;
+        }
+        cx.message(format!("Group {name} created ({} objects).", members.len()));
+        cx.doc.set_group(&name, Some(members));
+        Step::Done
+    }
+}
+
+/// UNGROUP: dissolve the groups of a picked object.
+struct UngroupCmd;
+
+impl Command for UngroupCmd {
+    fn start(&mut self, _cx: &mut Ctx) -> Step {
+        Step::Next(Prompt::entity("Select a grouped object"))
+    }
+
+    fn input(&mut self, input: Input, cx: &mut Ctx) -> Step {
+        if let Input::Entity { handle, .. } = input {
+            let names: Vec<String> =
+                cx.doc.drawing().groups.iter().filter(|(_, m)| m.contains(&handle)).map(|(n, _)| n.clone()).collect();
+            if names.is_empty() {
+                cx.message("That object is not in a group.");
+            }
+            for n in names {
+                cx.doc.set_group(&n, None);
+                cx.message(format!("Group {n} removed."));
+            }
+        }
+        Step::Done
+    }
+
+    fn transactional(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]

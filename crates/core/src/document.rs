@@ -43,6 +43,8 @@ pub struct Document {
     pub last_crossing: Option<Aabb>,
     /// PLINEWID: width of new polylines.
     pub pline_width: f64,
+    /// What the screen shows (set by the app each frame), for VIEW Save.
+    pub view_area: Option<Aabb>,
     /// The viewport model space is being edited through (MSPACE), if any.
     pub active_viewport: Option<Handle>,
     /// HPNAME / HPSCALE / HPANG: hatch pattern defaults.
@@ -95,6 +97,7 @@ impl Document {
             last_crossing: None,
             pline_width: 0.0,
             active_viewport: None,
+            view_area: None,
             last_block: None,
             hatch_pattern: "LINES".into(),
             hatch_scale: 1.0,
@@ -466,6 +469,37 @@ impl Document {
             self.record(h, Some(Object::Entity(e)));
         }
         self.commit();
+    }
+
+    /// Create (Some) or remove (None) a group.
+    pub fn set_group(&mut self, name: &str, members: Option<Vec<Handle>>) {
+        match members {
+            Some(m) => self.drawing.groups.insert(name.to_string(), m),
+            None => self.drawing.groups.remove(name),
+        };
+        self.revision += 1;
+    }
+
+    /// The members of every group `h` belongs to (or just `h`), still existing.
+    pub fn with_group(&self, h: Handle) -> Vec<Handle> {
+        let mut out = vec![h];
+        for members in self.drawing.groups.values().filter(|m| m.contains(&h)) {
+            for m in members {
+                if !out.contains(m) && self.drawing.entities.contains_key(m) {
+                    out.push(*m);
+                }
+            }
+        }
+        out
+    }
+
+    /// Save (Some) or delete (None) a named view.
+    pub fn set_view(&mut self, name: &str, view: Option<crate::model::NamedView>) {
+        match view {
+            Some(v) => self.drawing.views.insert(name.to_ascii_uppercase(), v),
+            None => self.drawing.views.remove(&name.to_ascii_uppercase()),
+        };
+        self.revision += 1;
     }
 
     /// Set (Some) or clear (None) the pen for a palette color in the plot pen table.

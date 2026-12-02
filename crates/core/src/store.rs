@@ -97,6 +97,12 @@ pub fn save(d: &Drawing, settings: &DraftSettings, path: &Path) -> Result<(), St
             for (i, p) in &d.pens {
                 ts.execute(params!["pen", i.to_string(), json(p)?])?;
             }
+            for (name, members) in &d.groups {
+                ts.execute(params!["group", name, json(members)?])?;
+            }
+            for v in d.views.values() {
+                ts.execute(params!["view", v.name, json(v)?])?;
+            }
             for ds in d.dimstyles.values() {
                 ts.execute(params!["dimstyle", ds.name, json(ds)?])?;
             }
@@ -228,6 +234,16 @@ pub fn load(path: &Path) -> Result<(Drawing, Option<DraftSettings>), StoreError>
                     layouts_read = true;
                 }
                 d.layouts.push(l);
+            }
+            if kind == "group" {
+                let m: Vec<crate::model::Handle> =
+                    serde_json::from_str(&data).map_err(|e| StoreError::Corrupt(e.to_string()))?;
+                d.groups.insert(name.clone(), m);
+            }
+            if kind == "view" {
+                let v: crate::model::NamedView =
+                    serde_json::from_str(&data).map_err(|e| StoreError::Corrupt(e.to_string()))?;
+                d.views.insert(v.name.to_ascii_uppercase(), v);
             }
             if kind == "pen" {
                 let p: crate::model::Pen =
@@ -378,6 +394,7 @@ mod tests {
         assert_eq!(back.blocks, all.blocks);
         assert_eq!(back.dimstyles, all.dimstyles);
         assert_eq!(back.text_styles, all.text_styles);
+        assert_eq!((&back.groups, &back.views), (&all.groups, &all.views));
         let mut ls = back.layouts.clone();
         ls.sort_by_key(|l| l.id);
         assert_eq!(ls, all.layouts);

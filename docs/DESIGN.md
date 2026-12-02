@@ -392,6 +392,10 @@ Each new dimension becomes the base for the next.
 
 **Print preview.** PLOT builds the plot job (items in paper millimetres), then asks "Plot now? [Yes/Preview]". `PREVIEW` asks the same questions without the file name. The preview window draws the job's items on a white sheet at the window's scale: paths at their pen width, dots, fills (even-odd ones triangulated with their holes, nonzero pieces each on its own), and clip rectangles as nested clipping painters. It is the same job the PDF/SVG writers receive, and its Plot button writes it.
 
+**Named views and groups.** A named view stores the visible window (center, width, height) and its space. The app publishes what the screen shows each frame for VIEW Save, and Restore fits that window exactly. In DXF views are VIEW table records (plan views; paper views flagged 1).
+
+A group is a name and its member handles. Clicking or windowing any member selects the whole group. In DXF groups are GROUP objects in the ACAD_GROUP dictionary, members listed with 340, and each member names its group as a persistent reactor; ezdxf reports 0 errors and 0 fixes.
+
 **MATCHPROP.** Copies layer, color, linetype, linetype scale and lineweight from a source object to the selected objects. Between objects of the same kind it also copies the text style (text and MTEXT), the dimension style, and the hatch pattern, scale and angle.
 
 ## Leaders (implemented)
