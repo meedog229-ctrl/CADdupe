@@ -1206,6 +1206,7 @@ impl LineWorkApp {
                     ("Lengthen", "LENGTHEN"),
                     ("Mirror", "MIRROR"),
                     ("Array", "ARRAY"),
+                    ("Path Array", "ARRAYPATH"),
                     ("Offset", "OFFSET"),
                     ("Trim", "TRIM"),
                     ("Extend", "EXTEND"),

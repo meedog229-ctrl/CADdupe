@@ -50,6 +50,14 @@ impl Affine2 {
         Affine2 { t: o - m.apply_vec(o), ..m }
     }
 
+    /// `self ∘ first`: apply `first`, then `self`.
+    pub fn compose(&self, first: &Affine2) -> Affine2 {
+        // Columns of the combined matrix: where the axes go under `first`, then `self`.
+        let ex = self.apply_vec(v2(first.a, first.c));
+        let ey = self.apply_vec(v2(first.b, first.d));
+        Affine2 { a: ex.x, b: ey.x, c: ex.y, d: ey.y, t: self.apply(first.t) }
+    }
+
     pub fn apply(&self, p: Vec2) -> Vec2 {
         self.apply_vec(p) + self.t
     }

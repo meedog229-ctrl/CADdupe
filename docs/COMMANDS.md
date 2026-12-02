@@ -57,6 +57,7 @@ Type a command or its alias at the command line and press Enter or Space. Enter 
 | `ROTATE (RO)` | Angle, Copy, or Reference angle → new angle |
 | `SCALE (SC)` | Factor, Copy, or Reference length → new length |
 | `MIRROR (MI)` | Mirror line; optionally erase the source |
+| `ARRAYPATH` | Copies of the selection evenly along a path curve, optionally aligned to it |
 | `ARRAY (AR)` | Rectangular (rows × columns) or Polar (items, fill angle) |
 | `OFFSET (O)` | Parallel copy at a distance or Through a point |
 | `TRIM (TR), EXTEND (EX)` | Quick mode uses every object; cuTting/Boundary to choose |

@@ -951,6 +951,145 @@ impl Command for GripCmd {
     }
 }
 
+// ------------------------------------------------------------------- ARRAYPATH
+
+/// Points and directions at equal arc-length spacing along a curve (`n` items, from its
+/// start to its end; closed curves don't repeat the start).
+pub fn path_stations(path: &Shape, n: usize) -> Option<Vec<(Vec2, f64)>> {
+    let info = edit::path_info(path)?;
+    let size = path.bbox().size().len().max(1e-12);
+    let pts: Vec<Vec2> = path.flatten(size * 1e-8).into_iter().next()?;
+    if pts.len() < 2 || n == 0 {
+        return None;
+    }
+    let mut cum = vec![0.0];
+    for w in pts.windows(2) {
+        cum.push(cum.last().unwrap() + w[0].dist(w[1]));
+    }
+    let total = *cum.last().unwrap();
+    if total <= 0.0 {
+        return None;
+    }
+    let steps = if info.closed { n } else { n.saturating_sub(1).max(1) };
+    let point = |s: f64| -> Vec2 {
+        let i = cum.partition_point(|&c| c < s).clamp(1, pts.len() - 1);
+        let (a, b) = (pts[i - 1], pts[i]);
+        let seg = cum[i] - cum[i - 1];
+        let f = if seg > 0.0 { ((s - cum[i - 1]) / seg).clamp(0.0, 1.0) } else { 0.0 };
+        a.lerp(b, f)
+    };
+    // Direction from a short span centered on the station (one-sided at the ends).
+    let h = total * 1e-4;
+    let at = |s: f64| -> (Vec2, f64) {
+        let (s0, s1) = ((s - h).max(0.0), (s + h).min(total));
+        (point(s), (point(s1) - point(s0)).angle())
+    };
+    Some((0..n).map(|k| at(total * k as f64 / steps as f64)).collect())
+}
+
+/// ARRAYPATH: copies of the selection along a path curve, evenly spaced from its start to its
+/// end; the selection is the first item (it should sit at the path's start). With Align,
+/// each copy turns with the path's direction.
+pub struct ArrayPathCmd {
+    sel: Vec<Handle>,
+    path: Option<Handle>,
+    count: Option<usize>,
+}
+
+impl ArrayPathCmd {
+    pub fn new() -> ArrayPathCmd {
+        ArrayPathCmd { sel: vec![], path: None, count: None }
+    }
+
+    fn prompt(&self) -> Step {
+        Step::Next(if self.sel.is_empty() {
+            Prompt::selection()
+        } else if self.path.is_none() {
+            Prompt::entity("Select path curve")
+        } else if self.count.is_none() {
+            Prompt::new_distance_free("Enter number of items along the path").default_value("6")
+        } else {
+            Prompt::point("Align items to the path").keywords(&["Yes", "No"]).default_value("Yes")
+        })
+    }
+
+    fn build(&self, doc: &Document, align: bool) -> Vec<Entity> {
+        let (Some(ph), Some(n)) = (self.path, self.count) else { return vec![] };
+        let Some(path) = doc.drawing().entities.get(&ph).map(|e| e.shape.clone()) else { return vec![] };
+        let Some(st) = path_stations(&path, n) else { return vec![] };
+        let (p0, a0) = st[0];
+        let mut out = vec![];
+        for &(p, a) in &st[1..] {
+            let mut m = Affine2::translate(p - p0);
+            if align {
+                m = Affine2::rotate_about(p, a - a0).compose(&m);
+            }
+            for (_, e) in entities(doc, &self.sel) {
+                let mut c = e.clone();
+                c.shape = c.shape.transformed(&m);
+                out.push(c);
+            }
+        }
+        out
+    }
+}
+
+impl Default for ArrayPathCmd {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Command for ArrayPathCmd {
+    fn start(&mut self, cx: &mut Ctx) -> Step {
+        if let Some(sel) = pickfirst(cx) {
+            self.sel = sel;
+        }
+        self.prompt()
+    }
+
+    fn input(&mut self, input: Input, cx: &mut Ctx) -> Step {
+        match input {
+            Input::Enter if self.sel.is_empty() => {
+                self.sel = cx.doc.take_selection();
+                if self.sel.is_empty() {
+                    return Step::Done;
+                }
+            }
+            Input::Entity { handle, .. } if self.path.is_none() => {
+                let ok = cx.doc.drawing().entities.get(&handle).is_some_and(|e| edit::path_info(&e.shape).is_some());
+                if ok && !self.sel.contains(&handle) {
+                    self.path = Some(handle);
+                } else {
+                    cx.message("Select a line, arc, circle, polyline, ellipse or spline (not one of the items).");
+                }
+            }
+            Input::Distance(n) if self.path.is_some() && self.count.is_none() => match int_value(n) {
+                Some(n) if n >= 2 => self.count = Some(n),
+                _ => cx.message("Enter a whole number of at least 2."),
+            },
+            Input::Enter if self.path.is_some() && self.count.is_none() => self.count = Some(6),
+            i if self.count.is_some() => {
+                let align = !matches!(i, Input::Keyword("No"));
+                let items = self.build(cx.doc, align);
+                let n = items.len();
+                for e in items {
+                    cx.doc.add_entity(e);
+                }
+                cx.message(format!("{n} object(s) added along the path."));
+                return Step::Done;
+            }
+            Input::Enter => return Step::Done,
+            _ => {}
+        }
+        self.prompt()
+    }
+
+    fn preview(&self, _cursor: Vec2, doc: &Document) -> Vec<Shape> {
+        self.build(doc, true).into_iter().map(|e| e.shape).collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::command::Processor;
@@ -1582,5 +1721,48 @@ impl Command for LengthenCmd {
             _ => {}
         }
         self.prompt()
+    }
+}
+
+#[cfg(test)]
+mod arraypath_tests {
+    use crate::command::Processor;
+    use crate::document::Document;
+    use crate::geom::v2;
+    use crate::model::Shape;
+
+    #[test]
+    fn copies_along_an_arc_aligned() {
+        let mut doc = Document::default();
+        // Quarter circle of radius 10 from (10,0) to (0,10); a short radial tick at its start.
+        let path = doc.add_shape(Shape::Arc {
+            center: v2(0., 0.),
+            radius: 10.0,
+            start: 0.0,
+            end: std::f64::consts::FRAC_PI_2,
+        });
+        let tick = doc.add_shape(Shape::Line { a: v2(10., 0.), b: v2(11., 0.) });
+        doc.selection.insert(tick);
+        let mut p = Processor::default();
+        p.run("ARRAYPATH", &mut doc);
+        p.submit_entity(path, v2(7.07, 7.07), &mut doc);
+        for t in ["3", "y"] {
+            p.submit_text(t, &mut doc, None);
+        }
+        let ticks: Vec<(crate::geom::Vec2, crate::geom::Vec2)> = doc
+            .drawing()
+            .entities
+            .values()
+            .filter_map(|e| match e.shape {
+                Shape::Line { a, b } => Some((a, b)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ticks.len(), 3);
+        // Middle copy at 45°, still pointing outward (radial); last at the arc's end.
+        let mid = ticks[1];
+        let s = 1.0 / 2f64.sqrt();
+        assert!(mid.0.dist(v2(10. * s, 10. * s)) < 1e-3 && mid.1.dist(v2(11. * s, 11. * s)) < 1e-3, "{mid:?}");
+        assert!(ticks[2].0.dist(v2(0., 10.)) < 1e-3 && ticks[2].1.dist(v2(0., 11.)) < 1e-3, "{:?}", ticks[2]);
     }
 }
