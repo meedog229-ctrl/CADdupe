@@ -447,54 +447,6 @@ impl Command for DimStyleCmd {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use crate::command::Processor;
-    use crate::document::Document;
-    use crate::geom::v2;
-    use crate::model::Shape;
-
-    fn values(doc: &Document) -> Vec<String> {
-        doc.drawing()
-            .entities
-            .values()
-            .filter_map(|e| match &e.shape {
-                Shape::Dimension { cache, .. } => cache.iter().find_map(|s| match s {
-                    Shape::Text { value, .. } => Some(value.clone()),
-                    _ => None,
-                }),
-                _ => None,
-            })
-            .collect()
-    }
-
-    #[test]
-    fn dimension_commands() {
-        let mut doc = Document::default();
-        let mut p = Processor::default();
-        for t in ["dli", "0,0", "30,40", "15,60", "dli", "0,0", "30,40", "-10,20", "dal", "0,0", "30,40", "-5,5"] {
-            p.submit_text(t, &mut doc, None);
-        }
-        assert_eq!(values(&doc), vec!["30.00", "40.00", "50.00"], "auto horizontal, auto vertical, aligned");
-        for t in ["dan", "", "0,0", "10,0", "0,10", "5,5"] {
-            p.submit_text(t, &mut doc, None);
-        }
-        let c = doc.add_shape(Shape::Circle { center: v2(100., 0.), radius: 7.5 });
-        p.submit_text("dra", &mut doc, None);
-        p.submit_entity(c, v2(107.5, 0.), &mut doc);
-        p.submit_point(v2(110., 10.), &mut doc);
-        p.submit_text("ddi", &mut doc, None);
-        p.submit_entity(c, v2(107.5, 0.), &mut doc);
-        p.submit_point(v2(90., 0.), &mut doc);
-        assert_eq!(values(&doc)[3..], ["90.00°".to_string(), "R7.50".into(), "⌀15.00".into()]);
-        // Changing the style regenerates every dimension; it's one undo step per command.
-        for t in ["dimdec", "0"] {
-            p.submit_text(t, &mut doc, None);
-        }
-        assert_eq!(values(&doc)[..3], ["30".to_string(), "40".into(), "50".into()]);
-    }
-}
-
 // ------------------------------------------------------------------- QLEADER
 
 /// QLEADER: pick the arrow point and further points (Enter ends), then type the annotation
@@ -570,5 +522,53 @@ impl Command for LeaderCmd {
     fn preview(&self, cursor: Vec2, doc: &Document) -> Vec<Shape> {
         let extra = (!self.typing).then_some(cursor);
         self.shape(doc, extra).into_iter().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::command::Processor;
+    use crate::document::Document;
+    use crate::geom::v2;
+    use crate::model::Shape;
+
+    fn values(doc: &Document) -> Vec<String> {
+        doc.drawing()
+            .entities
+            .values()
+            .filter_map(|e| match &e.shape {
+                Shape::Dimension { cache, .. } => cache.iter().find_map(|s| match s {
+                    Shape::Text { value, .. } => Some(value.clone()),
+                    _ => None,
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn dimension_commands() {
+        let mut doc = Document::default();
+        let mut p = Processor::default();
+        for t in ["dli", "0,0", "30,40", "15,60", "dli", "0,0", "30,40", "-10,20", "dal", "0,0", "30,40", "-5,5"] {
+            p.submit_text(t, &mut doc, None);
+        }
+        assert_eq!(values(&doc), vec!["30.00", "40.00", "50.00"], "auto horizontal, auto vertical, aligned");
+        for t in ["dan", "", "0,0", "10,0", "0,10", "5,5"] {
+            p.submit_text(t, &mut doc, None);
+        }
+        let c = doc.add_shape(Shape::Circle { center: v2(100., 0.), radius: 7.5 });
+        p.submit_text("dra", &mut doc, None);
+        p.submit_entity(c, v2(107.5, 0.), &mut doc);
+        p.submit_point(v2(110., 10.), &mut doc);
+        p.submit_text("ddi", &mut doc, None);
+        p.submit_entity(c, v2(107.5, 0.), &mut doc);
+        p.submit_point(v2(90., 0.), &mut doc);
+        assert_eq!(values(&doc)[3..], ["90.00°".to_string(), "R7.50".into(), "⌀15.00".into()]);
+        // Changing the style regenerates every dimension; it's one undo step per command.
+        for t in ["dimdec", "0"] {
+            p.submit_text(t, &mut doc, None);
+        }
+        assert_eq!(values(&doc)[..3], ["30".to_string(), "40".into(), "50".into()]);
     }
 }
