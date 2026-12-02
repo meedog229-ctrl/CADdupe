@@ -244,19 +244,25 @@ pub fn detect_boundary(shapes: &[Shape], pick: Vec2) -> Option<Vec<Vec<PolyVerte
     let mut cuts: Vec<Vec<f64>> = vec![vec![0.0, 1.0]; segs.len()];
     let cell = (ext.size().len() / (segs.len() as f64).sqrt().max(1.0)).max(eps * 10.0);
     let mut grid: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+    // Cell range of each segment; a pair sharing several cells is tested only in the first
+    // cell they share (the max of their minimum corners), so no "already seen" set is needed.
+    let first_cells: Vec<(i64, i64)> = segs
+        .iter()
+        .map(|s| ((s.0.x.min(s.1.x) / cell).floor() as i64, (s.0.y.min(s.1.y) / cell).floor() as i64))
+        .collect();
     for (i, s) in segs.iter().enumerate() {
         let b = Aabb::from_points(s.0, s.1);
-        for gx in (b.min.x / cell).floor() as i64..=(b.max.x / cell).floor() as i64 {
-            for gy in (b.min.y / cell).floor() as i64..=(b.max.y / cell).floor() as i64 {
+        for gx in first_cells[i].0..=(b.max.x / cell).floor() as i64 {
+            for gy in first_cells[i].1..=(b.max.y / cell).floor() as i64 {
                 grid.entry((gx, gy)).or_default().push(i);
             }
         }
     }
-    let mut seen = std::collections::HashSet::new();
-    for bucket in grid.values() {
+    for (&(cx, cy), bucket) in &grid {
         for (x, &i) in bucket.iter().enumerate() {
             for &j in &bucket[x + 1..] {
-                if !seen.insert((i.min(j), i.max(j))) {
+                let (fi, fj) = (first_cells[i], first_cells[j]);
+                if (fi.0.max(fj.0), fi.1.max(fj.1)) != (cx, cy) {
                     continue;
                 }
                 let (a, b) = (segs[i], segs[j]);
@@ -271,7 +277,7 @@ pub fn detect_boundary(shapes: &[Shape], pick: Vec2) -> Option<Vec<Vec<PolyVerte
 
     // 3. Planar graph with merged nodes.
     let key = |p: Vec2| ((p.x / (eps * 100.0)).round() as i64, (p.y / (eps * 100.0)).round() as i64);
-    let mut node_of: HashMap<(i64, i64), usize> = HashMap::new();
+    let mut node_of: HashMap<(i64, i64), usize> = HashMap::with_capacity(segs.len() * 2);
     let mut nodes: Vec<Vec2> = vec![];
     let mut node = |p: Vec2| -> usize {
         *node_of.entry(key(p)).or_insert_with(|| {
@@ -279,16 +285,18 @@ pub fn detect_boundary(shapes: &[Shape], pick: Vec2) -> Option<Vec<Vec<PolyVerte
             nodes.len() - 1
         })
     };
-    let mut edges = std::collections::BTreeSet::new();
+    let mut edges: Vec<(usize, usize)> = Vec::with_capacity(segs.len() * 2);
     for (s, ts) in segs.iter().zip(cuts.iter_mut()) {
         ts.sort_by(f64::total_cmp);
         for w in ts.windows(2) {
             let (a, b) = (node(s.0.lerp(s.1, w[0])), node(s.0.lerp(s.1, w[1])));
             if a != b {
-                edges.insert((a.min(b), a.max(b)));
+                edges.push((a.min(b), a.max(b)));
             }
         }
     }
+    edges.sort_unstable();
+    edges.dedup();
     let mut adj: Vec<Vec<usize>> = vec![vec![]; nodes.len()];
     for &(a, b) in &edges {
         adj[a].push(b);
@@ -312,24 +320,26 @@ pub fn detect_boundary(shapes: &[Shape], pick: Vec2) -> Option<Vec<Vec<PolyVerte
         nb.sort_by(|&a, &b| (nodes[a] - p).angle().total_cmp(&(nodes[b] - p).angle()));
     }
     // 5. Trace faces: from half-edge u→v, continue with the edge just clockwise of v→u.
-    let mut used: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
+    // used[a][i]: half-edge a → adj[a][i] already belongs to a face.
+    let mut used: Vec<Vec<bool>> = adj.iter().map(|nb| vec![false; nb.len()]).collect();
     let mut faces: Vec<(Vec<usize>, f64)> = vec![];
     for u in 0..nodes.len() {
-        for &v in &adj[u] {
-            if used.contains(&(u, v)) {
+        for i in 0..adj[u].len() {
+            if used[u][i] {
                 continue;
             }
             let mut face = vec![];
-            let (mut a, mut b) = (u, v);
+            let (mut a, mut ai) = (u, i);
             for _ in 0..=2 * edges.len() {
-                if !used.insert((a, b)) {
+                if used[a][ai] {
                     break;
                 }
+                used[a][ai] = true;
                 face.push(a);
+                let b = adj[a][ai];
                 let nb = &adj[b];
                 let k = nb.iter().position(|&x| x == a).unwrap();
-                let next = nb[(k + nb.len() - 1) % nb.len()];
-                (a, b) = (b, next);
+                (a, ai) = (b, (k + nb.len() - 1) % nb.len());
             }
             if face.len() >= 3 {
                 let poly: Vec<Vec2> = face.iter().map(|&i| nodes[i]).collect();

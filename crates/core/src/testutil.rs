@@ -272,6 +272,82 @@ fn perf_10k() {
         println!("DXF {} KB: read {} entities in {:?}", text.len() / 1024, back.entities.len(), t.elapsed());
     }
     println!("1000 find_snap calls (all modes, incl. PER/TAN/INT): {:?} ({hits} hits)", t.elapsed());
+    perf_edits(doc);
+}
+
+/// Whole-drawing editing operations at 10k entities.
+#[cfg(test)]
+fn perf_edits(mut doc: Document) {
+    use crate::command::Processor;
+    use std::time::Instant;
+    let time = |label: &str, t: Instant| println!("{label:<44} {:>10.2?}", t.elapsed());
+    let all = doc.drawing().extents_in(0).unwrap();
+
+    let t = Instant::now();
+    let sel = doc.select_rect(all, false);
+    time(&format!("window select ({} objects)", sel.len()), t);
+
+    let mut p = Processor::default();
+    doc.selection = sel.into_iter().collect();
+    let t = Instant::now();
+    p.run("MOVE", &mut doc);
+    p.submit_text("0,0", &mut doc, None);
+    p.submit_text("@5,5", &mut doc, None);
+    time("MOVE everything", t);
+    let t = Instant::now();
+    doc.undo();
+    time("undo", t);
+    let t = Instant::now();
+    doc.redo();
+    time("redo", t);
+
+    // A square among the tiles: hatching inside it should not cost the whole drawing.
+    let sq = |x: f64, y: f64| crate::model::PolyVertex { p: v2(x, y), bulge: 0.0 };
+    let vertices = vec![sq(605., 605.), sq(615., 605.), sq(615., 615.), sq(605., 615.)];
+    doc.add_shape(Shape::Polyline { vertices, closed: true, width: 0.0 });
+    for (label, pick) in [
+        ("HATCH inside a small square", "610,610"),
+        ("HATCH outside the drawing", "-50,-50"),
+        ("HATCH in open space between tiles", "38,38"),
+    ] {
+        let t = Instant::now();
+        p.run("HATCH", &mut doc);
+        p.submit_text(pick, &mut doc, None);
+        p.submit_text("", &mut doc, None);
+        time(label, t);
+        println!("    {:?}", p.log.iter().rev().find(|l| l.contains("oundary")));
+    }
+
+    let t = Instant::now();
+    let text = crate::dxf::write_dxf(doc.drawing());
+    time(&format!("DXF write ({} KB)", text.len() / 1024), t);
+
+    let dir = std::env::temp_dir().join(format!("lwk-perf-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("p.lwk");
+    let t = Instant::now();
+    crate::store::save(doc.drawing(), &doc.settings, &path).unwrap();
+    time("native save", t);
+    let t = Instant::now();
+    let (d, _) = crate::store::load(&path).unwrap();
+    time("native load", t);
+    let t = Instant::now();
+    let doc2 = Document::new(d);
+    time("open document (resolve + R-tree build)", t);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let t = Instant::now();
+    let (job, _) = crate::plot::plot_model(
+        doc2.drawing(),
+        all,
+        (420.0, 297.0),
+        None,
+        crate::plot::PlotOptions { monochrome: false },
+    );
+    time("plot model", t);
+    let t = Instant::now();
+    let pdf = crate::plot::to_pdf(&job);
+    time(&format!("PDF ({} KB)", pdf.len() / 1024), t);
 }
 
 #[cfg(test)]

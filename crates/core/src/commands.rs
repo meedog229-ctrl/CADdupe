@@ -106,8 +106,9 @@ const COMMANDS: &[(&str, &str)] = &[
     ("REDO", "Redo"),
     ("LAYER (LA)", "Open the layer manager"),
     ("CLAYER", "Set the current layer by name"),
-    ("NEW, OPEN, SAVE, SAVEAS", "Native .lwk files (OPEN also reads .dxf)"),
+    ("NEW, OPEN, SAVE, SAVEAS", "Native .lwk files (OPEN also reads .dxf and, with LibreDWG, .dwg)"),
     ("DXFOUT", "Export a DXF copy"),
+    ("DWGOUT", "Export a DWG (R2000) copy through LibreDWG's dxf2dwg"),
 ];
 
 pub fn resolve_alias(upper: &str) -> &str {
@@ -183,6 +184,7 @@ pub fn create(name: &str) -> Option<Box<dyn Command>> {
         "OPEN" => Box::new(FileCmd { msg: "Enter name of drawing to open", make: Request::Open }),
         "SAVEAS" => Box::new(FileCmd { msg: "Save drawing as", make: Request::SaveAs }),
         "DXFOUT" => Box::new(FileCmd { msg: "Export DXF file name", make: Request::ExportDxf }),
+        "DWGOUT" => Box::new(FileCmd { msg: "Export DWG file name", make: Request::ExportDwg }),
         "CLAYER" => Box::new(CLayerCmd),
         _ => return None,
     })

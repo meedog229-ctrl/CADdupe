@@ -14,6 +14,7 @@ pub mod dim;
 pub mod dim_cmds;
 pub mod document;
 pub mod draw_cmds;
+pub mod dwg;
 pub mod dxf;
 pub mod edit;
 pub mod geom;

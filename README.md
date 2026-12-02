@@ -6,7 +6,7 @@ Built only from public documentation (the DXF reference), open standards and tex
 
 ![Phase 1 entities: polyline with tangent arc, 3-point arc, ellipses, spline, circle, point and justified text](docs/img/phase1-entities.png)
 
-## Status: Phase 4 (layouts and plotting) complete
+## Status: Phase 5 (DWG and performance) complete
 
 | Area | What works |
 |---|---|
@@ -18,13 +18,13 @@ Built only from public documentation (the DXF reference), open standards and tex
 | Linetypes and properties | Built-in linetypes (own definitions) and DXF-loaded patterns, per-object linetype and scale, `LTSCALE`, lineweight display (LWT), Properties palette (Ctrl+1) for layer, color, linetype, lineweight and scale of the selection or of new objects |
 | Layouts and plotting | Model / layout tabs (right-click to rename or delete, + to add), paper sizes A4–A0, Letter, Tabloid; `MVIEW` viewports showing model space at a scale (`VPSCALE` 1:50 style, `VPCENTER`); `PLOT` model space (paper, orientation, scale or Fit) or a layout 1:1 to **PDF** or **SVG**, with lineweights, linetypes, fills, text and per-viewport clipping; monochrome option |
 | Grips | Selected objects show grips (ends, midpoints, centers, quadrants, vertices, axis ends, fit/control points). Click a grip to stretch it; objects sharing that point move together. |
-| Other commands | `ZOOM` (Extents/Window), `U`/`UNDO`/`REDO`, `LAYER`, `CLAYER`, `SNAP`, `POLARANG`, `OSNAP`, `NEW`/`OPEN`/`SAVE`/`SAVEAS`/`DXFOUT`, `HELP` |
+| Other commands | `ZOOM` (Extents/Window), `U`/`UNDO`/`REDO`, `LAYER`, `CLAYER`, `SNAP`, `POLARANG`, `OSNAP`, `NEW`/`OPEN`/`SAVE`/`SAVEAS`/`DXFOUT`/`DWGOUT`, `HELP` |
 | Input | `x,y` · `@dx,dy` · `d<angle` · `@d<angle` · direct distance (a bare number goes along the cursor/polar direction) · keywords by prefix or capital letters · one-shot snap overrides (`END`, `MID`, `TAN`…) · Enter/Space repeats the last command · ↑/↓ recall |
 | Object snaps (F3) | Endpoint, Midpoint, Center, Node, Quadrant, Intersection, Insertion, Perpendicular, Tangent, Nearest. They work on every curve type, splines and ellipses included. |
 | Drafting aids | Ortho (F8), polar tracking with a chosen increment (F10), grid snap (F9), grid display (F7), and a Drafting Settings dialog. Settings are saved with the drawing. |
 | Selection | Pick, window (drag left→right), crossing (drag right→left), Shift to remove, Esc to clear, Del to erase, rollover highlight. At Select objects prompts: `ALL`, `L` (last), `P` (previous). Commands accept a pre-made selection (pickfirst). |
 | Layers | Color, linetype name, lineweight, on/off, freeze, lock, plot; rename/new/delete; all undoable |
-| Files | Native `.lwk` (SQLite, atomic save, bit-exact; v1 files still open). DXF import: ASCII R12 to current, UTF-8 or Windows-1252, mirrored-OCS entities converted; blocks, attributes, hatches (all boundary edge types), dimensions, MTEXT, SOLID. DXF export: R2000 with handles, tables, blocks, anonymous dimension blocks and lineweights; ezdxf's auditor reports 0 errors. |
+| Files | Native `.lwk` (SQLite, atomic save, bit-exact; v1 files still open). DXF import: ASCII R12 to current, UTF-8 or Windows-1252, mirrored-OCS entities converted; blocks, attributes, hatches (all boundary edge types), dimensions, MTEXT, SOLID. DXF export: R2000 with handles, tables, blocks, anonymous dimension blocks and lineweights; ezdxf's auditor reports 0 errors. **DWG:** opened, and exported with `DWGOUT`, through [LibreDWG](https://www.gnu.org/software/libredwg/)'s `dwg2dxf` and `dxf2dwg`, which must be installed separately. They run as a separate process, so a file that crashes the converter can't crash LineWork. |
 
 | Tangent snap (typed `TAN` override) | Polar tracking at 45° |
 |---|---|
@@ -54,10 +54,18 @@ cargo test --workspace
 
 On Linux the runtime needs the usual windowing libraries, e.g. `libxkbcommon-x11-0` and a Vulkan or GL driver. To build without native file dialogs, use `--no-default-features`; File menu items then fall back to typed paths on the command line.
 
-Benchmark: release build, 9,300 mixed entities (splines, ellipses, polylines with arcs, text):
-- flattening everything takes 36 ms, which happens once per zoom level thanks to the cache;
-- the DXF reads in 21 ms;
-- one object snap with all ten modes takes about 0.15 ms.
+DWG files need LibreDWG's command-line tools (GPL-3.0, like LineWork). Many Linux distributions and Homebrew package them; otherwise build them from the LibreDWG release tarball. LineWork looks for `dwg2dxf` and `dxf2dwg` in `$LINEWORK_LIBREDWG`, then on `PATH`, then next to its own executable:
+
+```bash
+LINEWORK_LIBREDWG=/opt/libredwg/bin cargo run --release -p linework -- drawing.dwg
+```
+
+Benchmark: release build, 21,390 mixed entities (splines, ellipses, polylines with arcs, text, blocks, dimensions, hatches):
+- flattening everything takes 44 ms, which happens once per zoom level thanks to the cache;
+- one object snap with all ten modes takes about 0.07 ms;
+- window-selecting everything takes 92 ms, moving it 210 ms, and undo or redo 29 ms;
+- a HATCH pick inside a loop takes 7 ms;
+- native save and load take 50 ms each.
 
 ```bash
 cargo test --release -p linework-core perf_10k -- --ignored --nocapture
@@ -67,6 +75,7 @@ cargo test --release -p linework-core perf_10k -- --ignored --nocapture
 
 ```
 crates/core   linework-core: no GUI dependencies, fully unit-tested
+  dwg.rs        DWG through LibreDWG's converters (child process, timeout, temp files)
   geom.rs       f64 basics: vectors, boxes, line/line, line/circle, circle/circle
   nurbs.rs      B-spline evaluation, flattening, interpolation, knot insertion, split/join
   curve.rs      Prim (segment, arc, elliptical arc, spline): closest point, bbox,

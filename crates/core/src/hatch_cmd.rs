@@ -3,7 +3,7 @@
 use crate::command::{Command, Ctx, Input, Prompt, Step};
 use crate::commands::fmt_len;
 use crate::document::Document;
-use crate::geom::Vec2;
+use crate::geom::{v2, Aabb, Vec2};
 use crate::hatch;
 use crate::model::{PolyVertex, Shape};
 
@@ -28,16 +28,65 @@ impl Default for HatchCmd {
 }
 
 /// Shapes that can bound a hatch (curves, including those inside block references).
-fn boundary_shapes(doc: &Document) -> Vec<Shape> {
+/// Visible boundary candidates of the active space whose boxes touch `region`.
+fn boundary_shapes(doc: &Document, region: Aabb) -> Vec<Shape> {
     let d = doc.drawing();
-    d.entities
-        .values()
+    let mut handles: Vec<_> = doc.index().query(region).collect();
+    handles.sort_unstable();
+    handles
+        .into_iter()
+        .filter_map(|h| d.entities.get(&h))
         .filter(|e| e.space == doc.active_space && d.is_visible(e))
         .filter(|e| {
             !matches!(e.shape, Shape::Hatch { .. } | Shape::Text { .. } | Shape::MText { .. } | Shape::Point { .. })
         })
         .map(|e| e.shape.clone())
         .collect()
+}
+
+/// Boundary detection that grows outward from the pick point instead of building the
+/// planar graph of the whole drawing.
+///
+/// Only objects whose boxes touch a square `R` around the point take part. If the loop
+/// found lies strictly inside `R`, it is the answer for the whole drawing too: every object
+/// left out is disjoint from `R`, so none can cut that face, sit in it as an island, or join
+/// one of its dangling edges into a cycle through it. Otherwise `R` grows ×4 until it
+/// covers the drawing, where the result is exact by definition.
+pub fn boundary_at(doc: &Document, p: Vec2) -> Option<Vec<Vec<PolyVertex>>> {
+    // The index's root box bounds the active space's objects (it may be larger: it covers
+    // every space and hidden layers), which is all both uses below need.
+    let ext = doc.index().bounds()?;
+    // Quick rejections: an enclosed point is inside the extents, and a ray from it in any
+    // direction must cross some boundary candidate before leaving the drawing.
+    if !ext.contains_point(p) {
+        return None;
+    }
+    let far = ext.size().len() * 2.0;
+    for dir in [v2(1., 0.), v2(-1., 0.), v2(0., 1.), v2(0., -1.)] {
+        let ray = crate::curve::Prim::Seg(p, p + dir * far);
+        let hit = boundary_shapes(doc, Aabb::from_points(p, p + dir * far))
+            .iter()
+            .any(|s| s.prims().iter().any(|pr| !crate::curve::intersect(&ray, pr).is_empty()));
+        if !hit {
+            return None;
+        }
+    }
+    let mut half = (ext.size().len() / 64.0).max(1e-6);
+    loop {
+        let region = Aabb::around(p, half);
+        let everything = region.contains(&ext);
+        let found = hatch::detect_boundary(&boundary_shapes(doc, region), p);
+        if everything {
+            return found;
+        }
+        if let Some(loops) = &found {
+            let outer = Shape::Polyline { vertices: loops[0].clone(), closed: true, width: 0.0 }.bbox();
+            if region.inflate(-half * 1e-6).contains(&outer) {
+                return found;
+            }
+        }
+        half *= 4.0;
+    }
 }
 
 impl HatchCmd {
@@ -118,7 +167,7 @@ impl Command for HatchCmd {
     fn input(&mut self, input: Input, cx: &mut Ctx) -> Step {
         use HState::*;
         match (self.state, input) {
-            (Main, Input::Point(p)) => match hatch::detect_boundary(&boundary_shapes(cx.doc), p) {
+            (Main, Input::Point(p)) => match boundary_at(cx.doc, p) {
                 Some(l) => {
                     cx.message(format!("Boundary found ({} loop(s), {} island(s)).", l.len(), l.len() - 1));
                     self.loops.extend(l);
@@ -182,6 +231,41 @@ mod tests {
     use crate::document::Document;
     use crate::geom::v2;
     use crate::model::Shape;
+
+    /// The neighbourhood search must agree with detection over the whole drawing, including
+    /// loops much larger than the first search square and islands far from the pick point.
+    #[test]
+    fn local_boundary_search_matches_global() {
+        let mut doc = Document::default();
+        let l = |a: (f64, f64), b: (f64, f64)| Shape::Line { a: v2(a.0, a.1), b: v2(b.0, b.1) };
+        doc.add_shape(l((0., 0.), (1000., 0.))); // big frame made of four lines
+        doc.add_shape(l((1000., 0.), (1000., 800.)));
+        doc.add_shape(l((1000., 800.), (0., 800.)));
+        doc.add_shape(l((0., 800.), (0., 0.)));
+        doc.add_shape(Shape::Circle { center: v2(900., 700.), radius: 20. }); // far island
+        for i in 0..20 {
+            for j in 0..20 {
+                let c = v2(100. + i as f64 * 20., 100. + j as f64 * 20.);
+                doc.add_shape(Shape::Circle { center: c, radius: 4. });
+            }
+        }
+        doc.add_shape(l((50., 50.), (60., 60.))); // dangling
+        let all: Vec<Shape> = doc.drawing().entities.values().map(|e| e.shape.clone()).collect();
+        for pick in [v2(5., 5.), v2(101., 100.), v2(110., 110.), v2(900., 700.), v2(950., 750.), v2(-5., 5.)] {
+            let norm = |r: Option<Vec<Vec<crate::model::PolyVertex>>>| {
+                r.map(|mut ls| {
+                    ls[1..].sort_by(|a, b| a[0].p.x.total_cmp(&b[0].p.x).then(a[0].p.y.total_cmp(&b[0].p.y)));
+                    ls.iter().map(|l| l.len()).collect::<Vec<_>>()
+                })
+            };
+            assert_eq!(
+                norm(super::boundary_at(&doc, pick)),
+                norm(crate::hatch::detect_boundary(&all, pick)),
+                "pick {pick:?}"
+            );
+        }
+        assert_eq!(super::boundary_at(&doc, v2(5., 5.)).unwrap().len(), 402, "frame + 401 islands");
+    }
 
     #[test]
     fn hatch_pick_point_with_island_and_select_mode() {

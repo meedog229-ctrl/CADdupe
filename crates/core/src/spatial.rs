@@ -38,12 +38,40 @@ impl SpatialIndex {
         }
     }
 
+    /// Change a box without touching the tree; call `rebuild_tree` before the next query.
+    /// For large batches, one bulk load is far cheaper than thousands of remove/inserts.
+    pub(crate) fn set_box_deferred(&mut self, h: Handle, b: Option<Aabb>) {
+        match b {
+            Some(b) => self.boxes.insert(h, b),
+            None => self.boxes.remove(&h),
+        };
+    }
+
+    pub(crate) fn rebuild_tree(&mut self) {
+        self.tree = RTree::bulk_load(self.boxes.iter().map(|(h, b)| item(*h, *b)).collect());
+    }
+
+    /// The stored box of an indexed entity.
+    pub fn box_of(&self, h: Handle) -> Option<Aabb> {
+        self.boxes.get(&h).copied()
+    }
+
     pub fn len(&self) -> usize {
         self.boxes.len()
     }
 
     pub fn is_empty(&self) -> bool {
         self.boxes.is_empty()
+    }
+
+    /// Box around every indexed entity (all spaces, all layers): the tree's root envelope.
+    pub fn bounds(&self) -> Option<Aabb> {
+        if self.boxes.is_empty() {
+            return None;
+        }
+        let e = self.tree.root().envelope();
+        let (lo, hi) = (e.lower(), e.upper());
+        Some(Aabb::from_points(crate::geom::v2(lo[0], lo[1]), crate::geom::v2(hi[0], hi[1])))
     }
 
     /// Handles whose bounding boxes intersect `r`.

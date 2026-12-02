@@ -6,7 +6,7 @@
 |---|---|---|
 | Language | Rust | Memory safety; the kernel and file I/O are pure and testable |
 | GUI | eframe/egui (MIT/Apache) | Immediate mode suits a canvas plus command line; docking panels come later via `egui_dock` |
-| License | GPL-3.0-or-later | LibreDWG (GPLv3) can be linked directly in the DWG phase; dependencies must stay GPL-compatible |
+| License | GPL-3.0-or-later | LibreDWG (GPLv3) is compatible; it is used as an external converter process (see Phase 5). Dependencies must stay GPL-compatible |
 | Native format | SQLite `.lwk` | Atomic saves, schema versioning, incremental saves later |
 | Scale target | ~10k entities interactive | Immediate-mode painting with R-tree culling is enough; GPU batching is deferred |
 | DXF export | R2000 (AC1015), moved up from R12 in Phase 1 | R12 has no ELLIPSE, SPLINE, LWPOLYLINE or lineweights; R2000 is the oldest version that stores them, and almost every consumer reads it |
@@ -282,7 +282,49 @@ The two backends:
 - Read: paper-space objects (`67 1`) go to layout 1. Its name and sheet come from the first non-Model LAYOUT object (paper size `44/45`, inches when `72 = 0`, swapped when rotated). VIEWPORT entities give center, width, height, view center and view height; id 1, the sheet's own overall viewport, is skipped.
 - Write: the first layout is the R2000 paper space (objects with `67 1`, owned by `*Paper_Space`); viewports are written with ids from 2. Further layouts are kept in the native format only.
 
+## Phase 5 algorithms (implemented)
+
+**DWG through LibreDWG, out of process.** `dwg.rs` runs LibreDWG's `dwg2dxf` / `dxf2dwg` programs instead of linking the C library:
+- **Opening a DWG:** `dwg2dxf -y -o tmp/in.dxf file.dwg`, then the ordinary DXF reader. Warnings from the converter's log join the import report.
+- **DWGOUT:** our R2000 DXF goes to `dxf2dwg -y -o tmp/out.dwg`. The result is copied next to the target as `*.dwg.part`, then renamed over it, so a failure never leaves half a file.
+
+Why a separate process:
+- LibreDWG still crashes or loops on some malformed files. In a child process that costs an error message, not the user's session; a converter that runs past 120 s is killed.
+- Building LineWork needs no C toolchain or bindings, and LibreDWG can be upgraded on its own, which matters because its coverage improves with each release.
+- Every entity the DXF reader understands is understood in DWG files too.
+
+How it runs:
+- Both of the converter's output pipes are drained on threads, so a verbose converter can't deadlock on a full pipe.
+- The temporary folder is private (created with `create_dir`, so it never reuses an existing one) and is removed on drop.
+- Programs are found through `$LINEWORK_LIBREDWG`, then `PATH`, then next to the executable, then the usual prefixes.
+- LibreDWG exits 0 after errors it recovers from and 1 on critical ones. A run that exits 0 but writes no output is reported as a failure, with the last lines of its log.
+- A plain SAVE never overwrites the DWG a drawing came from, because LibreDWG's DWG writer is still experimental. SAVE asks for a `.lwk` name instead, and DWGOUT writes a copy on request.
+
+**HATCH boundary search grows outward from the pick point.** Building the planar graph of a whole 21k-entity drawing takes seconds. `boundary_at` first rejects picks outside the R-tree's root box, and picks where one of the four axis rays leaves the drawing without crossing a candidate. Then, for a square R around the point (1/64 of the drawing's diagonal, growing ×4), it detects using only objects whose boxes touch R.
+
+A loop found strictly inside R is exact. Every object left out is disjoint from R, so it cannot cut that face, lie inside it as an island, or join one of its dangling edges into a cycle through it. Otherwise R keeps growing until it covers the drawing. A test checks the local result against whole-drawing detection, including a frame far larger than the first square and an island far from the pick.
+
+Inside detection:
+- A pair of segments sharing several grid cells is tested only in the first cell they share (the max of their minimum cells). This replaces a hash set of tested pairs.
+- Edges are a sorted, de-duplicated `Vec`.
+- Used half-edges are flags parallel to the adjacency lists.
+
+**Undo/redo of large edits.** Each undo record now keeps the entity's bounding box before and after the change, so undo and redo never recompute exact boxes. This matters most for splines, dimensions and block references. From 2000 changes up, the R-tree is bulk-loaded once (STR packing) instead of being updated entry by entry.
+
+Measured on the 21,390-entity benchmark (release, `perf_10k`):
+
+| Operation | Before | After |
+|---|---|---|
+| HATCH pick inside a small loop | 4.6 s | 7 ms |
+| HATCH pick outside the drawing | 4.6 s | 13 µs |
+| HATCH pick in open space among the objects (full search) | 5.5 s | 1.6 s |
+| Undo / redo of moving every object | 160 ms | 29 ms |
+
+Unchanged: MOVE of every object takes 210 ms, window selection of all 92 ms, native save and load 50 ms each, DXF write 210 ms, and opening a document (block/dimension expansion plus the R-tree) 100 ms.
+
 ## Algorithms for the next phases
+
+GPU batching (wgpu) would only pay off well past 100k entities: tessellation is already cached per zoom level, and drawing is culled through the R-tree. Incremental `.lwk` saves would write only the entities changed since the last save (from the version stamps). With full saves at about 50 ms for 21k entities, they aren't needed yet.
 
 ## Roadmap
 
@@ -303,14 +345,13 @@ The two backends:
    - Linetype patterns and lineweight display.
    - DXF writer upgraded to R2000+ (handles, BLOCK_RECORD, OBJECTS).
 4. **Phase 4 — Layouts and plotting (done):** paper space, viewports (model→paper transform plus clipping), and plotting to PDF/SVG at a chosen scale through a vector plot-device trait shared with the screen renderer.
-5. **Phase 5 — DWG and scale:**
-   - DWG via LibreDWG through FFI. GPLv3 is compatible with our GPL license.
-   - GPU (wgpu) batching once drawings exceed ~100k entities.
-   - Incremental `.lwk` saves.
+5. **Phase 5 — DWG and scale (done):**
+   - DWG read and DWGOUT through LibreDWG's converters, run as a separate process.
+   - Local HATCH boundary search, and cheaper undo/redo for large edits.
+   - Later: GPU (wgpu) batching once drawings exceed ~100k entities; incremental `.lwk` saves.
 
 ## Known limitations
 
-- Linetype patterns aren't modelled yet; the names are kept. Lineweights are stored and exported but drawn at 1 px.
 - Polyline widths are stored and exported but not drawn.
 - MTEXT is displayed as plain text in one monospace face: fonts, colors, heights and underlines set by inline codes are ignored, though the codes are kept.
 - Hatches are not associative (they don't follow boundary edits). Fit-point-only spline edges in imported hatches are interpolated by us and may differ slightly from the source program's curve.
@@ -319,7 +360,9 @@ The two backends:
 - PDF and SVG plots use one monospace font for all text. PDF text is limited to the Windows-1252 character set, with ⌀ printed as Ø.
 - EXPLODE works one level at a time. Block definitions aren't part of undo (references are).
 - Binary DXF isn't supported.
-- Text uses one built-in monospace font for every style; real font files come with MTEXT in Phase 3.
+- DWG needs LibreDWG installed (its `dwg2dxf` and `dxf2dwg` programs). DWGOUT writes R2000 only, and LibreDWG calls its DWG writer experimental, so check important files in the program that will receive them. Opening a large DWG blocks the window while it converts.
+- A HATCH pick that encloses nothing, in the middle of a large dense drawing, still builds the whole drawing's planar graph (1.6 s at 21k objects).
+- Text uses one built-in monospace font for every style.
 - Typed angles for ELLIPSE arcs are measured from the X axis, not from the major axis.
 - DXF output is validated with ezdxf's auditor, not yet in other CAD programs.
 - FILLET and CHAMFER work on lines and polyline corners only, not on arcs, circles or splines.

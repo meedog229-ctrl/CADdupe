@@ -16,6 +16,9 @@ pub struct Change {
     pub handle: Handle,
     pub before: Option<Object>,
     pub after: Option<Object>,
+    /// Bounding boxes of entity states, kept so undo/redo need not recompute them.
+    pub before_box: Option<Aabb>,
+    pub after_box: Option<Aabb>,
 }
 
 #[derive(Debug, Clone)]
@@ -147,9 +150,8 @@ impl Document {
     /// Discard everything the open transaction did (Esc during a command).
     pub fn rollback(&mut self) {
         if let Some(tx) = self.open_tx.take() {
-            for c in tx.changes.into_iter().rev() {
-                self.apply(c.handle, c.before);
-            }
+            let n = tx.changes.len();
+            self.apply_all(tx.changes.into_iter().rev().map(|c| (c.handle, c.before, c.before_box)), n);
         }
     }
 
@@ -164,9 +166,7 @@ impl Document {
     pub fn undo(&mut self) -> Option<String> {
         debug_assert!(self.open_tx.is_none(), "undo while a command is running");
         let tx = self.undo.pop()?;
-        for c in tx.changes.iter().rev() {
-            self.apply(c.handle, c.before.clone());
-        }
+        self.apply_all(tx.changes.iter().rev().map(|c| (c.handle, c.before.clone(), c.before_box)), tx.changes.len());
         let label = tx.label.clone();
         self.redo.push(tx);
         self.revision += 1;
@@ -175,9 +175,7 @@ impl Document {
 
     pub fn redo(&mut self) -> Option<String> {
         let tx = self.redo.pop()?;
-        for c in &tx.changes {
-            self.apply(c.handle, c.after.clone());
-        }
+        self.apply_all(tx.changes.iter().map(|c| (c.handle, c.after.clone(), c.after_box)), tx.changes.len());
         let label = tx.label.clone();
         self.undo.push(tx);
         self.revision += 1;
@@ -189,12 +187,31 @@ impl Document {
         self.versions.get(&h).copied().unwrap_or(0)
     }
 
-    fn apply(&mut self, h: Handle, obj: Option<Object>) {
+    /// Apply many changes; big batches update the spatial index with one bulk load.
+    fn apply_all(&mut self, changes: impl Iterator<Item = (Handle, Option<Object>, Option<Aabb>)>, n: usize) {
+        if n < BULK_INDEX_THRESHOLD {
+            changes.for_each(|(h, o, b)| self.apply(h, o, b));
+            return;
+        }
+        for (h, obj, b) in changes {
+            self.edit_counter += 1;
+            self.versions.insert(h, self.edit_counter);
+            self.index.set_box_deferred(h, b);
+            if obj.is_none() {
+                self.selection.remove(&h);
+            }
+            self.drawing.put(h, obj);
+        }
+        self.index.rebuild_tree();
+    }
+
+    /// `b` is the entity's bounding box (None for non-entities and deletions).
+    fn apply(&mut self, h: Handle, obj: Option<Object>, b: Option<Aabb>) {
         self.edit_counter += 1;
         self.versions.insert(h, self.edit_counter);
-        self.index.remove(h);
-        if let Some(Object::Entity(e)) = &obj {
-            self.index.insert(h, e.shape.bbox());
+        match b {
+            Some(b) => self.index.insert(h, b),
+            None => self.index.remove(h),
         }
         if obj.is_none() {
             self.selection.remove(&h);
@@ -213,12 +230,17 @@ impl Document {
             o => o,
         };
         let before = self.drawing.object(handle);
-        self.apply(handle, after.clone());
+        let before_box = self.index.box_of(handle);
+        let after_box = match &after {
+            Some(Object::Entity(e)) => Some(e.shape.bbox()),
+            _ => None,
+        };
+        self.apply(handle, after.clone(), after_box);
         let auto = self.open_tx.is_none();
         if auto {
             self.begin("edit");
         }
-        self.open_tx.as_mut().unwrap().changes.push(Change { handle, before, after });
+        self.open_tx.as_mut().unwrap().changes.push(Change { handle, before, after, before_box, after_box });
         if auto {
             self.commit();
         }
@@ -440,12 +462,18 @@ impl Document {
 
 /// Collapse multiple changes to the same handle into one (first `before`, last `after`),
 /// dropping no-ops like "created then erased".
+/// From this many changes on, undo/redo rebuild the R-tree instead of updating it.
+const BULK_INDEX_THRESHOLD: usize = 2000;
+
 fn coalesce(tx: Transaction) -> Transaction {
     let mut order: Vec<Handle> = vec![];
     let mut merged: HashMap<Handle, Change> = HashMap::new();
     for c in tx.changes {
         match merged.get_mut(&c.handle) {
-            Some(m) => m.after = c.after,
+            Some(m) => {
+                m.after = c.after;
+                m.after_box = c.after_box;
+            }
             None => {
                 order.push(c.handle);
                 merged.insert(c.handle, c);

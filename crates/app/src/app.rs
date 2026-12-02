@@ -12,7 +12,7 @@ use linework_core::model::{
 };
 use linework_core::modify_cmds::GripCmd;
 use linework_core::snap::{resolve_cursor, PolarTrack, Resolved, SnapModes};
-use linework_core::{dxf, store, Aabb, Document, Vec2};
+use linework_core::{dwg, dxf, store, Aabb, Document, Vec2};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -105,17 +105,24 @@ impl LineWorkApp {
 
     fn open_file(&mut self, path: &Path) {
         let mut pending_settings = None;
-        let is_dxf = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dxf"));
-        let result = if is_dxf {
-            std::fs::read(path).map_err(|e| e.to_string()).and_then(|bytes| {
-                dxf::read_dxf(&bytes).map_err(|e| e.to_string()).map(|(d, rep)| {
-                    self.proc.log.push(rep.summary());
-                    for w in rep.warnings.iter().take(5) {
-                        self.proc.log.push(format!("  warning: {w}"));
-                    }
-                    d
-                })
+        let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase());
+        let imported = |r: Result<(Drawing, dxf::DxfReport), String>, log: &mut Vec<String>| {
+            r.map(|(d, rep)| {
+                log.push(rep.summary());
+                for w in rep.warnings.iter().take(5) {
+                    log.push(format!("  warning: {w}"));
+                }
+                d
             })
+        };
+        let result = if ext.as_deref() == Some("dxf") {
+            let r = std::fs::read(path)
+                .map_err(|e| e.to_string())
+                .and_then(|bytes| dxf::read_dxf(&bytes).map_err(|e| e.to_string()));
+            imported(r, &mut self.proc.log)
+        } else if ext.as_deref() == Some("dwg") {
+            self.proc.log.push("Converting DWG with LibreDWG…".into());
+            imported(dwg::Converter::find().read(path).map_err(|e| e.to_string()), &mut self.proc.log)
         } else {
             store::load(path).map_err(|e| e.to_string()).map(|(d, settings)| {
                 pending_settings = settings;
@@ -149,11 +156,14 @@ impl LineWorkApp {
         self.window_start = None;
     }
 
-    /// Save in the format implied by the extension (.dxf → DXF R2000, otherwise native).
+    /// Save in the format implied by the extension (.dxf → DXF R2000, .dwg → DWG R2000
+    /// through LibreDWG, otherwise native).
     fn save_to(&mut self, path: &Path, make_current: bool) -> bool {
-        let is_dxf = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dxf"));
-        let result = if is_dxf {
+        let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase());
+        let result = if ext.as_deref() == Some("dxf") {
             std::fs::write(path, dxf::write_dxf(self.doc.drawing())).map_err(|e| e.to_string())
+        } else if ext.as_deref() == Some("dwg") {
+            dwg::Converter::find().write(self.doc.drawing(), path).map_err(|e| e.to_string())
         } else {
             store::save(self.doc.drawing(), &self.doc.settings, path).map_err(|e| e.to_string())
         };
@@ -192,6 +202,12 @@ impl LineWorkApp {
                 Request::New => self.guard(PendingAction::New, ctx),
                 Request::Open(p) => self.guard(PendingAction::Open(p), ctx),
                 Request::Save => match self.doc.path.clone() {
+                    // LibreDWG's DWG writer is still experimental: never overwrite the
+                    // original DWG on a plain Save; DWGOUT writes a copy on request.
+                    Some(p) if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("dwg")) => {
+                        self.log("This drawing came from a DWG file: save it as .lwk (or use DWGOUT for a DWG copy)");
+                        self.save_as_dialog();
+                    }
                     Some(p) => {
                         self.save_to(&p, true);
                     }
@@ -202,6 +218,9 @@ impl LineWorkApp {
                 }
                 Request::ExportDxf(p) => {
                     self.save_to(&Self::with_ext(p, "dxf"), false);
+                }
+                Request::ExportDwg(p) => {
+                    self.save_to(&Self::with_ext(p, "dwg"), false);
                 }
             }
         }
@@ -382,9 +401,10 @@ impl LineWorkApp {
     #[cfg(feature = "native-dialogs")]
     fn open_dialog(&mut self) {
         if let Some(p) = rfd::FileDialog::new()
-            .add_filter("Drawings", &[store::EXTENSION, "dxf"])
+            .add_filter("Drawings", &[store::EXTENSION, "dxf", "dwg"])
             .add_filter("LineWork drawing", &[store::EXTENSION])
             .add_filter("DXF", &["dxf"])
+            .add_filter("DWG (needs LibreDWG)", &["dwg"])
             .pick_file()
         {
             self.proc.requests.push(Request::Open(p));
@@ -419,6 +439,17 @@ impl LineWorkApp {
     #[cfg(not(feature = "native-dialogs"))]
     fn export_dialog(&mut self) {
         self.proc.run("DXFOUT", &mut self.doc);
+    }
+
+    #[cfg(feature = "native-dialogs")]
+    fn export_dwg_dialog(&mut self) {
+        if let Some(p) = rfd::FileDialog::new().add_filter("DWG R2000", &["dwg"]).save_file() {
+            self.proc.requests.push(Request::ExportDwg(p));
+        }
+    }
+    #[cfg(not(feature = "native-dialogs"))]
+    fn export_dwg_dialog(&mut self) {
+        self.proc.run("DWGOUT", &mut self.doc);
     }
 
     // ------------------------------------------------------------- keyboard
@@ -523,11 +554,14 @@ impl LineWorkApp {
                     self.save_as_dialog();
                 }
                 ui.separator();
-                if ui.button("Import DXF…").clicked() {
+                if ui.button("Import DXF/DWG…").clicked() {
                     self.open_dialog();
                 }
                 if ui.button("Export DXF…").clicked() {
                     self.export_dialog();
+                }
+                if ui.button("Export DWG…").clicked() {
+                    self.export_dwg_dialog();
                 }
                 ui.separator();
                 if ui.button("Exit").clicked() {

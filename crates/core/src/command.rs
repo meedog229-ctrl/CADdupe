@@ -140,6 +140,8 @@ pub enum Request {
     SaveAs(PathBuf),
     /// Write a DXF copy without changing the document's file.
     ExportDxf(PathBuf),
+    /// Write a DWG copy (through LibreDWG) without changing the document's file.
+    ExportDwg(PathBuf),
     ShowLayers,
     /// Open the drafting settings (object snap modes, polar increment, snap spacing).
     ShowDraftSettings,
