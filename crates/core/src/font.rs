@@ -271,7 +271,7 @@ fn parse_jhf(data: &str) -> HashMap<char, Arc<Glyph>> {
         let coord = |c: u8| c as f64 - b'R' as f64;
         let (left, right) = (coord(b[8]), coord(b[9]));
         let mut strokes: Vec<Vec<Vec2>> = vec![vec![]];
-        for pair in b[10..].chunks_exact(2) {
+        for pair in b[10..].as_chunks::<2>().0 {
             if pair == b" R" {
                 strokes.push(vec![]);
             } else {
@@ -579,7 +579,7 @@ pub fn triangulate(polys: &[Vec<Vec2>]) -> (Vec<Vec2>, Vec<u32>) {
         }
         if let Ok(tris) = earcutr::earcut(&data, &hole_idx, 2) {
             let base = verts.len() as u32;
-            verts.extend(data.chunks_exact(2).map(|c| v2(c[0], c[1])));
+            verts.extend(data.as_chunks::<2>().0.iter().map(|c| v2(c[0], c[1])));
             idx.extend(tris.into_iter().map(|t| base + t as u32));
         }
     }
@@ -636,7 +636,9 @@ mod tests {
         assert_eq!(o.contours.len(), 2);
         let area: f64 = o
             .tri_indices
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .map(|t| {
                 let (a, b, c) =
                     (o.tri_vertices[t[0] as usize], o.tri_vertices[t[1] as usize], o.tri_vertices[t[2] as usize]);

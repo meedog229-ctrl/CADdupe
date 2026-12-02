@@ -161,7 +161,7 @@ pub fn pattern_segments(polys: &[Vec<Vec2>], lines: &[PatLine], max_lines: usize
                 }
             }
             ts.sort_by(f64::total_cmp);
-            for span in ts.chunks_exact(2) {
+            for span in ts.as_chunks::<2>().0 {
                 let (t0, t1) = (span[0], span[1]);
                 if period <= 0.0 || pl.dashes.iter().all(|&x| x >= 0.0) {
                     out.push(vec![o + d * t0, o + d * t1]);

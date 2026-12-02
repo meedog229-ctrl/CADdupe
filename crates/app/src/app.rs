@@ -2208,7 +2208,7 @@ type EntityEdit = Box<dyn Fn(&mut Entity)>;
 /// Each loop that lies inside an odd number of others is a hole of its container.
 fn triangulate(polys: &[Vec<Vec2>]) -> Vec<Vec<Vec2>> {
     let (v, idx) = linework_core::font::triangulate(polys);
-    idx.chunks_exact(3).map(|t| t.iter().map(|&i| v[i as usize]).collect()).collect()
+    idx.as_chunks::<3>().0.iter().map(|t| t.iter().map(|&i| v[i as usize]).collect()).collect()
 }
 
 fn mesh_of(tris: &[Vec<Vec2>], view: &View, rect: Rect, color: Color32) -> EShape {
