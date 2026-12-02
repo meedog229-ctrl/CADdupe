@@ -122,6 +122,18 @@ pub enum Shape {
         #[serde(skip)]
         cache: Vec<crate::model::Entity>,
     },
+    /// Area fill: closed boundary loops (even-odd) with a solid fill or pattern lines.
+    Hatch {
+        loops: Vec<Vec<PolyVertex>>,
+        solid: bool,
+        pattern: String,
+        /// Pattern angle (radians) and scale, as chosen by the user (for editing/DXF).
+        angle: f64,
+        scale: f64,
+        /// The pattern's line families in world units.
+        #[serde(default)]
+        lines: Vec<crate::hatch::PatLine>,
+    },
     /// Attribute definition (inside blocks). `text` is a `Text` whose value is the default.
     AttDef {
         tag: String,
@@ -227,6 +239,7 @@ impl Shape {
             Shape::Text { .. } => "TEXT",
             Shape::MText { .. } => "MTEXT",
             Shape::Insert { .. } => "INSERT",
+            Shape::Hatch { .. } => "HATCH",
             Shape::AttDef { .. } => "ATTDEF",
         }
     }
@@ -236,6 +249,22 @@ impl Shape {
         match self {
             Shape::Insert { cache, .. } => cache.iter().flat_map(|e| e.shape.prims()).collect(),
             Shape::AttDef { .. } => vec![],
+            Shape::Hatch { loops, .. } => loops
+                .iter()
+                .flat_map(|l| {
+                    let n = l.len();
+                    (0..n).filter_map(move |i| {
+                        let (v, w) = (l[i], l[(i + 1) % n]);
+                        if v.p == w.p {
+                            return None;
+                        }
+                        Some(match bulge_arc(v.p, w.p, v.bulge) {
+                            Some((c, r, start, sweep)) => Prim::Arc { c, r, start, sweep },
+                            None => Prim::Seg(v.p, w.p),
+                        })
+                    })
+                })
+                .collect(),
             Shape::Line { a, b } => vec![Prim::Seg(*a, *b)],
             Shape::Circle { center, radius } => vec![Prim::Arc { c: *center, r: *radius, start: 0.0, sweep: TAU }],
             Shape::Arc { center, radius, start, end } => {
@@ -279,6 +308,16 @@ impl Shape {
             }
             _ => Box::new(std::iter::empty()),
         }
+    }
+
+    /// Hatch loops as closed polygons, flattened finely relative to the hatch's size.
+    pub fn hatch_polygons(&self) -> Vec<Vec<Vec2>> {
+        let Shape::Hatch { loops, .. } = self else { return vec![] };
+        let size = loops
+            .iter()
+            .flatten()
+            .fold(Aabb::from_points(v2(0., 0.), v2(0., 0.)), |b, v| b.union(Aabb::from_points(v.p, v.p)));
+        crate::hatch::loop_polygons(loops, (size.size().len() * 1e-4).max(1e-9))
     }
 
     /// How an attribute definition looks in a drawing: its tag, in its text style.
@@ -369,6 +408,8 @@ impl Shape {
         match self {
             Shape::Insert { pos, .. } => self.children().map(|c| c.distance_to(p)).fold(pos.dist(p), f64::min),
             Shape::AttDef { .. } => self.attdef_display().map_or(f64::MAX, |t| t.distance_to(p)),
+            // Clicking anywhere inside a hatch picks it.
+            Shape::Hatch { .. } if crate::hatch::inside(&self.hatch_polygons(), p) => 0.0,
             Shape::Point { p: q } => q.dist(p),
             Shape::Text { .. } | Shape::MText { .. } => {
                 let Some(f) = self.box_frame() else { return f64::MAX };
@@ -393,6 +434,7 @@ impl Shape {
         match self {
             Shape::Insert { pos, .. } => r.contains_point(*pos) || self.children().any(|c| c.touches_rect(r)),
             Shape::AttDef { .. } => self.attdef_display().is_some_and(|t| t.touches_rect(r)),
+            Shape::Hatch { .. } if crate::hatch::inside(&self.hatch_polygons(), r.center()) => true,
             Shape::Point { p } => r.contains_point(*p),
             Shape::Text { .. } | Shape::MText { .. } => {
                 let Some(f) = self.box_frame() else { return false };
@@ -474,6 +516,16 @@ impl Shape {
         match self {
             Shape::Point { .. } | Shape::Text { .. } | Shape::MText { .. } | Shape::AttDef { .. } => vec![],
             Shape::Insert { .. } => self.children().flat_map(|c| c.flatten(tol)).collect(),
+            // The boundary (renderers draw the fill/pattern instead).
+            Shape::Hatch { loops, .. } => crate::hatch::loop_polygons(loops, tol)
+                .into_iter()
+                .map(|mut p| {
+                    if let Some(&f) = p.first() {
+                        p.push(f);
+                    }
+                    p
+                })
+                .collect(),
             Shape::Polyline { closed, .. } => {
                 let mut path: Vec<Vec2> = vec![];
                 for pr in self.prims() {
@@ -526,6 +578,9 @@ impl Shape {
                 fin(pos) && fin(scale) && scale.x != 0.0 && scale.y != 0.0 && rotation.is_finite()
             }
             Shape::AttDef { tag, text, .. } => !tag.is_empty() && !tag.contains(' ') && text.is_valid(),
+            Shape::Hatch { loops, scale, .. } => {
+                !loops.is_empty() && loops.iter().all(|l| l.len() >= 2 && l.iter().all(|v| fin(&v.p))) && *scale > 0.0
+            }
             Shape::MText { pos, height, width, rotation, line_spacing, .. } => {
                 fin(pos) && *height > 0.0 && *width >= 0.0 && rotation.is_finite() && *line_spacing > 0.0
             }

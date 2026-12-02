@@ -668,7 +668,7 @@ impl TextCmd {
             }
             Height(p) => Prompt::distance("Specify height", p).default_value(fmt_len(doc.text_height)),
             Rotation { pos, .. } => Prompt::angle("Specify rotation angle of text", pos)
-                .default_value(format!("{}", doc.text_rotation.to_degrees())),
+                .default_value(crate::commands::fmt_deg(doc.text_rotation)),
             Content { .. } => Prompt::text("Enter text (empty line to finish)"),
         })
     }

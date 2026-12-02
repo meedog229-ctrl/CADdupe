@@ -161,6 +161,29 @@ impl Shape {
                 }
                 vec![t]
             }
+            Shape::Hatch { loops, solid, pattern, angle, scale, lines } => {
+                // Bulges can't survive a non-uniform scale: flatten the loops first.
+                let polys = self.hatch_polygons();
+                let loops: Vec<Vec<crate::model::PolyVertex>> = if loops.iter().flatten().any(|v| v.bulge != 0.0) {
+                    polys
+                        .iter()
+                        .map(|p| p.iter().map(|&q| crate::model::PolyVertex { p: m.apply(q), bulge: 0.0 }).collect())
+                        .collect()
+                } else {
+                    loops
+                        .iter()
+                        .map(|l| l.iter().map(|v| crate::model::PolyVertex { p: m.apply(v.p), bulge: 0.0 }).collect())
+                        .collect()
+                };
+                vec![Shape::Hatch {
+                    loops,
+                    solid: *solid,
+                    pattern: pattern.clone(),
+                    angle: m.apply_vec(Vec2::from_polar(1.0, *angle)).angle(),
+                    scale: scale * m.scale(),
+                    lines: lines.iter().map(|l| crate::hatch::map_patline(l, m)).collect(),
+                }]
+            }
             Shape::AttDef { tag, prompt, text, invisible } => text
                 .transformed_affine(m)
                 .into_iter()

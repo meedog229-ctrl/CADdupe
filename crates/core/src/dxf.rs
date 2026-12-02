@@ -564,6 +564,13 @@ fn read_entity(r: &Record, d: &mut Drawing, rep: &mut DxfReport) -> Result<Optio
             }
             Shape::Ellipse { center: r.point(10)?, major: r.point(11)?, ratio: r.f64(40)?.unwrap_or(1.0), start, end }
         }
+        "HATCH" => match read_hatch(r)? {
+            Some(h) => h,
+            None => {
+                rep.warnings.push("Skipped a HATCH with unreadable boundaries".into());
+                return Ok(None);
+            }
+        },
         "SPLINE" => match read_spline(r)? {
             Some(s) => s,
             None => {
@@ -668,6 +675,194 @@ fn read_text(r: &Record, mirrored: bool, rep: &mut DxfReport, vcode: i32) -> Res
         halign,
         valign,
     })
+}
+
+/// Forward-only reader over a record's pairs, for structures where codes repeat in order.
+struct Cursor<'a, 'b> {
+    pairs: &'b [Pair<'a>],
+    i: usize,
+}
+
+impl Cursor<'_, '_> {
+    /// Advance to the next pair with `code` and return its numeric value.
+    fn num(&mut self, code: i32) -> Result<f64, DxfError> {
+        while self.i < self.pairs.len() {
+            let p = &self.pairs[self.i];
+            self.i += 1;
+            if p.code == code {
+                return parse_f64(p);
+            }
+        }
+        Err(DxfError::Truncated)
+    }
+    fn peek(&self) -> Option<i32> {
+        self.pairs.get(self.i).map(|p| p.code)
+    }
+    fn point(&mut self, xcode: i32) -> Result<Vec2, DxfError> {
+        Ok(v2(self.num(xcode)?, self.num(xcode + 10)?))
+    }
+}
+
+/// Points of one boundary edge, in order, with the bulge for arc edges.
+fn hatch_edge(c: &mut Cursor) -> Result<Vec<PolyVertex>, DxfError> {
+    let kind = c.num(72)? as i32;
+    Ok(match kind {
+        1 => {
+            let (a, b) = (c.point(10)?, c.point(11)?);
+            vec![PolyVertex { p: a, bulge: 0.0 }, PolyVertex { p: b, bulge: 0.0 }]
+        }
+        2 => {
+            let (center, r) = (c.point(10)?, c.num(40)?);
+            let (mut a0, mut a1) = (c.num(50)?.to_radians(), c.num(51)?.to_radians());
+            let ccw = c.num(73)? != 0.0;
+            if !ccw {
+                // Clockwise edges store mirrored angles.
+                (a0, a1) = (-a0, -a1);
+            }
+            let sweep = if ccw { crate::curve::sweep_between(a0, a1) } else { crate::curve::sweep_between(a1, a0) };
+            let signed = if ccw { sweep } else { -sweep };
+            let p0 = center + Vec2::from_polar(r, a0);
+            let p1 = center + Vec2::from_polar(r, a0 + signed);
+            vec![PolyVertex { p: p0, bulge: (signed / 4.0).tan() }, PolyVertex { p: p1, bulge: 0.0 }]
+        }
+        3 => {
+            let (center, major) = (c.point(10)?, c.point(11)?);
+            let ratio = c.num(40)?;
+            let (mut t0, mut t1) = (c.num(50)?.to_radians(), c.num(51)?.to_radians());
+            let ccw = c.num(73)? != 0.0;
+            if !ccw {
+                (t0, t1) = (-t1, -t0);
+            }
+            let e = Shape::Ellipse { center, major, ratio, start: normalize_angle(t0), end: normalize_angle(t1) };
+            let mut pts: Vec<PolyVertex> =
+                e.flatten(major.len() * 1e-4)[0].iter().map(|&p| PolyVertex { p, bulge: 0.0 }).collect();
+            if !ccw {
+                pts.reverse();
+            }
+            pts
+        }
+        4 => {
+            let degree = c.num(94)? as usize;
+            let rational = c.num(73)? != 0.0;
+            let _periodic = c.num(74)?;
+            let (nk, nc) = (c.num(95)? as usize, c.num(96)? as usize);
+            let knots = (0..nk).map(|_| c.num(40)).collect::<Result<Vec<_>, _>>()?;
+            let mut ctrl = vec![];
+            let mut weights = vec![];
+            for _ in 0..nc {
+                ctrl.push(c.point(10)?);
+                if rational {
+                    weights.push(c.num(42)?);
+                }
+            }
+            let mut fit = vec![];
+            if c.peek() == Some(97) {
+                let nf = c.num(97)? as usize;
+                for _ in 0..nf {
+                    fit.push(c.point(11)?);
+                }
+                if nf > 0 && c.peek() == Some(12) {
+                    c.point(12)?;
+                    c.point(13)?;
+                }
+            }
+            let mut curve = Nurbs { degree, knots, ctrl, weights };
+            if !curve.is_valid() {
+                // Some writers store only fit points: interpolate them ourselves.
+                match nurbs::interpolate(&fit) {
+                    Some(c) => curve = c,
+                    None => return Ok(vec![]),
+                }
+            }
+            let size = crate::curve::Prim::Spline(&curve).bbox().size().len();
+            crate::curve::Prim::Spline(&curve)
+                .flatten(size * 1e-4)
+                .into_iter()
+                .map(|p| PolyVertex { p, bulge: 0.0 })
+                .collect()
+        }
+        _ => vec![],
+    })
+}
+
+fn read_hatch(r: &Record) -> Result<Option<Shape>, DxfError> {
+    let mut c = Cursor { pairs: &r.pairs, i: 0 };
+    let n_loops = c.num(91)? as usize;
+    let mut loops = vec![];
+    for _ in 0..n_loops {
+        let flags = c.num(92)? as i64;
+        let mut verts: Vec<PolyVertex> = vec![];
+        if flags & 2 != 0 {
+            let has_bulge = c.num(72)? != 0.0;
+            let _closed = c.num(73)?;
+            let n = c.num(93)? as usize;
+            for _ in 0..n {
+                let p = c.point(10)?;
+                let bulge = if has_bulge && c.peek() == Some(42) { c.num(42)? } else { 0.0 };
+                verts.push(PolyVertex { p, bulge });
+            }
+        } else {
+            let n = c.num(93)? as usize;
+            for _ in 0..n {
+                let mut e = hatch_edge(&mut c)?;
+                if e.is_empty() {
+                    continue;
+                }
+                // Chain edges: drop the duplicate joint; flip an edge stored backwards.
+                if let Some(last) = verts.last() {
+                    let (s, t) = (e[0].p, e.last().unwrap().p);
+                    if last.p.dist(t) < last.p.dist(s) {
+                        e.reverse();
+                        let n = e.len();
+                        let bulges: Vec<f64> = e.iter().map(|v| v.bulge).collect();
+                        for k in 0..n {
+                            e[k].bulge = if k + 1 < n { -bulges[k + 1] } else { 0.0 };
+                        }
+                    }
+                    if verts.last().unwrap().p.dist(e[0].p) < 1e-9 * (1.0 + e[0].p.len()) {
+                        verts.pop();
+                    }
+                }
+                verts.extend(e);
+            }
+            if verts.len() > 1 && verts[0].p.dist(verts.last().unwrap().p) < 1e-9 * (1.0 + verts[0].p.len()) {
+                verts.pop();
+            }
+        }
+        // Source-object references follow each loop.
+        if c.peek() == Some(97) {
+            let n = c.num(97)? as usize;
+            for _ in 0..n {
+                c.num(330).ok();
+            }
+        }
+        if verts.len() >= 2 {
+            loops.push(verts);
+        }
+    }
+    if loops.is_empty() {
+        return Ok(None);
+    }
+    let solid = r.int(70)?.unwrap_or(0) & 1 != 0;
+    let pattern = r.str(2).unwrap_or("SOLID").to_string();
+    let angle = r.f64(52)?.unwrap_or(0.0).to_radians();
+    let scale = r.f64(41)?.unwrap_or(1.0);
+    let mut lines = vec![];
+    if !solid {
+        let n = c.num(78).map(|v| v as usize).unwrap_or(0);
+        for _ in 0..n {
+            let a = c.num(53)?.to_radians();
+            let base = v2(c.num(43)?, c.num(44)?);
+            let offset = v2(c.num(45)?, c.num(46)?);
+            let nd = c.num(79)? as usize;
+            let dashes = (0..nd).map(|_| c.num(49)).collect::<Result<Vec<_>, _>>()?;
+            lines.push(crate::hatch::PatLine { angle: a, base, offset, dashes });
+        }
+        if lines.is_empty() {
+            lines = crate::hatch::builtin_lines(&pattern, angle, scale).unwrap_or_default();
+        }
+    }
+    Ok(Some(Shape::Hatch { loops, solid, pattern, angle, scale, lines }))
 }
 
 fn read_spline(r: &Record) -> Result<Option<Shape>, DxfError> {
@@ -1178,6 +1373,52 @@ fn write_entity(w: &mut W, h: Handle, owner: Handle, layer: &str, e: &Entity) {
             w.pair(73, 1);
             w.real(44, *line_spacing);
         }
+        Shape::Hatch { loops, solid, pattern, angle, scale, lines } => {
+            w.pair(100, "AcDbHatch");
+            w.point(10, Vec2::ZERO);
+            w.real(210, 0.0);
+            w.real(220, 0.0);
+            w.real(230, 1.0);
+            w.pair(2, if *solid { "SOLID" } else { pattern.as_str() });
+            w.pair(70, *solid as i32);
+            w.pair(71, 0);
+            w.pair(91, loops.len());
+            for (i, l) in loops.iter().enumerate() {
+                let has_bulge = l.iter().any(|v| v.bulge != 0.0);
+                w.pair(92, if i == 0 { 3 } else { 2 }); // polyline path (+ external for the first)
+                w.pair(72, has_bulge as i32);
+                w.pair(73, 1);
+                w.pair(93, l.len());
+                for v in l {
+                    w.real(10, v.p.x);
+                    w.real(20, v.p.y);
+                    if has_bulge {
+                        w.real(42, v.bulge);
+                    }
+                }
+                w.pair(97, 0);
+            }
+            w.pair(75, 0); // odd parity
+            w.pair(76, 1);
+            if !*solid {
+                w.real(52, angle.to_degrees());
+                w.real(41, *scale);
+                w.pair(77, 0);
+                w.pair(78, lines.len());
+                for pl in lines {
+                    w.real(53, pl.angle.to_degrees());
+                    w.real(43, pl.base.x);
+                    w.real(44, pl.base.y);
+                    w.real(45, pl.offset.x);
+                    w.real(46, pl.offset.y);
+                    w.pair(79, pl.dashes.len());
+                    for d in &pl.dashes {
+                        w.real(49, *d);
+                    }
+                }
+            }
+            w.pair(98, 0);
+        }
         Shape::Text { .. } => {
             let v = write_text_core(w, s);
             w.pair(100, "AcDbText");
@@ -1290,6 +1531,10 @@ mod tests {
         println!("{}\nwarnings: {:?}", rep.summary(), rep.warnings);
         for e in d.entities.values() {
             println!("{} on {} bbox {:?}", e.shape.kind_name(), d.layers[&e.layer].name, e.shape.bbox());
+            if let Shape::Hatch { .. } = &e.shape {
+                let a: f64 = e.shape.hatch_polygons().iter().map(|p| crate::hatch::polygon_area(p).abs()).sum();
+                println!("  hatch area {a:.3}");
+            }
         }
     }
 

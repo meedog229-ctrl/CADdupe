@@ -34,6 +34,10 @@ pub struct Document {
     pub circle_radius: f64,
     /// What the last editing command operated on (`P` at a Select objects prompt).
     pub previous_selection: Vec<Handle>,
+    /// HPNAME / HPSCALE / HPANG: hatch pattern defaults.
+    pub hatch_pattern: String,
+    pub hatch_scale: f64,
+    pub hatch_angle: f64,
     /// INSNAME: the last block inserted.
     pub last_block: Option<String>,
     /// OFFSETDIST, FILLETRAD, CHAMFERA/B.
@@ -77,6 +81,9 @@ impl Document {
             circle_radius: 0.0,
             previous_selection: vec![],
             last_block: None,
+            hatch_pattern: "LINES".into(),
+            hatch_scale: 1.0,
+            hatch_angle: 0.0,
             offset_dist: 1.0,
             fillet_radius: 0.0,
             chamfer: (0.0, 0.0),

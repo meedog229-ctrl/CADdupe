@@ -15,6 +15,8 @@ pub mod draw_cmds;
 pub mod dxf;
 pub mod edit;
 pub mod geom;
+pub mod hatch;
+pub mod hatch_cmd;
 pub mod linetype;
 pub mod model;
 pub mod modify_cmds;

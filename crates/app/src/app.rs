@@ -401,6 +401,7 @@ impl LineWorkApp {
                     ("Point", "POINT"),
                     ("Text", "TEXT"),
                     ("Multiline Text", "MTEXT"),
+                    ("Hatch", "HATCH"),
                 ] {
                     if ui.button(label).clicked() {
                         self.command(cmd);
@@ -513,6 +514,7 @@ impl LineWorkApp {
                 ("⇥ Extend", "EXTEND", "EXTEND (EX)"),
                 ("◜ Fillet", "FILLET", "FILLET (F)"),
                 ("◺ Chamfer", "CHAMFER", "CHAMFER (CHA)"),
+                ("▨ Hatch", "HATCH", "HATCH (H)"),
                 ("⧈ Block", "BLOCK", "BLOCK (B)"),
                 ("⊕ Insert", "INSERT", "INSERT (I)"),
                 ("✸ Explode", "EXPLODE", "EXPLODE (X)"),
@@ -878,6 +880,8 @@ impl LineWorkApp {
         let vis = self.view.visible(rect);
         let mut handles: Vec<Handle> = self.doc.index().query(vis).collect();
         handles.sort_unstable(); // creation order = draw order
+                                 // Hatches go underneath everything else.
+        handles.sort_by_key(|h| !matches!(d.entities.get(h).map(|e| &e.shape), Some(Shape::Hatch { .. })));
         for h in handles {
             let Some(e) = d.entities.get(&h) else { continue };
             if !d.is_visible(e) || !e.shape.touches_rect(&vis) {
@@ -893,7 +897,33 @@ impl LineWorkApp {
             };
             let width = if hovered == Some(h) { lw.max(2.5) } else { lw };
             let stroke = Stroke::new(width, color);
-            if let Shape::Insert { cache, attribs, .. } = &e.shape {
+            if let Shape::Hatch { solid, lines, .. } = &e.shape {
+                let version = self.doc.version_of(h);
+                // Pattern lines closer than 2 px on screen read as a tint, so draw one.
+                let min_gap = lines
+                    .iter()
+                    .map(|l| l.offset.dot(Vec2::from_polar(1.0, l.angle).perp()).abs())
+                    .fold(f64::MAX, f64::min);
+                let tint = !*solid && min_gap * self.view.scale < 2.0;
+                if *solid || tint {
+                    let tris = self.tess.get_with((h, 1), version, || triangulate(&e.shape.hatch_polygons()));
+                    let fill = if tint { color.gamma_multiply(0.35) } else { color };
+                    painter.add(mesh_of(tris, &self.view, rect, fill));
+                }
+                if !*solid && !tint {
+                    let segs = self.tess.get_with((h, 0), version, || {
+                        linework_core::hatch::pattern_segments(&e.shape.hatch_polygons(), lines, 200_000)
+                            .unwrap_or_default()
+                    });
+                    draw_paths(painter, &self.view, rect, segs, stroke, false);
+                }
+                if selected {
+                    for path in e.shape.flatten(self.view.px(0.3)) {
+                        let pts: Vec<Pos2> = path.iter().map(|p| self.view.to_screen(*p, rect)).collect();
+                        painter.extend(EShape::dashed_line(&pts, Stroke::new(1.5, color), 6.0, 4.0));
+                    }
+                }
+            } else if let Shape::Insert { cache, attribs, .. } = &e.shape {
                 let version = self.doc.version_of(h);
                 for (i, child) in cache.iter().enumerate() {
                     let Some(color) = child_color(d, e, child) else { continue };
@@ -1358,10 +1388,26 @@ struct TessCache {
     bucket: i32,
     /// (handle, child index) → (entity version, linetype key, dashed paths). Child 0 is the
     /// entity itself; block references cache each nested entity as child 1, 2, …
-    map: HashMap<(Handle, u32), (u64, u64, Vec<Vec<Vec2>>)>,
+    map: HashMap<(Handle, u32), CachedPaths>,
+    /// Zoom-independent entries (see `get_with`).
+    fixed: HashMap<(Handle, u32), (u64, Paths)>,
 }
 
+type Paths = Vec<Vec<Vec2>>;
+/// (entity version, linetype key, paths)
+type CachedPaths = (u64, u64, Paths);
+
 impl TessCache {
+    /// Cached zoom-independent geometry (hatch patterns, fills), rebuilt when the entity changes.
+    fn get_with(&mut self, h: (Handle, u32), version: u64, build: impl FnOnce() -> Vec<Vec<Vec2>>) -> &Vec<Vec<Vec2>> {
+        // Stored under a key no zoom bucket can produce, so zooming never discards it.
+        let entry = self.fixed.entry(h).or_insert_with(|| (u64::MAX, vec![]));
+        if entry.0 != version {
+            *entry = (version, build());
+        }
+        &entry.1
+    }
+
     /// Flattened (and dashed) paths for an entity. Linetype patterns whose repeat would be
     /// under 4 px on screen are drawn continuous, as CAD programs do.
     fn get(
@@ -1751,4 +1797,48 @@ fn child_color(d: &Drawing, parent: &Entity, child: &Entity) -> Option<u8> {
         Color::ByLayer if on_zero => d.layers.get(&parent.layer).map_or(7, |l| l.color),
         Color::ByLayer => layer.map_or(7, |l| l.color),
     })
+}
+
+/// Triangulate even-odd polygons (outer loop + holes) into triangles (3-point paths).
+/// Each loop that lies inside an odd number of others is a hole of its container.
+fn triangulate(polys: &[Vec<Vec2>]) -> Vec<Vec<Vec2>> {
+    let inside = |p: Vec2, poly: &Vec<Vec2>| linework_core::hatch::inside(std::slice::from_ref(poly), p);
+    let depth: Vec<usize> = polys
+        .iter()
+        .enumerate()
+        .map(|(i, p)| polys.iter().enumerate().filter(|(j, q)| *j != i && !p.is_empty() && inside(p[0], q)).count())
+        .collect();
+    let mut out = vec![];
+    for (i, outer) in polys.iter().enumerate().filter(|(i, _)| depth[*i] % 2 == 0) {
+        // Holes: loops one level deeper that sit inside this outer loop.
+        let holes: Vec<&Vec<Vec2>> = polys
+            .iter()
+            .enumerate()
+            .filter(|(j, h)| depth[*j] == depth[i] + 1 && !h.is_empty() && inside(h[0], outer))
+            .map(|(_, h)| h)
+            .collect();
+        let mut data: Vec<f64> = outer.iter().flat_map(|p| [p.x, p.y]).collect();
+        let mut hole_idx = vec![];
+        for h in &holes {
+            hole_idx.push(data.len() / 2);
+            data.extend(h.iter().flat_map(|p| [p.x, p.y]));
+        }
+        if let Ok(idx) = earcutr::earcut(&data, &hole_idx, 2) {
+            let pt = |k: usize| Vec2 { x: data[2 * k], y: data[2 * k + 1] };
+            out.extend(idx.chunks_exact(3).map(|t| vec![pt(t[0]), pt(t[1]), pt(t[2])]));
+        }
+    }
+    out
+}
+
+fn mesh_of(tris: &[Vec<Vec2>], view: &View, rect: Rect, color: Color32) -> EShape {
+    let mut mesh = egui::epaint::Mesh::default();
+    for t in tris {
+        let base = mesh.vertices.len() as u32;
+        for p in t {
+            mesh.colored_vertex(view.to_screen(*p, rect), color);
+        }
+        mesh.add_triangle(base, base + 1, base + 2);
+    }
+    EShape::mesh(mesh)
 }

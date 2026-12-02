@@ -23,6 +23,8 @@ const ALIASES: &[(&str, &str)] = &[
     ("SN", "SNAP"),
     ("M", "MOVE"),
     ("B", "BLOCK"),
+    ("H", "HATCH"),
+    ("BH", "HATCH"),
     ("I", "INSERT"),
     ("ATT", "ATTDEF"),
     ("X", "EXPLODE"),
@@ -67,6 +69,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("PROPERTIES (PR)", "Properties palette (Ctrl+1): layer, color, linetype, lineweight"),
     ("LTSCALE (LTS)", "Global linetype scale"),
     ("ERASE (E)", "Delete selected objects"),
+    ("HATCH (H)", "Pick internal points or select closed objects; Pattern/Scale/Angle"),
     ("BLOCK (B)", "Define a block from objects (they become a reference)"),
     ("INSERT (I)", "Place a block: point, scale, rotation, attribute values"),
     ("ATTDEF (ATT)", "Attribute definition (tag, prompt, default)"),
@@ -114,6 +117,7 @@ pub fn create(name: &str) -> Option<Box<dyn Command>> {
         "SNAP" => Box::new(SnapCmd),
         "MOVE" => Box::new(TransformCmd::new(XKind::Move)),
         "BLOCK" => Box::new(crate::block_cmds::BlockCmd::new()),
+        "HATCH" => Box::new(crate::hatch_cmd::HatchCmd::new()),
         "INSERT" => Box::new(crate::block_cmds::InsertCmd::new()),
         "ATTDEF" => Box::new(crate::block_cmds::AttDefCmd::new()),
         "EXPLODE" => Box::new(crate::block_cmds::ExplodeCmd),
@@ -144,6 +148,17 @@ pub fn create(name: &str) -> Option<Box<dyn Command>> {
         "CLAYER" => Box::new(CLayerCmd),
         _ => return None,
     })
+}
+
+/// An angle in degrees for prompts: up to 6 decimals, trailing zeros trimmed.
+pub fn fmt_deg(rad: f64) -> String {
+    let s = format!("{:.6}", rad.to_degrees());
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s == "-0" {
+        "0".into()
+    } else {
+        s.into()
+    }
 }
 
 /// Display format for lengths in prompts (LUPREC-like, 4 decimals).

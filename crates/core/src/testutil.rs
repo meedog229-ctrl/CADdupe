@@ -119,6 +119,33 @@ pub fn sample_drawing() -> Drawing {
             fit: vec![],
         },
         Shape::Point { p: v2(-7., -7.) },
+        Shape::Hatch {
+            loops: vec![
+                vec![
+                    PolyVertex { p: v2(0., -20.), bulge: 0.0 },
+                    PolyVertex { p: v2(10., -20.), bulge: 0.5 },
+                    PolyVertex { p: v2(10., -10.), bulge: 0.0 },
+                ],
+                vec![PolyVertex { p: v2(5., -18.), bulge: 1.0 }, PolyVertex { p: v2(6., -18.), bulge: 1.0 }],
+            ],
+            solid: false,
+            pattern: "BRICK".into(),
+            angle: 0.25,
+            scale: 0.5,
+            lines: crate::hatch::builtin_lines("BRICK", 0.25, 0.5).unwrap(),
+        },
+        Shape::Hatch {
+            loops: vec![vec![
+                PolyVertex { p: v2(20., -20.), bulge: 0.0 },
+                PolyVertex { p: v2(30., -20.), bulge: 0.0 },
+                PolyVertex { p: v2(25., -12.), bulge: 0.0 },
+            ]],
+            solid: true,
+            pattern: "SOLID".into(),
+            angle: 0.0,
+            scale: 1.0,
+            lines: vec![],
+        },
         Shape::MText {
             pos: v2(30., 30.),
             height: 2.0,
@@ -228,6 +255,10 @@ fn translate(s: &mut Shape, d: crate::geom::Vec2) {
         }
         Shape::Point { p } => *p += d,
         Shape::Text { pos, .. } | Shape::MText { pos, .. } | Shape::Insert { pos, .. } => *pos += d,
+        Shape::Hatch { loops, lines, .. } => {
+            loops.iter_mut().flatten().for_each(|v| v.p += d);
+            lines.iter_mut().for_each(|l| l.base += d);
+        }
         Shape::AttDef { text, .. } => translate(text, d),
     }
 }

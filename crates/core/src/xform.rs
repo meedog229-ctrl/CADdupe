@@ -145,6 +145,24 @@ impl Shape {
                         .collect(),
                 }
             }
+            Shape::Hatch { loops, solid, pattern, angle, scale, lines } => Shape::Hatch {
+                loops: loops
+                    .iter()
+                    .map(|l| {
+                        l.iter()
+                            .map(|v| crate::model::PolyVertex {
+                                p: m.apply(v.p),
+                                bulge: if flip { -v.bulge } else { v.bulge },
+                            })
+                            .collect()
+                    })
+                    .collect(),
+                solid: *solid,
+                pattern: pattern.clone(),
+                angle: normalize_angle(m.apply_vec(Vec2::from_polar(1.0, *angle)).angle()),
+                scale: scale * s,
+                lines: lines.iter().map(|l| crate::hatch::map_patline(l, m)).collect(),
+            },
             Shape::AttDef { tag, prompt, text, invisible } => Shape::AttDef {
                 tag: tag.clone(),
                 prompt: prompt.clone(),
@@ -240,6 +258,7 @@ impl Shape {
             Shape::Point { p } => vec![*p],
             Shape::Text { pos, .. } | Shape::MText { pos, .. } | Shape::Insert { pos, .. } => vec![*pos],
             Shape::AttDef { text, .. } => text.grips(),
+            Shape::Hatch { .. } => vec![self.bbox().center()],
         }
     }
 
@@ -335,7 +354,11 @@ impl Shape {
                 }
             }
             Shape::Point { .. } => Shape::Point { p },
-            Shape::Text { .. } | Shape::MText { .. } | Shape::Insert { .. } | Shape::AttDef { .. } => moved(self),
+            Shape::Text { .. }
+            | Shape::MText { .. }
+            | Shape::Insert { .. }
+            | Shape::AttDef { .. }
+            | Shape::Hatch { .. } => moved(self),
         };
         out.is_valid().then_some(out)
     }

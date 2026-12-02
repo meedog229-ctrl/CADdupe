@@ -74,6 +74,17 @@ impl Prompt {
         self
     }
     pub fn keywords(mut self, k: &[&'static str]) -> Prompt {
+        // Two options with the same shortcut would make one unreachable by its letter.
+        debug_assert!(
+            {
+                let abbr =
+                    |s: &str| s.chars().filter(|c| c.is_ascii_uppercase() || c.is_ascii_digit()).collect::<String>();
+                let mut a: Vec<String> = k.iter().map(|s| abbr(s)).collect();
+                a.sort();
+                a.windows(2).all(|w| w[0] != w[1])
+            },
+            "ambiguous keyword shortcuts in {k:?}"
+        );
         self.keywords = k.to_vec();
         self
     }
