@@ -1275,3 +1275,207 @@ mod style_tests {
         assert!(after != before, "triplex is wider than simplex");
     }
 }
+
+// ------------------------------------------------------------------- TABLE
+
+/// TABLE: a title (optional), column widths, a row height, then rows of cells separated by
+/// `|` (the first row is the header), and finally the top-left corner. The table is made
+/// of lines and centered MTEXT cells (edit a cell by double-clicking its text), kept
+/// together as a group named TableN.
+pub struct TableCmd {
+    state: TableState,
+    title: String,
+    widths: Vec<f64>,
+    row_h: f64,
+    rows: Vec<Vec<String>>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum TableState {
+    Title,
+    Widths,
+    RowHeight,
+    Rows,
+    Place,
+}
+
+impl TableCmd {
+    pub fn new() -> TableCmd {
+        TableCmd { state: TableState::Title, title: String::new(), widths: vec![], row_h: 0.0, rows: vec![] }
+    }
+
+    fn prompt(&self, doc: &Document) -> Step {
+        Step::Next(match self.state {
+            TableState::Title => Prompt::text("Enter table title <none>"),
+            TableState::Widths => Prompt::text("Enter column widths, comma-separated").default_value("30,30,30"),
+            TableState::RowHeight => {
+                Prompt::new_distance_free("Enter row height").default_value(fmt_len(doc.text_height * 3.0))
+            }
+            TableState::Rows => Prompt::text(if self.rows.is_empty() {
+                "Enter header row: cells separated by | (empty line to finish)".to_string()
+            } else {
+                format!("Enter row {} (empty line to finish)", self.rows.len())
+            }),
+            TableState::Place => Prompt::point("Specify top-left corner of the table"),
+        })
+    }
+
+    /// The table's lines and cell texts with its top-left corner at `at`.
+    fn shapes(&self, doc: &Document, at: Vec2) -> Vec<Shape> {
+        let ncol = self.widths.len().max(1);
+        let total: f64 = self.widths.iter().sum();
+        let h = self.row_h;
+        let th = doc.text_height;
+        let style = doc.drawing().current_style().name.clone();
+        let has_title = !self.title.is_empty();
+        let nrows = self.rows.len() + has_title as usize;
+        let mut out = vec![];
+        let x_at = |c: usize| at.x + self.widths[..c].iter().sum::<f64>();
+        // Horizontal lines (top to bottom).
+        for r in 0..=nrows {
+            let y = at.y - r as f64 * h;
+            out.push(Shape::Line { a: v2(at.x, y), b: v2(at.x + total, y) });
+        }
+        // Verticals: the outer ones full height; inner ones below the title row.
+        let top_inner = at.y - if has_title { h } else { 0.0 };
+        let bottom = at.y - nrows as f64 * h;
+        for c in 0..=ncol {
+            let y0 = if c == 0 || c == ncol { at.y } else { top_inner };
+            out.push(Shape::Line { a: v2(x_at(c), y0), b: v2(x_at(c), bottom) });
+        }
+        let cell = |pos: Vec2, height: f64, text: &str| Shape::MText {
+            pos,
+            height,
+            width: 0.0,
+            rotation: 0.0,
+            attach: 5, // middle center
+            contents: text.to_string(),
+            style: style.clone(),
+            line_spacing: 1.0,
+        };
+        if has_title {
+            out.push(cell(v2(at.x + total / 2.0, at.y - h / 2.0), th * 1.4, &self.title));
+        }
+        for (r, row) in self.rows.iter().enumerate() {
+            let y = top_inner - (r as f64 + 0.5) * h;
+            for (c, text) in row.iter().enumerate().take(ncol) {
+                if !text.trim().is_empty() {
+                    let x = x_at(c) + self.widths[c] / 2.0;
+                    out.push(cell(v2(x, y), th, text.trim()));
+                }
+            }
+        }
+        out
+    }
+}
+
+impl Default for TableCmd {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Command for TableCmd {
+    fn start(&mut self, cx: &mut Ctx) -> Step {
+        self.prompt(cx.doc)
+    }
+
+    fn input(&mut self, input: Input, cx: &mut Ctx) -> Step {
+        use TableState::*;
+        match (self.state, input) {
+            (Title, Input::Text(t)) => {
+                self.title = decode_percent_codes(t.trim());
+                self.state = Widths;
+            }
+            (Title, _) => self.state = Widths,
+            (Widths, input) => {
+                let text = match input {
+                    Input::Text(t) => t,
+                    _ => "30,30,30".into(),
+                };
+                let w: Option<Vec<f64>> =
+                    text.split(',').map(|v| v.trim().parse::<f64>().ok().filter(|x| *x > 0.0)).collect();
+                match w.filter(|w| !w.is_empty()) {
+                    Some(w) => {
+                        self.widths = w;
+                        self.state = RowHeight;
+                    }
+                    None => cx.message("Enter positive widths like 30,40,20."),
+                }
+            }
+            (RowHeight, Input::Distance(h)) if h > 0.0 => {
+                self.row_h = h;
+                self.state = Rows;
+            }
+            (RowHeight, Input::Enter) => {
+                self.row_h = cx.doc.text_height * 3.0;
+                self.state = Rows;
+            }
+            (Rows, Input::Text(t)) if !t.trim().is_empty() => {
+                self.rows.push(t.split('|').map(decode_percent_codes).collect());
+            }
+            (Rows, _) => {
+                if self.rows.is_empty() && self.title.is_empty() {
+                    cx.message("The table needs a title or at least one row.");
+                    return Step::Done;
+                }
+                self.state = Place;
+            }
+            (Place, Input::Point(p)) => {
+                let handles: Vec<Handle> = self.shapes(cx.doc, p).into_iter().map(|s| cx.doc.add_shape(s)).collect();
+                let name =
+                    (1..).map(|i| format!("Table{i}")).find(|n| !cx.doc.drawing().groups.contains_key(n)).unwrap();
+                cx.doc.set_group(&name, Some(handles));
+                cx.message(format!(
+                    "{name} created ({} rows × {} columns); it is grouped.",
+                    self.rows.len(),
+                    self.widths.len()
+                ));
+                return Step::Done;
+            }
+            (_, Input::Enter) => return Step::Done,
+            _ => cx.message("Invalid input."),
+        }
+        self.prompt(cx.doc)
+    }
+
+    fn preview(&self, cursor: Vec2, doc: &Document) -> Vec<Shape> {
+        if self.state == TableState::Place {
+            self.shapes(doc, cursor)
+        } else {
+            vec![]
+        }
+    }
+}
+
+#[cfg(test)]
+mod table_tests {
+    use crate::command::Processor;
+    use crate::document::Document;
+    use crate::model::Shape;
+
+    #[test]
+    fn table_from_rows() {
+        let mut doc = Document::default();
+        let mut p = Processor::default();
+        for t in ["table", "PARTS", "10,30", "6", "No|Description", "1|Bolt M8", "2|Washer", "", "0,0"] {
+            p.submit_text(t, &mut doc, None);
+        }
+        let d = doc.drawing();
+        let lines = d.entities.values().filter(|e| matches!(e.shape, Shape::Line { .. })).count();
+        let texts: Vec<String> = d
+            .entities
+            .values()
+            .filter_map(|e| match &e.shape {
+                Shape::MText { contents, .. } => Some(contents.clone()),
+                _ => None,
+            })
+            .collect();
+        // 4 rows (title + 3) → 5 horizontals; 2 columns → 3 verticals.
+        assert_eq!(lines, 8);
+        assert_eq!(texts, vec!["PARTS", "No", "Description", "1", "Bolt M8", "2", "Washer"]);
+        assert_eq!(d.groups["Table1"].len(), 15, "everything grouped");
+        let ext = d.extents().unwrap();
+        assert!((ext.size().x - 40.0).abs() < 1e-9 && (ext.size().y - 24.0).abs() < 1e-9, "{ext:?}");
+    }
+}

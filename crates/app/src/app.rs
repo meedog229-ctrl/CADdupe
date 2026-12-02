@@ -1181,6 +1181,7 @@ impl LineWorkApp {
                     ("Point", "POINT"),
                     ("Text", "TEXT"),
                     ("Multiline Text", "MTEXT"),
+                    ("Table", "TABLE"),
                     ("Hatch", "HATCH"),
                 ] {
                     if ui.button(label).clicked() {
@@ -1191,6 +1192,9 @@ impl LineWorkApp {
             ui.menu_button("View", |ui| {
                 if ui.button("Zoom Extents").clicked() {
                     self.zoom_extents();
+                }
+                if ui.button("Named Views (VIEW)").clicked() {
+                    self.command("VIEW");
                 }
                 if ui.button("Zoom Window").clicked() {
                     self.command("ZOOM");

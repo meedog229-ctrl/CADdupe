@@ -17,6 +17,7 @@ Type a command or its alias at the command line and press Enter or Space. Enter 
 | `POINT (PO)` | Point object |
 | `TEXT (DT)` | Single-line text; Justify; %%d %%p %%c codes |
 | `MTEXT (T, MT)` | Paragraph text in a box (wraps to its width) |
+| `TABLE (TB)` | Table from a title, column widths, row height and rows of \|-separated cells; grouped |
 | `TEXTEDIT (ED)` | Edit text contents (or double-click a text object) |
 | `STYLE (ST)` | Create or change a text style: font (TrueType or SHX), height, width, oblique angle |
 | `SNAP (SN)` | Grid snap spacing / ON / OFF (F9) |
@@ -138,6 +139,7 @@ Type a command or its alias at the command line and press Enter or Space. Enter 
 | `SPL` | `SPLINE` |
 | `ST` | `STYLE` |
 | `T` | `MTEXT` |
+| `TB` | `TABLE` |
 | `TR` | `TRIM` |
 | `TX` | `TEXT` |
 | `V` | `VIEW` |
