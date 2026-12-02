@@ -652,3 +652,59 @@ impl Command for LtScaleCmd {
         false
     }
 }
+
+/// The command reference (docs/COMMANDS.md), generated from the command and alias tables so
+/// it can't drift from the program. `LWK_BLESS=1 cargo test command_reference` rewrites it.
+pub fn command_reference_markdown() -> String {
+    let mut s = String::from(
+        "# LineWork command reference\n\n\
+         Generated from the program's command table (`crates/core/src/commands.rs`); `HELP` prints the same list.\n\n\
+         Type a command or its alias at the command line and press Enter or Space. Enter or Space on an empty line repeats the last command.\n\n\
+         ## Commands\n\n| Command (alias) | What it does |\n|---|---|\n",
+    );
+    for (name, what) in COMMANDS {
+        s += &format!("| `{name}` | {} |\n", what.replace('|', "\\|"));
+    }
+    s += "\n## Aliases\n\n| Alias | Command |\n|---|---|\n";
+    let mut aliases: Vec<&(&str, &str)> = ALIASES.iter().collect();
+    aliases.sort();
+    for (a, c) in aliases {
+        s += &format!("| `{a}` | `{c}` |\n");
+    }
+    s += "\n## Point input\n\n\
+         | Typed | Meaning |\n|---|---|\n\
+         | `x,y` | Absolute coordinates |\n\
+         | `@dx,dy` | Relative to the last point |\n\
+         | `d<angle` | Polar from the origin (degrees, counter-clockwise from +X) |\n\
+         | `@d<angle` | Polar from the last point |\n\
+         | a bare number | Direct distance entry: that far toward the cursor (along the ortho/polar/tracking direction) |\n\
+         | `END`, `MID`, `CEN`, `NOD`, `QUA`, `INT`, `INS`, `PER`, `TAN`, `NEA` | One-shot object snap for the next point |\n\
+         | keywords | The capital letters shown in `[...]` (for example `C` for `Close`) or any unambiguous prefix |\n\
+         \n## Keys and mouse\n\n\
+         | Key / action | Effect |\n|---|---|\n\
+         | F3 / F7 / F8 / F9 / F10 / F11 | Object snap / grid / ortho / grid snap / polar tracking / object snap tracking |\n\
+         | Tab | Cycle overlapping object snaps |\n\
+         | Esc | Cancel the command, or clear the selection |\n\
+         | Delete | Erase the selection |\n\
+         | Ctrl+Z / Ctrl+Y / Ctrl+S / Ctrl+1 | Undo / redo / save / Properties |\n\
+         | Wheel / middle drag / middle double-click | Zoom about the cursor / pan / zoom extents |\n\
+         | Drag left→right / right→left | Window / crossing selection (Shift removes) |\n\
+         | Click a grip | Stretch it; Enter or Space cycles MOVE, ROTATE, SCALE, MIRROR |\n\
+         | Double-click text | Edit it |\n\
+         | Double-click inside a layout viewport / outside it | Model space through the viewport / back to paper |\n";
+    s
+}
+
+#[cfg(test)]
+mod reference_tests {
+    #[test]
+    fn command_reference_is_current() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/COMMANDS.md");
+        let want = super::command_reference_markdown();
+        if std::env::var_os("LWK_BLESS").is_some() {
+            std::fs::write(&path, &want).unwrap();
+        }
+        let have = std::fs::read_to_string(&path).unwrap_or_default().replace("\r\n", "\n");
+        assert!(have == want, "docs/COMMANDS.md is out of date: run `LWK_BLESS=1 cargo test command_reference`");
+    }
+}

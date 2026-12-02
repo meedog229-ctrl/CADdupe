@@ -118,4 +118,4 @@ crates/app    linework: eframe/egui shell (view, canvas, tessellation cache, pan
 docs/DESIGN.md  architecture, algorithms and roadmap
 ```
 
-See [docs/DESIGN.md](docs/DESIGN.md) for the architecture, algorithms and roadmap.
+See [docs/COMMANDS.md](docs/COMMANDS.md) for every command, alias, input form and shortcut, and [docs/DESIGN.md](docs/DESIGN.md) for the architecture, algorithms and roadmap.

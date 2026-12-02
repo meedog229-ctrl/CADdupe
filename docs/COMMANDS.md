@@ -1,0 +1,149 @@
+# LineWork command reference
+
+Generated from the program's command table (`crates/core/src/commands.rs`); `HELP` prints the same list.
+
+Type a command or its alias at the command line and press Enter or Space. Enter or Space on an empty line repeats the last command.
+
+## Commands
+
+| Command (alias) | What it does |
+|---|---|
+| `LINE (L)` | Draw straight line segments |
+| `CIRCLE (C)` | Circle by center/radius, Diameter, 2P or 3P |
+| `ARC (A)` | 3-point, Start/Center/End, Angle, Radius variants |
+| `PLINE (PL)` | Polyline with line and tangent-arc segments |
+| `ELLIPSE (EL)` | Ellipse or elliptical Arc, by axis or Center |
+| `SPLINE (SPL)` | Spline through fit points, or by control vertices (Method) |
+| `POINT (PO)` | Point object |
+| `TEXT (DT)` | Single-line text; Justify; %%d %%p %%c codes |
+| `MTEXT (T, MT)` | Paragraph text in a box (wraps to its width) |
+| `TEXTEDIT (ED)` | Edit text contents (or double-click a text object) |
+| `STYLE (ST)` | Create or change a text style: font (TrueType or SHX), height, width, oblique angle |
+| `SNAP (SN)` | Grid snap spacing / ON / OFF (F9) |
+| `POLARANG` | Polar tracking increment in degrees (F10 toggles) |
+| `OSNAP (OS)` | Drafting settings: object snap modes (F3 toggles) |
+| `PROPERTIES (PR)` | Properties palette (Ctrl+1): layer, color, linetype, lineweight |
+| `LTSCALE (LTS)` | Global linetype scale |
+| `ERASE (E)` | Delete selected objects |
+| `HATCH (H)` | Pick internal points or select closed objects; Pattern/sCale/Angle |
+| `LAYOUT (LO)` | New/Rename/Delete/Set layouts; Paper size and orientation |
+| `MVIEW (MV)` | Viewport on a layout (two corners or Fit) |
+| `VPSCALE, VPCENTER` | Viewport scale (1:50…) / recenter by picking inside it |
+| `PLOT` | Model space (paper, orientation, scale or Fit) or the current layout to PDF/SVG |
+| `DIMLINEAR (DLI)` | Horizontal/vertical (automatic) or rotated linear dimension |
+| `DIMALIGNED (DAL)` | Dimension parallel to the two points |
+| `DIMANGULAR (DAN)` | Angle between lines, of an arc, on a circle, or by 3 points |
+| `DIMRADIUS (DRA), DIMDIAMETER (DDI)` | Radius / diameter of an arc or circle |
+| `QLEADER (LE)` | Leader: arrow point, more points, Enter, then the note line by line |
+| `DIMSTYLE (D)` | Make a style current or create one; DIMSCALE, DIMASZ, DIMTXT, DIMDEC… |
+| `BLOCK (B)` | Define a block from objects (they become a reference) |
+| `INSERT (I)` | Place a block: point, scale, rotation, attribute values |
+| `ATTDEF (ATT)` | Attribute definition (tag, prompt, default) |
+| `EXPLODE (X)` | Blocks into their objects (one level), polylines into lines/arcs |
+| `MOVE (M), COPY (CO)` | Base point → second point (COPY repeats) |
+| `STRETCH (S)` | Crossing window: points inside move, objects fully inside move whole |
+| `MATCHPROP (MA)` | Copy layer, color, linetype, lineweight (and text/dim style, hatch pattern) from one object to others |
+| `ROTATE (RO)` | Angle, Copy, or Reference angle → new angle |
+| `SCALE (SC)` | Factor, Copy, or Reference length → new length |
+| `MIRROR (MI)` | Mirror line; optionally erase the source |
+| `ARRAY (AR)` | Rectangular (rows × columns) or Polar (items, fill angle) |
+| `OFFSET (O)` | Parallel copy at a distance or Through a point |
+| `TRIM (TR), EXTEND (EX)` | Quick mode uses every object; cuTting/Boundary to choose |
+| `FILLET (F), CHAMFER (CHA)` | Two lines, or every corner of a Polyline |
+| `ZOOM (Z)` | Extents or Window |
+| `U / UNDO` | Undo the last command / several commands |
+| `REDO` | Redo |
+| `LAYER (LA)` | Open the layer manager |
+| `CLAYER` | Set the current layer by name |
+| `NEW, OPEN, SAVE, SAVEAS` | Native .lwk files (OPEN also reads .dxf and, with LibreDWG, .dwg) |
+| `DXFOUT` | Export a DXF copy |
+| `DWGOUT` | Export a DWG (R2000) copy through LibreDWG's dxf2dwg |
+
+## Aliases
+
+| Alias | Command |
+|---|---|
+| `A` | `ARC` |
+| `AR` | `ARRAY` |
+| `ATT` | `ATTDEF` |
+| `B` | `BLOCK` |
+| `BH` | `HATCH` |
+| `C` | `CIRCLE` |
+| `CHA` | `CHAMFER` |
+| `CO` | `COPY` |
+| `CP` | `COPY` |
+| `D` | `DIMSTYLE` |
+| `DAL` | `DIMALIGNED` |
+| `DAN` | `DIMANGULAR` |
+| `DDEDIT` | `TEXTEDIT` |
+| `DDI` | `DIMDIAMETER` |
+| `DLI` | `DIMLINEAR` |
+| `DRA` | `DIMRADIUS` |
+| `DS` | `OSNAP` |
+| `DSETTINGS` | `OSNAP` |
+| `DST` | `DIMSTYLE` |
+| `DT` | `TEXT` |
+| `DXFIN` | `OPEN` |
+| `E` | `ERASE` |
+| `ED` | `TEXTEDIT` |
+| `EL` | `ELLIPSE` |
+| `EX` | `EXTEND` |
+| `F` | `FILLET` |
+| `H` | `HATCH` |
+| `I` | `INSERT` |
+| `L` | `LINE` |
+| `LA` | `LAYER` |
+| `LE` | `QLEADER` |
+| `LEAD` | `QLEADER` |
+| `LO` | `LAYOUT` |
+| `LTS` | `LTSCALE` |
+| `M` | `MOVE` |
+| `MA` | `MATCHPROP` |
+| `MI` | `MIRROR` |
+| `MT` | `MTEXT` |
+| `MV` | `MVIEW` |
+| `O` | `OFFSET` |
+| `OS` | `OSNAP` |
+| `PL` | `PLINE` |
+| `PO` | `POINT` |
+| `PR` | `PROPERTIES` |
+| `PRINT` | `PLOT` |
+| `QSAVE` | `SAVE` |
+| `RO` | `ROTATE` |
+| `S` | `STRETCH` |
+| `SC` | `SCALE` |
+| `SN` | `SNAP` |
+| `SPL` | `SPLINE` |
+| `ST` | `STYLE` |
+| `T` | `MTEXT` |
+| `TR` | `TRIM` |
+| `TX` | `TEXT` |
+| `X` | `EXPLODE` |
+| `Z` | `ZOOM` |
+
+## Point input
+
+| Typed | Meaning |
+|---|---|
+| `x,y` | Absolute coordinates |
+| `@dx,dy` | Relative to the last point |
+| `d<angle` | Polar from the origin (degrees, counter-clockwise from +X) |
+| `@d<angle` | Polar from the last point |
+| a bare number | Direct distance entry: that far toward the cursor (along the ortho/polar/tracking direction) |
+| `END`, `MID`, `CEN`, `NOD`, `QUA`, `INT`, `INS`, `PER`, `TAN`, `NEA` | One-shot object snap for the next point |
+| keywords | The capital letters shown in `[...]` (for example `C` for `Close`) or any unambiguous prefix |
+
+## Keys and mouse
+
+| Key / action | Effect |
+|---|---|
+| F3 / F7 / F8 / F9 / F10 / F11 | Object snap / grid / ortho / grid snap / polar tracking / object snap tracking |
+| Tab | Cycle overlapping object snaps |
+| Esc | Cancel the command, or clear the selection |
+| Delete | Erase the selection |
+| Ctrl+Z / Ctrl+Y / Ctrl+S / Ctrl+1 | Undo / redo / save / Properties |
+| Wheel / middle drag / middle double-click | Zoom about the cursor / pan / zoom extents |
+| Drag left→right / right→left | Window / crossing selection (Shift removes) |
+| Click a grip | Stretch it; Enter or Space cycles MOVE, ROTATE, SCALE, MIRROR |
+| Double-click text | Edit it |
+| Double-click inside a layout viewport / outside it | Model space through the viewport / back to paper |
