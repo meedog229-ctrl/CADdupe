@@ -61,7 +61,7 @@ pub struct LineWorkApp {
     /// since when, already toggled).
     acquired: Vec<Vec2>,
     /// A DWG being converted on a worker thread.
-    converting: Option<(PathBuf, std::sync::mpsc::Receiver<Result<(Drawing, dxf::DxfReport), String>>)>,
+    converting: Option<(PathBuf, std::sync::mpsc::Receiver<ImportResult>)>,
     snap_hover: Option<(Vec2, f64, bool)>,
     show_layers: bool,
     layer_names: HashMap<Handle, String>,
@@ -1844,6 +1844,9 @@ struct TessCache {
     /// Text lines with their glyph geometry (built on first readable draw).
     text: HashMap<(Handle, u32), (u64, std::rc::Rc<TextLines>)>,
 }
+
+/// What a background import delivers.
+type ImportResult = Result<(Drawing, dxf::DxfReport), String>;
 
 /// One displayed line of text: the single-line shape, its box, and its glyphs in world
 /// coordinates (zoom-independent, so built once per edit).
