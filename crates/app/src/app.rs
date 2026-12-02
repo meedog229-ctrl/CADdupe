@@ -67,6 +67,9 @@ pub struct LineWorkApp {
     autosaved_revision: u64,
     /// Drawings recovered from autosaves of earlier sessions that ended abnormally.
     recoveries: Vec<crate::autosave::Recovery>,
+    /// Style dialogs: the style being edited (a working copy until Apply).
+    text_style_dialog: Option<linework_core::font::TextStyle>,
+    dimstyle_dialog: Option<linework_core::dim::DimStyle>,
     /// The Plot dialog's settings while it is open.
     plot_dialog: Option<PlotDialog>,
     /// QP: show Quick Properties beside the selection.
@@ -113,6 +116,8 @@ impl LineWorkApp {
             preview: None,
             quick_props: true,
             plot_dialog: None,
+            text_style_dialog: None,
+            dimstyle_dialog: None,
             autosaved_at: 0.0,
             autosaved_revision: 0,
             recoveries: crate::autosave::orphans(),
@@ -193,6 +198,182 @@ impl LineWorkApp {
             }
             Err(e) => self.log(format!("Cannot open {}: {e}", path.display())),
         }
+    }
+
+    fn open_text_style_dialog(&mut self) {
+        self.text_style_dialog = Some(self.doc.drawing().current_style().clone());
+    }
+
+    fn open_dimstyle_dialog(&mut self) {
+        let d = self.doc.drawing();
+        self.dimstyle_dialog = Some(d.dimstyle(&d.current_dimstyle));
+    }
+
+    /// Text Style dialog: pick a style on the left; edit its font, fixed height, width factor
+    /// and oblique angle; Apply updates every text using it; Set Current makes new text use it.
+    fn text_style_window(&mut self, ctx: &egui::Context) {
+        let Some(mut st) = self.text_style_dialog.take() else { return };
+        let d = self.doc.drawing();
+        let names: Vec<String> = d.text_styles.values().map(|s| s.name.clone()).collect();
+        let current = d.current_style().name.clone();
+        let fonts = linework_core::font::available_fonts();
+        let (mut open, mut apply, mut make_current, mut switch, mut new) = (true, false, false, None, false);
+        egui::Window::new("Text Style").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.strong("Styles");
+                    egui::ScrollArea::vertical().max_height(180.0).id_salt("ts-list").show(ui, |ui| {
+                        for n in &names {
+                            let label = if *n == current { format!("{n}  (current)") } else { n.clone() };
+                            if ui.selectable_label(n.eq_ignore_ascii_case(&st.name), label).clicked() {
+                                switch = Some(n.clone());
+                            }
+                        }
+                    });
+                    if ui.button("New…").clicked() {
+                        new = true;
+                    }
+                });
+                ui.add_space(16.0);
+                egui::Grid::new("ts-fields").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
+                    ui.label("Name");
+                    ui.add_sized([200.0, 20.0], egui::TextEdit::singleline(&mut st.name));
+                    ui.end_row();
+                    ui.label("Font");
+                    egui::ComboBox::from_id_salt("ts-font").width(200.0).selected_text(&st.font).height(320.0).show_ui(
+                        ui,
+                        |ui| {
+                            for f in &fonts {
+                                ui.selectable_value(&mut st.font, f.clone(), f);
+                            }
+                        },
+                    );
+                    ui.end_row();
+                    ui.label("");
+                    ui.label(
+                        egui::RichText::new(format!("→ {}", linework_core::font::resolve_font(&st.font).label))
+                            .weak()
+                            .small(),
+                    );
+                    ui.end_row();
+                    ui.label("Height (0 = ask)");
+                    ui.add(egui::DragValue::new(&mut st.height).range(0.0..=1e6).speed(0.1));
+                    ui.end_row();
+                    ui.label("Width factor");
+                    ui.add(egui::DragValue::new(&mut st.width).range(0.01..=100.0).speed(0.01));
+                    ui.end_row();
+                    ui.label("Oblique angle (°)");
+                    let mut deg = st.oblique.to_degrees();
+                    if ui.add(egui::DragValue::new(&mut deg).range(-85.0..=85.0).speed(0.5)).changed() {
+                        st.oblique = deg.to_radians();
+                    }
+                    ui.end_row();
+                });
+            });
+            ui.separator();
+            ui.horizontal(|ui| {
+                apply = ui.button("Apply").clicked();
+                make_current = ui.button("Set Current").clicked();
+            });
+        });
+        if !open {
+            return;
+        }
+        let valid = !st.name.trim().is_empty();
+        if (apply || make_current) && valid {
+            st.name = st.name.trim().to_string();
+            self.doc.set_text_style(st.clone());
+            if make_current {
+                self.doc.set_current_text_style(&st.name);
+            }
+        }
+        if let Some(n) = switch {
+            st = self.doc.drawing().text_styles[&n.to_ascii_uppercase()].clone();
+        }
+        if new {
+            let n = (1..)
+                .map(|i| format!("Style{i}"))
+                .find(|n| !self.doc.drawing().text_styles.contains_key(&n.to_ascii_uppercase()))
+                .unwrap();
+            st = linework_core::font::TextStyle { name: n, ..st };
+        }
+        self.text_style_dialog = Some(st);
+    }
+
+    /// Dimension Style dialog: every style variable, applied to the style (and so to all
+    /// its dimensions) with Apply; Set Current makes new dimensions use it.
+    fn dimstyle_window(&mut self, ctx: &egui::Context) {
+        let Some(mut ds) = self.dimstyle_dialog.take() else { return };
+        let d = self.doc.drawing();
+        let names: Vec<String> = d.dimstyles.values().map(|s| s.name.clone()).collect();
+        let current = d.current_dimstyle.clone();
+        let (mut open, mut apply, mut make_current, mut switch, mut new) = (true, false, false, None, false);
+        egui::Window::new("Dimension Style").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.strong("Styles");
+                    for n in &names {
+                        let label =
+                            if n.eq_ignore_ascii_case(&current) { format!("{n}  (current)") } else { n.clone() };
+                        if ui.selectable_label(n.eq_ignore_ascii_case(&ds.name), label).clicked() {
+                            switch = Some(n.clone());
+                        }
+                    }
+                    if ui.button("New…").clicked() {
+                        new = true;
+                    }
+                });
+                ui.add_space(16.0);
+                egui::Grid::new("ds-fields").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                    ui.label("Name");
+                    ui.add_sized([150.0, 20.0], egui::TextEdit::singleline(&mut ds.name));
+                    ui.end_row();
+                    let f = |ui: &mut egui::Ui, label: &str, v: &mut f64| {
+                        ui.label(label);
+                        ui.add(egui::DragValue::new(v).range(0.0..=1e6).speed(0.05).max_decimals(4));
+                        ui.end_row();
+                    };
+                    f(ui, "Overall scale (DIMSCALE)", &mut ds.scale);
+                    f(ui, "Arrow size (DIMASZ)", &mut ds.arrow);
+                    f(ui, "Text height (DIMTXT)", &mut ds.text_height);
+                    f(ui, "Text gap (DIMGAP)", &mut ds.gap);
+                    f(ui, "Extension offset (DIMEXO)", &mut ds.ext_offset);
+                    f(ui, "Extension beyond (DIMEXE)", &mut ds.ext_extend);
+                    f(ui, "Center mark (DIMCEN)", &mut ds.center_mark);
+                    f(ui, "Baseline spacing (DIMDLI)", &mut ds.baseline);
+                    ui.label("Decimal places (DIMDEC)");
+                    ui.add(egui::DragValue::new(&mut ds.decimals).range(0..=8));
+                    ui.end_row();
+                });
+            });
+            ui.separator();
+            ui.horizontal(|ui| {
+                apply = ui.button("Apply").clicked();
+                make_current = ui.button("Set Current").clicked();
+            });
+        });
+        if !open {
+            return;
+        }
+        if (apply || make_current) && !ds.name.trim().is_empty() && ds.scale > 0.0 && ds.text_height > 0.0 {
+            ds.name = ds.name.trim().to_string();
+            self.doc.set_dimstyle(ds.clone());
+            if make_current {
+                self.doc.set_current_dimstyle(&ds.name);
+            }
+        }
+        if let Some(n) = switch {
+            let d = self.doc.drawing();
+            ds = d.dimstyle(&n);
+        }
+        if new {
+            let n = (1..)
+                .map(|i| format!("DimStyle{i}"))
+                .find(|n| !self.doc.drawing().dimstyles.contains_key(&n.to_ascii_uppercase()))
+                .unwrap();
+            ds = linework_core::dim::DimStyle { name: n, ..ds };
+        }
+        self.dimstyle_dialog = Some(ds);
     }
 
     fn open_plot_dialog(&mut self) {
@@ -1047,11 +1228,14 @@ impl LineWorkApp {
                     ("Ordinate", "DIMORDINATE"),
                     ("Baseline", "DIMBASELINE"),
                     ("Continue", "DIMCONTINUE"),
-                    ("Dimension Style", "DIMSTYLE"),
                 ] {
                     if ui.button(label).clicked() {
                         self.command(cmd);
                     }
+                }
+                ui.separator();
+                if ui.button("Dimension Style…").clicked() {
+                    self.open_dimstyle_dialog();
                 }
             });
             ui.menu_button("Layout", |ui| {
@@ -1060,7 +1244,6 @@ impl LineWorkApp {
                     ("Viewport", "MVIEW"),
                     ("Viewport Scale", "VPSCALE"),
                     ("Recenter Viewport", "VPCENTER"),
-                    ("Plot…", "PLOT"),
                 ] {
                     if ui.button(label).clicked() {
                         self.command(cmd);
@@ -1087,7 +1270,10 @@ impl LineWorkApp {
                     self.show_props = true;
                 }
                 if ui.button("Text Style…").clicked() {
-                    self.command("STYLE");
+                    self.open_text_style_dialog();
+                }
+                if ui.button("Dimension Style…").clicked() {
+                    self.open_dimstyle_dialog();
                 }
                 if ui.button("Drafting Settings…").clicked() {
                     self.show_settings = true;
@@ -2353,6 +2539,8 @@ impl eframe::App for LineWorkApp {
         self.recovery_window(&ctx);
         self.preview_window(&ctx);
         self.plot_dialog_window(&ctx);
+        self.text_style_window(&ctx);
+        self.dimstyle_window(&ctx);
         self.handle_global_keys(&ctx);
 
         egui::Panel::top("menu").show(ui, |ui| {

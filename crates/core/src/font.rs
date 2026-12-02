@@ -432,6 +432,25 @@ fn load_outline(path: &Path) -> Option<Arc<Font>> {
         .clone()
 }
 
+/// Font choices for a style: the stroke fonts by their CAD names, then every installed
+/// TrueType/OpenType file (lower-case file names, sorted).
+pub fn available_fonts() -> Vec<String> {
+    let mut v: Vec<String> =
+        ["txt.shx", "simplex.shx", "romans.shx", "romand.shx", "romant.shx", "italic.shx", "greeks.shx", "scripts.shx"]
+            .map(String::from)
+            .to_vec();
+    let mut ttf: Vec<String> = font_files().keys().cloned().collect();
+    ttf.sort();
+    // Arial and friends are offered even when only a substitute is installed.
+    for common in ["arial.ttf", "arialbd.ttf", "times.ttf", "cour.ttf", "calibri.ttf"] {
+        if !ttf.iter().any(|f| f == common) {
+            ttf.insert(0, common.to_string());
+        }
+    }
+    v.extend(ttf);
+    v
+}
+
 /// A sans-serif outline font for characters the stroke fonts lack (accents, ½, CJK …).
 fn fallback_outline() -> Option<Arc<Font>> {
     static FB: OnceLock<Option<Arc<Font>>> = OnceLock::new();
