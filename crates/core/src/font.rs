@@ -531,6 +531,7 @@ fn registry() -> &'static RwLock<HashMap<String, Arc<StyleFont>>> {
 /// Make the registry match a drawing's text styles (keys are upper-case names).
 pub fn register_styles<'a>(styles: impl IntoIterator<Item = &'a TextStyle>) {
     let mut map = registry().write().unwrap();
+    GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     for s in styles {
         let key = s.name.to_uppercase();
         SPECS.write().unwrap().insert(key.clone(), s.font.clone());
@@ -542,7 +543,34 @@ pub fn register_styles<'a>(styles: impl IntoIterator<Item = &'a TextStyle>) {
     }
 }
 
+/// Bumped whenever the registry changes, so per-thread lookup caches know to refresh.
+static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn style_font(style: &str) -> Arc<StyleFont> {
+    // Text measuring asks for the same few styles millions of times: remember the answers
+    // per thread (keyed by the exact name) until the registry changes.
+    thread_local! {
+        static CACHE: std::cell::RefCell<(u64, HashMap<String, Arc<StyleFont>>)> = Default::default();
+    }
+    let generation = GENERATION.load(std::sync::atomic::Ordering::Acquire);
+    if let Some(f) = CACHE.with(|c| {
+        let c = c.borrow();
+        (c.0 == generation).then(|| c.1.get(style).cloned()).flatten()
+    }) {
+        return f;
+    }
+    let f = style_font_uncached(style);
+    CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.0 != generation {
+            *c = (generation, HashMap::new());
+        }
+        c.1.insert(style.to_string(), f.clone());
+    });
+    f
+}
+
+fn style_font_uncached(style: &str) -> Arc<StyleFont> {
     let map = registry().read().unwrap();
     if let Some(f) = map.get(&style.to_uppercase()).or_else(|| map.get("STANDARD")) {
         return f.clone();

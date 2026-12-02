@@ -385,6 +385,77 @@ pub fn detect_boundary(shapes: &[Shape], pick: Vec2) -> Option<Vec<Vec<PolyVerte
     Some(loops.into_iter().map(|l| l.into_iter().map(|p| PolyVertex { p, bulge: 0.0 }).collect()).collect())
 }
 
+/// Flattened polygons of loops at a tolerance relative to their size.
+fn loops_flat(loops: &[Vec<PolyVertex>]) -> Vec<Vec<Vec2>> {
+    let pts: Vec<Vec2> = loops.iter().flatten().map(|v| v.p).collect();
+    let size = pts.iter().map(|p| Aabb::around(*p, 0.0)).reduce(Aabb::union).map_or(1.0, |b| b.size().len());
+    loop_polygons(loops, (size * 1e-4).max(1e-9))
+}
+
+/// A point well inside the filled region of `loops` (even-odd): scan a few horizontal
+/// lines and take the middle of the widest filled span.
+pub fn interior_point(loops: &[Vec<PolyVertex>]) -> Option<Vec2> {
+    let polys = loops_flat(loops);
+    let pts: Vec<Vec2> = polys.iter().flatten().copied().collect();
+    let bb = pts.iter().map(|p| Aabb::around(*p, 0.0)).reduce(Aabb::union)?;
+    let mut best: Option<(f64, Vec2)> = None;
+    for k in [0.5, 0.31, 0.69, 0.17, 0.83] {
+        // Slightly off the round fractions so the scan line rarely passes through a vertex.
+        let y = bb.min.y + bb.size().y * (k + 1.234e-4);
+        let mut xs: Vec<f64> = vec![];
+        for poly in &polys {
+            for (i, a) in poly.iter().enumerate() {
+                let b = poly[(i + 1) % poly.len()];
+                if (a.y > y) != (b.y > y) {
+                    xs.push(a.x + (y - a.y) / (b.y - a.y) * (b.x - a.x));
+                }
+            }
+        }
+        xs.sort_by(f64::total_cmp);
+        for pair in xs.chunks_exact(2) {
+            let w = pair[1] - pair[0];
+            if best.is_none_or(|(bw, _)| w > bw) {
+                best = Some((w, v2((pair[0] + pair[1]) / 2.0, y)));
+            }
+        }
+    }
+    best.filter(|(w, _)| *w > 0.0).map(|(_, p)| p)
+}
+
+/// Associative hatch update: new loops from the boundary objects. If they are all closed,
+/// their outlines are the loops (exact). Otherwise the region is detected again among them
+/// from a point inside the old loops, shifted by `shift` (how far the boundary moved) if
+/// the point itself is no longer enclosed. None when no region can be found.
+pub fn rebuild_loops(shapes: &[Shape], old: &[Vec<PolyVertex>], shift: Vec2) -> Option<Vec<Vec<PolyVertex>>> {
+    if shapes.is_empty() {
+        return None;
+    }
+    let size = shapes.iter().map(|s| s.bbox().size().len()).fold(0.0, f64::max).max(1e-9);
+    let closed = loops_from_shapes(shapes, size * 1e-4);
+    if closed.len() == shapes.len() {
+        return Some(closed);
+    }
+    let seed = interior_point(old)?;
+    detect_boundary(shapes, seed).or_else(|| detect_boundary(shapes, seed + shift))
+}
+
+/// Do two sets of loops describe the same region (to within `tol` × size)? Compares the
+/// overall box and the total enclosed area, which is enough to tell a hatch that still
+/// matches its boundary from one that was moved or edited on its own.
+pub fn same_region(a: &[Vec<PolyVertex>], b: &[Vec<PolyVertex>], tol: f64) -> bool {
+    let measure = |l: &[Vec<PolyVertex>]| {
+        let polys = loops_flat(l);
+        let pts: Vec<Vec2> = polys.iter().flatten().copied().collect();
+        let bb = pts.iter().map(|p| Aabb::around(*p, 0.0)).reduce(Aabb::union);
+        let area: f64 = polys.iter().map(|p| area(p).abs()).sum();
+        (bb, area)
+    };
+    let ((ba, aa), (bb, ab)) = (measure(a), measure(b));
+    let (Some(ba), Some(bb)) = (ba, bb) else { return false };
+    let size = ba.size().len().max(bb.size().len()).max(1e-12);
+    ba.min.dist(bb.min) <= tol * size && ba.max.dist(bb.max) <= tol * size && (aa - ab).abs() <= tol * size * size
+}
+
 /// Signed area (positive = counter-clockwise).
 pub fn polygon_area(p: &[Vec2]) -> f64 {
     area(p)

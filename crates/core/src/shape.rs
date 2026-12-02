@@ -135,6 +135,9 @@ pub enum Shape {
         /// The pattern's line families in world units.
         #[serde(default)]
         lines: Vec<crate::hatch::PatLine>,
+        /// Associative hatch: the boundary objects it follows (empty = not associative).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        assoc: Vec<crate::model::Handle>,
     },
     /// A dimension: definition points plus generated graphics in `cache` (never saved).
     Dimension {

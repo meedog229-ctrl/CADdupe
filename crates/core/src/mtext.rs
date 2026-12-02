@@ -342,23 +342,22 @@ pub fn layout(s: &Shape) -> Vec<Shape> {
             }
             // A word wider than the whole box is split between characters.
             if *width > 0.0 && !is_space && w > *width {
+                // Advances add up (no kerning): measure each character once.
                 let mut piece = String::new();
+                let mut piece_w = 0.0;
                 for c in t.text.chars() {
-                    let mut cand = piece.clone();
-                    cand.push(c);
-                    let cw = measure(&Run { text: cand.clone(), fmt: t.fmt.clone() });
-                    if !piece.is_empty() && line_w + cw > *width {
+                    let cw = measure(&Run { text: c.to_string(), fmt: t.fmt.clone() });
+                    if !piece.is_empty() && line_w + piece_w + cw > *width {
                         line.push(Run { text: std::mem::take(&mut piece), fmt: t.fmt.clone() });
                         lines.push(std::mem::take(&mut line));
                         line_w = 0.0;
-                        piece.push(c);
-                    } else {
-                        piece = cand;
+                        piece_w = 0.0;
                     }
+                    piece.push(c);
+                    piece_w += cw;
                 }
-                let pw = measure(&Run { text: piece.clone(), fmt: t.fmt.clone() });
                 line.push(Run { text: piece, fmt: t.fmt.clone() });
-                line_w += pw;
+                line_w += piece_w;
                 continue;
             }
             line_w += w;

@@ -144,12 +144,75 @@ impl Document {
     }
 
     pub fn commit(&mut self) {
+        self.update_associative_hatches();
         let Some(tx) = self.open_tx.take() else { return };
         let tx = coalesce(tx);
         if !tx.changes.is_empty() {
             self.undo.push(tx);
             self.redo.clear();
             self.revision += 1;
+        }
+    }
+
+    /// Associative hatches, before a transaction is committed (so their updates are part of
+    /// the same undo step):
+    /// - a hatch whose boundary objects changed is rebuilt from them (`hatch::rebuild_loops`);
+    ///   if that fails, or all of them were erased, it keeps its shape and stops following;
+    /// - a hatch changed on its own (moved, stretched, copied, just created) stays associative
+    ///   only while it still matches its boundary.
+    fn update_associative_hatches(&mut self) {
+        let Some(tx) = &self.open_tx else { return };
+        let is_hatch =
+            |o: &Option<Object>| matches!(o, Some(Object::Entity(Entity { shape: Shape::Hatch { .. }, .. })));
+        let mut boundary_changed: HashMap<Handle, Option<Aabb>> = HashMap::new(); // handle → box before
+        let mut hatch_changed = BTreeSet::new();
+        for c in &tx.changes {
+            if is_hatch(&c.after) || is_hatch(&c.before) {
+                hatch_changed.insert(c.handle);
+            } else {
+                boundary_changed.entry(c.handle).or_insert(c.before_box);
+            }
+        }
+        if boundary_changed.is_empty() && hatch_changed.is_empty() {
+            return;
+        }
+        let todo: Vec<(Handle, Entity)> = self
+            .drawing
+            .entities
+            .iter()
+            .filter(|(h, e)| match &e.shape {
+                Shape::Hatch { assoc, .. } if !assoc.is_empty() => {
+                    hatch_changed.contains(h) || assoc.iter().any(|a| boundary_changed.contains_key(a))
+                }
+                _ => false,
+            })
+            .map(|(h, e)| (*h, e.clone()))
+            .collect();
+        for (h, mut e) in todo {
+            let Shape::Hatch { loops, assoc, .. } = &mut e.shape else { continue };
+            let live: Vec<Handle> = assoc.iter().copied().filter(|a| self.drawing.entities.contains_key(a)).collect();
+            let shapes: Vec<Shape> = live.iter().map(|a| self.drawing.entities[a].shape.clone()).collect();
+            let moved = assoc.iter().any(|a| boundary_changed.contains_key(a));
+            // How far the boundary moved, for re-seeding detection after a plain move.
+            let before = assoc.iter().filter_map(|a| boundary_changed.get(a).copied().flatten()).reduce(Aabb::union);
+            let after = live.iter().filter_map(|a| self.index.box_of(*a)).reduce(Aabb::union);
+            let shift = match (before, after) {
+                (Some(b), Some(a)) => a.center() - b.center(),
+                _ => Vec2::ZERO,
+            };
+            let rebuilt = crate::hatch::rebuild_loops(&shapes, loops, shift);
+            match rebuilt {
+                Some(l) if moved => {
+                    if crate::hatch::same_region(&l, loops, 1e-9) && live.len() == assoc.len() {
+                        continue; // unchanged (e.g. hatch and boundary moved together)
+                    }
+                    *loops = l;
+                    *assoc = live;
+                }
+                Some(l) if crate::hatch::same_region(&l, loops, 1e-6) => continue,
+                _ => assoc.clear(),
+            }
+            self.record(h, Some(Object::Entity(e)));
         }
     }
 
@@ -494,9 +557,16 @@ impl Document {
             .query(r)
             .filter(|h| {
                 self.drawing.entities.get(h).is_some_and(|e| {
-                    e.space == self.active_space
-                        && self.drawing.is_selectable(e)
-                        && if crossing { e.shape.touches_rect(&r) } else { r.contains(&e.shape.bbox()) }
+                    e.space == self.active_space && self.drawing.is_selectable(e) && {
+                        // The index already holds each object's exact box: use it for the
+                        // window test and the "wholly inside" shortcut of crossing.
+                        let b = self.index.box_of(*h).unwrap_or_else(|| e.shape.bbox());
+                        if crossing {
+                            r.contains(&b) || e.shape.touches_rect(&r)
+                        } else {
+                            r.contains(&b)
+                        }
+                    }
                 })
             })
             .collect()

@@ -801,6 +801,7 @@ fn read_entity(r: &Record, d: &mut Drawing, rep: &mut DxfReport) -> Result<Optio
                 angle: 0.0,
                 scale: 1.0,
                 lines: vec![],
+                assoc: vec![],
             }
         }
         "HATCH" => match read_hatch(r)? {
@@ -1101,7 +1102,7 @@ fn read_hatch(r: &Record) -> Result<Option<Shape>, DxfError> {
             lines = crate::hatch::builtin_lines(&pattern, angle, scale).unwrap_or_default();
         }
     }
-    Ok(Some(Shape::Hatch { loops, solid, pattern, angle, scale, lines }))
+    Ok(Some(Shape::Hatch { loops, solid, pattern, angle, scale, lines, assoc: vec![] }))
 }
 
 fn read_spline(r: &Record) -> Result<Option<Shape>, DxfError> {
@@ -1933,7 +1934,7 @@ fn write_entity(w: &mut W, h: Handle, owner: Handle, layer: &str, e: &Entity) {
             w.pair(71, 1);
             w.pair(74, 0);
         }
-        Shape::Hatch { loops, solid, pattern, angle, scale, lines } => {
+        Shape::Hatch { loops, solid, pattern, angle, scale, lines, .. } => {
             w.pair(100, "AcDbHatch");
             w.point(10, Vec2::ZERO);
             w.real(210, 0.0);

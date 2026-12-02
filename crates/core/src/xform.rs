@@ -169,7 +169,8 @@ impl Shape {
                     cache: cache.iter().map(|s| s.transformed(m)).collect(),
                 }
             }
-            Shape::Hatch { loops, solid, pattern, angle, scale, lines } => Shape::Hatch {
+            Shape::Hatch { loops, solid, pattern, angle, scale, lines, assoc } => Shape::Hatch {
+                assoc: assoc.clone(),
                 loops: loops
                     .iter()
                     .map(|l| {
@@ -485,7 +486,7 @@ impl Shape {
                 }
                 s
             }
-            Shape::Hatch { loops, solid, pattern, angle, scale, lines } => {
+            Shape::Hatch { loops, solid, pattern, angle, scale, lines, assoc } => {
                 let pts: Vec<Vec2> = loops.iter().flatten().map(|v| v.p).collect();
                 if !pts.iter().any(|p| inside(*p)) {
                     return None;
@@ -511,6 +512,7 @@ impl Shape {
                         angle: *angle,
                         scale: *scale,
                         lines: lines.clone(),
+                        assoc: assoc.clone(),
                     }
                 }
             }

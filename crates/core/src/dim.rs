@@ -193,6 +193,7 @@ fn arrow(tip: Vec2, toward: Vec2, size: f64) -> Option<Shape> {
         ]],
         solid: true,
         pattern: "SOLID".into(),
+        assoc: vec![],
         angle: 0.0,
         scale: 1.0,
         lines: vec![],

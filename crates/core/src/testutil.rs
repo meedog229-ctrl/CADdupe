@@ -160,6 +160,7 @@ pub fn sample_drawing() -> Drawing {
             angle: 0.25,
             scale: 0.5,
             lines: crate::hatch::builtin_lines("BRICK", 0.25, 0.5).unwrap(),
+            assoc: vec![],
         },
         Shape::Hatch {
             loops: vec![vec![
@@ -172,6 +173,7 @@ pub fn sample_drawing() -> Drawing {
             angle: 0.0,
             scale: 1.0,
             lines: vec![],
+            assoc: vec![],
         },
         Shape::MText {
             pos: v2(30., 30.),
@@ -317,6 +319,17 @@ fn perf_edits(mut doc: Document) {
     let time = |label: &str, t: Instant| println!("{label:<44} {:>10.2?}", t.elapsed());
     let all = doc.drawing().extents_in(0).unwrap();
 
+    let t = Instant::now();
+    let boxes: usize = doc.drawing().entities.values().map(|e| e.shape.bbox().size().len() as usize).sum();
+    time(&format!("bbox of every object ({boxes})"), t);
+    let t = Instant::now();
+    let moved: Vec<Shape> = doc
+        .drawing()
+        .entities
+        .values()
+        .map(|e| e.shape.transformed(&crate::xform::Affine2::translate(v2(5., 5.))))
+        .collect();
+    time(&format!("transform every object ({})", moved.len()), t);
     let t = Instant::now();
     let sel = doc.select_rect(all, false);
     time(&format!("window select ({} objects)", sel.len()), t);

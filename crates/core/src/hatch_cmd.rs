@@ -5,7 +5,7 @@ use crate::commands::fmt_len;
 use crate::document::Document;
 use crate::geom::{v2, Aabb, Vec2};
 use crate::hatch;
-use crate::model::{PolyVertex, Shape};
+use crate::model::{Handle, PolyVertex, Shape};
 
 #[derive(Clone, Copy, PartialEq)]
 enum HState {
@@ -19,6 +19,8 @@ enum HState {
 pub struct HatchCmd {
     state: HState,
     loops: Vec<Vec<PolyVertex>>,
+    /// Objects the boundary came from (the new hatch is associative with them).
+    assoc: Vec<Handle>,
 }
 
 impl Default for HatchCmd {
@@ -30,17 +32,37 @@ impl Default for HatchCmd {
 /// Shapes that can bound a hatch (curves, including those inside block references).
 /// Visible boundary candidates of the active space whose boxes touch `region`.
 fn boundary_shapes(doc: &Document, region: Aabb) -> Vec<Shape> {
+    boundary_candidates(doc, region).into_iter().map(|(_, s)| s).collect()
+}
+
+fn boundary_candidates(doc: &Document, region: Aabb) -> Vec<(Handle, Shape)> {
     let d = doc.drawing();
     let mut handles: Vec<_> = doc.index().query(region).collect();
     handles.sort_unstable();
     handles
         .into_iter()
-        .filter_map(|h| d.entities.get(&h))
-        .filter(|e| e.space == doc.active_space && d.is_visible(e))
-        .filter(|e| {
+        .filter_map(|h| d.entities.get(&h).map(|e| (h, e)))
+        .filter(|(_, e)| e.space == doc.active_space && d.is_visible(e))
+        .filter(|(_, e)| {
             !matches!(e.shape, Shape::Hatch { .. } | Shape::Text { .. } | Shape::MText { .. } | Shape::Point { .. })
         })
-        .map(|e| e.shape.clone())
+        .map(|(h, e)| (h, e.shape.clone()))
+        .collect()
+}
+
+/// The objects a detected boundary runs along: every candidate that a loop vertex lies on
+/// (detected loops are made of points on the curves and their crossings).
+fn boundary_sources(doc: &Document, loops: &[Vec<PolyVertex>]) -> Vec<Handle> {
+    let pts: Vec<Vec2> = loops.iter().flatten().map(|v| v.p).collect();
+    let Some(bb) = pts.iter().map(|p| Aabb::around(*p, 0.0)).reduce(Aabb::union) else { return vec![] };
+    let tol = bb.size().len().max(1.0) * 1e-7;
+    boundary_candidates(doc, bb.inflate(tol))
+        .into_iter()
+        .filter(|(_, s)| {
+            let b = s.bbox().inflate(tol);
+            pts.iter().filter(|p| b.contains_point(**p)).any(|p| s.distance_to(*p) <= tol)
+        })
+        .map(|(h, _)| h)
         .collect()
 }
 
@@ -91,7 +113,7 @@ pub fn boundary_at(doc: &Document, p: Vec2) -> Option<Vec<Vec<PolyVertex>>> {
 
 impl HatchCmd {
     pub fn new() -> HatchCmd {
-        HatchCmd { state: HState::Main, loops: vec![] }
+        HatchCmd { state: HState::Main, loops: vec![], assoc: vec![] }
     }
 
     fn prompt(&self, doc: &Document) -> Step {
@@ -138,6 +160,7 @@ impl HatchCmd {
             angle: d.hatch_angle,
             scale: d.hatch_scale,
             lines,
+            assoc: std::mem::take(&mut self.assoc),
         };
         // A pattern so fine it would produce millions of lines is refused, as CAD programs do.
         if !solid
@@ -169,6 +192,11 @@ impl Command for HatchCmd {
         match (self.state, input) {
             (Main, Input::Point(p)) => match boundary_at(cx.doc, p) {
                 Some(l) => {
+                    for h in boundary_sources(cx.doc, &l) {
+                        if !self.assoc.contains(&h) {
+                            self.assoc.push(h);
+                        }
+                    }
                     cx.message(format!("Boundary found ({} loop(s), {} island(s)).", l.len(), l.len() - 1));
                     self.loops.extend(l);
                 }
@@ -207,6 +235,13 @@ impl Command for HatchCmd {
                 let sel = cx.doc.take_selection();
                 let shapes: Vec<Shape> =
                     sel.iter().filter_map(|h| cx.doc.drawing().entities.get(h)).map(|e| e.shape.clone()).collect();
+                // Each closed object selected becomes a loop the hatch follows.
+                let tol = shapes.iter().map(|s| s.bbox().size().len()).fold(0.0, f64::max).max(1e-9) * 1e-4;
+                for (h, s) in sel.iter().zip(&shapes) {
+                    if !hatch::loops_from_shapes(std::slice::from_ref(s), tol).is_empty() && !self.assoc.contains(h) {
+                        self.assoc.push(*h);
+                    }
+                }
                 let size = shapes.iter().map(|s| s.bbox().size().len()).fold(0.0, f64::max);
                 let l = hatch::loops_from_shapes(&shapes, (size * 1e-4).max(1e-9));
                 if l.len() < shapes.len() {
@@ -296,5 +331,91 @@ mod tests {
             panic!()
         };
         assert!(*solid && loops.len() == 1);
+    }
+}
+
+#[cfg(test)]
+mod assoc_tests {
+    use crate::command::Processor;
+    use crate::document::Document;
+    use crate::geom::v2;
+    use crate::model::{PolyVertex, Shape};
+
+    fn run(doc: &mut Document, p: &mut Processor, inputs: &[&str]) {
+        for t in inputs {
+            p.submit_text(t, doc, None);
+        }
+    }
+
+    fn hatch_box(doc: &Document) -> crate::geom::Aabb {
+        let e = doc.drawing().entities.values().find(|e| matches!(e.shape, Shape::Hatch { .. })).unwrap();
+        e.shape.bbox()
+    }
+
+    fn assoc(doc: &Document) -> usize {
+        doc.drawing()
+            .entities
+            .values()
+            .find_map(|e| match &e.shape {
+                Shape::Hatch { assoc, .. } => Some(assoc.len()),
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn hatch_follows_its_boundary() {
+        let mut doc = Document::default();
+        let mut p = Processor::default();
+        let v = |x: f64, y: f64| PolyVertex { p: v2(x, y), bulge: 0.0 };
+        let rect = doc.add_shape(Shape::Polyline {
+            vertices: vec![v(0., 0.), v(10., 0.), v(10., 10.), v(0., 10.)],
+            closed: true,
+            width: 0.0,
+        });
+        run(&mut doc, &mut p, &["hatch", "5,5", ""]);
+        assert_eq!(assoc(&doc), 1);
+        // STRETCH the right side: the hatch widens with it, in the same undo step.
+        run(&mut doc, &mut p, &["stretch", "8,-1", "12,11", "0,0", "5,0"]);
+        let b = hatch_box(&doc);
+        assert!((b.max.x - 15.0).abs() < 1e-9, "{b:?}");
+        doc.undo();
+        assert!((hatch_box(&doc).max.x - 10.0).abs() < 1e-9, "one undo restores both");
+        // MOVE only the boundary: the hatch goes with it.
+        doc.selection.insert(rect);
+        run(&mut doc, &mut p, &["move", "0,0", "100,0"]);
+        assert!((hatch_box(&doc).min.x - 100.0).abs() < 1e-9);
+        assert_eq!(assoc(&doc), 1);
+        // MOVE only the hatch: it stops following.
+        let h = *doc.drawing().entities.iter().find(|(_, e)| matches!(e.shape, Shape::Hatch { .. })).unwrap().0;
+        doc.selection.insert(h);
+        run(&mut doc, &mut p, &["move", "0,0", "0,50"]);
+        assert_eq!(assoc(&doc), 0, "edited on its own → not associative");
+    }
+
+    #[test]
+    fn picked_boundary_of_lines_follows_too() {
+        let mut doc = Document::default();
+        let mut p = Processor::default();
+        let l = |a: (f64, f64), b: (f64, f64)| Shape::Line { a: v2(a.0, a.1), b: v2(b.0, b.1) };
+        // Four overshooting lines make a 10×10 square around (5,5).
+        doc.add_shape(l((-2., 0.), (12., 0.)));
+        let right = doc.add_shape(l((10., -2.), (10., 12.)));
+        doc.add_shape(l((12., 10.), (-2., 10.)));
+        doc.add_shape(l((0., 12.), (0., -2.)));
+        doc.add_shape(Shape::Circle { center: v2(50., 50.), radius: 1.0 }); // unrelated
+        run(&mut doc, &mut p, &["hatch", "5,5", ""]);
+        assert_eq!(assoc(&doc), 4, "the four lines, not the far circle");
+        // Move the right line 1 to the right (still crossing the others): 11 wide now.
+        doc.selection.insert(right);
+        run(&mut doc, &mut p, &["move", "0,0", "1,0"]);
+        let b = hatch_box(&doc);
+        assert!((b.max.x - 11.0).abs() < 1e-9 && b.min.x.abs() < 1e-9, "{b:?}");
+        assert_eq!(assoc(&doc), 4);
+        // Erasing a boundary line leaves the hatch alone, no longer associative.
+        let before = hatch_box(&doc);
+        doc.erase(right);
+        assert_eq!(hatch_box(&doc), before);
+        assert_eq!(assoc(&doc), 0);
     }
 }
