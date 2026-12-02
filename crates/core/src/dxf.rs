@@ -343,6 +343,7 @@ pub fn read_dxf(bytes: &[u8]) -> Result<(Drawing, DxfReport), DxfError> {
                         center_mark: r.f64(141)?.unwrap_or(def.center_mark),
                         gap: r.f64(147)?.unwrap_or(def.gap),
                         decimals: r.int(271)?.map_or(def.decimals, |v| v.clamp(0, 8) as u8),
+                        baseline: r.f64(43)?.filter(|v| *v > 0.0).unwrap_or(def.baseline),
                     };
                     d.dimstyles.insert(name.to_ascii_uppercase(), ds);
                 }
@@ -757,8 +758,14 @@ fn read_entity(r: &Record, d: &mut Drawing, rep: &mut DxfReport) -> Result<Optio
                     let (p, q) = (r.point(15)?, r.point(10)?);
                     DimKind::Diameter { center: p.mid(q), point: p }
                 }
+                6 => DimKind::Ordinate {
+                    origin: r.point(10)?,
+                    feature: r.point(13)?,
+                    leader: r.point(14)?,
+                    x_datum: flags & 64 != 0,
+                },
                 _ => {
-                    rep.skip("ordinate dimension");
+                    rep.skip("dimension of unknown type");
                     return Ok(None);
                 }
             };
@@ -1442,6 +1449,7 @@ pub fn write_dxf(d: &Drawing) -> String {
         w.real(140, ds.text_height);
         w.real(141, ds.center_mark);
         w.real(147, ds.gap);
+        w.real(43, ds.baseline);
         w.pair(271, ds.decimals);
     }
     w.pair(0, "ENDTAB");
@@ -1881,6 +1889,7 @@ fn write_entity(w: &mut W, h: Handle, owner: Handle, layer: &str, e: &Entity) {
                 DimKind::Angular { arc, .. } => (5, *arc),
                 DimKind::Radius { center, .. } => (4, *center),
                 DimKind::Diameter { center, point } => (3, *center * 2.0 - *point),
+                DimKind::Ordinate { origin, x_datum, .. } => (6 | if *x_datum { 64 } else { 0 }, *origin),
                 DimKind::Leader { .. } => unreachable!("leaders are written as LEADER above"),
             };
             w.pair(100, "AcDbDimension");
@@ -1921,6 +1930,11 @@ fn write_entity(w: &mut W, h: Handle, owner: Handle, layer: &str, e: &Entity) {
                     w.pair(100, "AcDbDiametricDimension");
                     w.point(15, *point);
                     w.real(40, 0.0);
+                }
+                DimKind::Ordinate { feature, leader, .. } => {
+                    w.pair(100, "AcDbOrdinateDimension");
+                    w.point(13, *feature);
+                    w.point(14, *leader);
                 }
                 DimKind::Leader { .. } => {}
             }

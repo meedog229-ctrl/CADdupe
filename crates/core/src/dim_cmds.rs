@@ -4,7 +4,7 @@ use crate::command::{Command, Ctx, Input, Prompt, Step};
 use crate::commands::fmt_len;
 use crate::dim::{DimKind, DimStyle};
 use crate::document::Document;
-use crate::geom::{line_line, LineLine, Vec2};
+use crate::geom::{line_line, v2, LineLine, Vec2};
 use crate::model::{Handle, Shape};
 use std::f64::consts::FRAC_PI_2;
 
@@ -359,6 +359,7 @@ fn get_var(ds: &DimStyle, v: &str) -> f64 {
         "DIMGAP" => ds.gap,
         "DIMEXO" => ds.ext_offset,
         "DIMEXE" => ds.ext_extend,
+        "DIMDLI" => ds.baseline,
         _ => ds.center_mark,
     }
 }
@@ -406,6 +407,10 @@ impl Command for DimVarCmd {
             }
             "DIMCEN" if v >= 0.0 => {
                 ds.center_mark = v;
+                true
+            }
+            "DIMDLI" if v >= 0.0 => {
+                ds.baseline = v;
                 true
             }
             _ => false,
@@ -525,6 +530,186 @@ impl Command for LeaderCmd {
     }
 }
 
+// ------------------------------------------------------------------- DIMORDINATE
+
+/// DIMORDINATE: the X or Y coordinate of a feature (from the origin), on a leader. The
+/// datum follows the leader's direction: mostly vertical → X datum, mostly horizontal → Y
+/// datum, unless chosen with the Xdatum/Ydatum options.
+pub struct DimOrdinateCmd {
+    feature: Option<Vec2>,
+    forced: Option<bool>,
+}
+
+impl DimOrdinateCmd {
+    pub fn new() -> DimOrdinateCmd {
+        DimOrdinateCmd { feature: None, forced: None }
+    }
+
+    fn kind(&self, leader: Vec2) -> Option<DimKind> {
+        let f = self.feature?;
+        let d = leader - f;
+        let x_datum = self.forced.unwrap_or(d.y.abs() >= d.x.abs());
+        Some(DimKind::Ordinate { origin: Vec2::ZERO, feature: f, leader, x_datum })
+    }
+}
+
+impl Default for DimOrdinateCmd {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Command for DimOrdinateCmd {
+    fn start(&mut self, _cx: &mut Ctx) -> Step {
+        Step::Next(Prompt::point("Specify feature location"))
+    }
+
+    fn input(&mut self, input: Input, cx: &mut Ctx) -> Step {
+        match (self.feature, input) {
+            (None, Input::Point(p)) => self.feature = Some(p),
+            (Some(_), Input::Keyword(k)) => self.forced = Some(k == "Xdatum"),
+            (Some(_), Input::Point(p)) => {
+                if let Some(k) = self.kind(p) {
+                    let s = dim_shape(cx.doc, k, None);
+                    cx.doc.add_shape(s);
+                }
+                return Step::Done;
+            }
+            (_, Input::Enter) => return Step::Done,
+            _ => {}
+        }
+        Step::Next(
+            Prompt::point("Specify leader endpoint")
+                .keywords(&["Xdatum", "Ydatum"])
+                .base(self.feature.unwrap_or(Vec2::ZERO)),
+        )
+    }
+
+    fn preview(&self, cursor: Vec2, doc: &Document) -> Vec<Shape> {
+        self.kind(cursor).map(|k| dim_shape(doc, k, None)).into_iter().collect()
+    }
+}
+
+// ------------------------------------------------------- DIMBASELINE / DIMCONTINUE
+
+/// DIMBASELINE / DIMCONTINUE: more dimensions from the last linear, aligned or ordinate
+/// dimension (or one picked with Select). Baseline dimensions share the first extension
+/// line and stack outward by DIMDLI; continued ones start where the previous one ended,
+/// on the same dimension line. Each new dimension becomes the base for the next.
+pub struct DimChainCmd {
+    cont: bool,
+    base: Option<Shape>,
+    picking: bool,
+}
+
+impl DimChainCmd {
+    pub fn new(cont: bool) -> DimChainCmd {
+        DimChainCmd { cont, base: None, picking: false }
+    }
+
+    fn chainable(s: &Shape) -> bool {
+        matches!(
+            s,
+            Shape::Dimension { kind: DimKind::Linear { .. } | DimKind::Aligned { .. } | DimKind::Ordinate { .. }, .. }
+        )
+    }
+
+    fn prompt(&self) -> Step {
+        Step::Next(if self.picking || self.base.is_none() {
+            Prompt::entity(if self.cont { "Select continued dimension" } else { "Select base dimension" })
+        } else {
+            Prompt::point("Specify a second extension line origin").keywords(&["Select"])
+        })
+    }
+
+    /// The next dimension in the chain for a new point.
+    fn next(&self, doc: &Document, p: Vec2) -> Option<Shape> {
+        let Shape::Dimension { kind, style, .. } = self.base.as_ref()? else { return None };
+        let ds = doc.drawing().dimstyle(style);
+        let step = ds.baseline * ds.scale.max(1e-9);
+        let kind = match kind {
+            DimKind::Linear { a, b, line, angle } => {
+                let d = Vec2::from_polar(1.0, *angle);
+                let n = d.perp();
+                // Side of the dimension line relative to the measured points.
+                let side = if (*line - *a).dot(n) >= 0.0 { 1.0 } else { -1.0 };
+                if self.cont {
+                    DimKind::Linear { a: *b, b: p, line: *line, angle: *angle }
+                } else {
+                    DimKind::Linear { a: *a, b: p, line: *line + n * (side * step), angle: *angle }
+                }
+            }
+            DimKind::Aligned { a, b, line } => {
+                let n = (*b - *a).normalized()?.perp();
+                let off = (*line - *a).dot(n);
+                if self.cont {
+                    // Same distance from the new pair's own line.
+                    let n2 = (p - *b).normalized()?.perp();
+                    DimKind::Aligned { a: *b, b: p, line: *b + n2 * off }
+                } else {
+                    let n2 = (p - *a).normalized()?.perp();
+                    let side = if off >= 0.0 { 1.0 } else { -1.0 };
+                    DimKind::Aligned { a: *a, b: p, line: *a + n2 * (off + side * step) }
+                }
+            }
+            DimKind::Ordinate { origin, leader, x_datum, .. } => {
+                // Leaders end level with the previous one.
+                let leader = if *x_datum { v2(p.x, leader.y) } else { v2(leader.x, p.y) };
+                DimKind::Ordinate { origin: *origin, feature: p, leader, x_datum: *x_datum }
+            }
+            _ => return None,
+        };
+        let mut s = Shape::Dimension { kind, text: None, text_pos: None, style: style.clone(), cache: vec![] };
+        doc.drawing().resolve(&mut s);
+        Some(s)
+    }
+}
+
+impl Command for DimChainCmd {
+    fn start(&mut self, cx: &mut Ctx) -> Step {
+        let space = cx.doc.active_space;
+        self.base = cx
+            .doc
+            .drawing()
+            .entities
+            .values()
+            .rev()
+            .find(|e| e.space == space && Self::chainable(&e.shape))
+            .map(|e| e.shape.clone());
+        self.prompt()
+    }
+
+    fn input(&mut self, input: Input, cx: &mut Ctx) -> Step {
+        match input {
+            Input::Keyword("Select") => self.picking = true,
+            Input::Entity { handle, .. } => match cx.doc.drawing().entities.get(&handle) {
+                Some(e) if Self::chainable(&e.shape) => {
+                    self.base = Some(e.shape.clone());
+                    self.picking = false;
+                }
+                _ => cx.message("Select a linear, aligned or ordinate dimension."),
+            },
+            Input::Point(p) => match self.next(cx.doc, p) {
+                Some(s) => {
+                    cx.doc.add_shape(s.clone());
+                    self.base = Some(s);
+                }
+                None => cx.message("Cannot dimension to that point."),
+            },
+            Input::Enter => return Step::Done,
+            _ => {}
+        }
+        self.prompt()
+    }
+
+    fn preview(&self, cursor: Vec2, doc: &Document) -> Vec<Shape> {
+        if self.picking {
+            return vec![];
+        }
+        self.next(doc, cursor).into_iter().collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::command::Processor;
@@ -570,5 +755,64 @@ mod tests {
             p.submit_text(t, &mut doc, None);
         }
         assert_eq!(values(&doc)[..3], ["30".to_string(), "40".into(), "50".into()]);
+    }
+
+    #[test]
+    fn ordinate_baseline_and_continue() {
+        use crate::dim::DimKind;
+        let mut doc = Document::default();
+        let mut p = Processor::default();
+        let dims = |doc: &Document| -> Vec<(DimKind, String)> {
+            doc.drawing()
+                .entities
+                .values()
+                .filter_map(|e| match &e.shape {
+                    Shape::Dimension { kind, cache, .. } => {
+                        let t = cache.iter().find_map(|c| match c {
+                            Shape::Text { value, .. } => Some(value.clone()),
+                            _ => None,
+                        });
+                        Some((kind.clone(), t.unwrap_or_default()))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        // Ordinate: leader mostly vertical → X datum, value 30.
+        for t in ["dor", "30,12", "31,30"] {
+            p.submit_text(t, &mut doc, None);
+        }
+        let (k, text) = dims(&doc).pop().unwrap();
+        assert!(matches!(k, DimKind::Ordinate { x_datum: true, .. }));
+        assert_eq!(text, "30.00");
+        // Continued ordinates line up their leader ends.
+        for t in ["dco", "45,5", "60,0", ""] {
+            p.submit_text(t, &mut doc, None);
+        }
+        let all = dims(&doc);
+        assert_eq!(all.iter().map(|d| d.1.as_str()).collect::<Vec<_>>(), vec!["30.00", "45.00", "60.00"]);
+        assert!(all.iter().all(|d| matches!(d.0, DimKind::Ordinate { leader, .. } if leader.y == 30.0)));
+
+        // Linear 0..10 below; baseline to 25 and 40 stacks by DIMDLI (3.75); continue chains.
+        let mut doc = Document::default();
+        for t in ["dli", "0,0", "10,0", "5,-5"] {
+            p.submit_text(t, &mut doc, None);
+        }
+        for t in ["dba", "25,0", "40,0", ""] {
+            p.submit_text(t, &mut doc, None);
+        }
+        let lines: Vec<(f64, f64, f64)> = dims(&doc)
+            .into_iter()
+            .map(|(k, _)| match k {
+                DimKind::Linear { a, b, line, .. } => (a.x, b.x, line.y),
+                _ => panic!(),
+            })
+            .collect();
+        assert_eq!(lines, vec![(0., 10., -5.), (0., 25., -8.75), (0., 40., -12.5)]);
+        for t in ["dco", "50,0", ""] {
+            p.submit_text(t, &mut doc, None);
+        }
+        let Some((DimKind::Linear { a, b, line, .. }, text)) = dims(&doc).pop() else { panic!() };
+        assert_eq!((a.x, b.x, line.y, text.as_str()), (40., 50., -12.5, "10.00"));
     }
 }

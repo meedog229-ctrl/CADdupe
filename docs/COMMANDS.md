@@ -36,6 +36,8 @@ Type a command or its alias at the command line and press Enter or Space. Enter 
 | `DIMALIGNED (DAL)` | Dimension parallel to the two points |
 | `DIMANGULAR (DAN)` | Angle between lines, of an arc, on a circle, or by 3 points |
 | `DIMRADIUS (DRA), DIMDIAMETER (DDI)` | Radius / diameter of an arc or circle |
+| `DIMORDINATE (DOR)` | X or Y coordinate of a feature on a leader (Xdatum/Ydatum) |
+| `DIMBASELINE (DBA), DIMCONTINUE (DCO)` | Chain dimensions from the last one: stacked by DIMDLI, or end to end |
 | `QLEADER (LE)` | Leader: arrow point, more points, Enter, then the note line by line |
 | `DIMSTYLE (D)` | Make a style current or create one; DIMSCALE, DIMASZ, DIMTXT, DIMDEC… |
 | `BLOCK (B)` | Define a block from objects (they become a reference) |
@@ -77,9 +79,12 @@ Type a command or its alias at the command line and press Enter or Space. Enter 
 | `D` | `DIMSTYLE` |
 | `DAL` | `DIMALIGNED` |
 | `DAN` | `DIMANGULAR` |
+| `DBA` | `DIMBASELINE` |
+| `DCO` | `DIMCONTINUE` |
 | `DDEDIT` | `TEXTEDIT` |
 | `DDI` | `DIMDIAMETER` |
 | `DLI` | `DIMLINEAR` |
+| `DOR` | `DIMORDINATE` |
 | `DRA` | `DIMRADIUS` |
 | `DS` | `OSNAP` |
 | `DSETTINGS` | `OSNAP` |

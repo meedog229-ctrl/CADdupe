@@ -32,6 +32,8 @@ pub struct DimStyle {
     pub decimals: u8,
     /// DIMCEN: center mark size for radius/diameter (0 = none).
     pub center_mark: f64,
+    /// DIMDLI: spacing between stacked baseline dimensions.
+    pub baseline: f64,
 }
 
 impl Default for DimStyle {
@@ -46,6 +48,7 @@ impl Default for DimStyle {
             gap: 0.625,
             decimals: 2,
             center_mark: 2.5,
+            baseline: 3.75,
         }
     }
 }
@@ -83,6 +86,14 @@ pub enum DimKind {
         center: Vec2,
         point: Vec2,
     },
+    /// Ordinate: the X (`x_datum`) or Y distance of `feature` from `origin`, on a leader
+    /// from the feature to `leader`.
+    Ordinate {
+        origin: Vec2,
+        feature: Vec2,
+        leader: Vec2,
+        x_datum: bool,
+    },
     /// A leader: an arrow at `points[0]`, a path through the points, and the annotation
     /// text (the dimension's text, MTEXT codes allowed) beside the last point.
     Leader {
@@ -97,6 +108,7 @@ impl DimKind {
             DimKind::Angular { center, a, b, arc } => vec![*center, *a, *b, *arc],
             DimKind::Radius { center, point } | DimKind::Diameter { center, point } => vec![*center, *point],
             DimKind::Leader { points } => points.clone(),
+            DimKind::Ordinate { origin, feature, leader, .. } => vec![*origin, *feature, *leader],
         }
     }
 
@@ -106,6 +118,7 @@ impl DimKind {
             DimKind::Angular { center, a, b, arc } => vec![center, a, b, arc],
             DimKind::Radius { center, point } | DimKind::Diameter { center, point } => vec![center, point],
             DimKind::Leader { points } => points.iter_mut().collect(),
+            DimKind::Ordinate { origin, feature, leader, .. } => vec![origin, feature, leader],
         }
     }
 
@@ -136,6 +149,13 @@ impl DimKind {
             DimKind::Radius { center, point } => center.dist(*point),
             DimKind::Diameter { center, point } => 2.0 * center.dist(*point),
             DimKind::Leader { .. } => 0.0,
+            DimKind::Ordinate { origin, feature, x_datum, .. } => {
+                if *x_datum {
+                    (feature.x - origin.x).abs()
+                } else {
+                    (feature.y - origin.y).abs()
+                }
+            }
         }
     }
 }
@@ -229,6 +249,33 @@ pub fn geometry(kind: &DimKind, style: &DimStyle, text_override: Option<&str>, t
     let label = format_value(kind, style, text_override);
     let mut out = vec![];
     match kind {
+        DimKind::Ordinate { feature, leader, x_datum, .. } => {
+            // Leader: along the measured axis' perpendicular from the feature, with a jog
+            // when the end is offset sideways (as CAD ordinate dimensions do).
+            let (along, side) = if *x_datum { (v2(0., 1.), v2(1., 0.)) } else { (v2(1., 0.), v2(0., 1.)) };
+            let dist = (*leader - *feature).dot(along);
+            let dir = if dist >= 0.0 { along } else { -along };
+            let start = *feature + dir * exo;
+            let offset = (*leader - *feature).dot(side);
+            if offset.abs() > 1e-9 && dist.abs() > 4.0 * asz {
+                let j1 = *feature + along * (dist - dir.dot(along) * 2.0 * asz);
+                let j2 = *leader - dir * asz;
+                out.push(Shape::Line { a: start, b: j1 });
+                out.push(Shape::Line { a: j1, b: j2 });
+                out.push(Shape::Line { a: j2, b: *leader });
+            } else {
+                let end = *feature + side * offset + along * dist;
+                out.push(Shape::Line { a: start, b: end });
+            }
+            // Text beyond the leader end, along the leader, readable.
+            let tw = crate::font::text_width(&label, "Standard", th, 1.0);
+            let rot = readable(dir);
+            let tdir = Vec2::from_polar(1.0, rot);
+            let center = *leader + dir * (gap + tw / 2.0);
+            let pos = center - tdir.perp() * (th / 2.0);
+            let _ = tdir;
+            out.push(text(pos, rot, label, th, VAlign::Bottom));
+        }
         DimKind::Leader { points } => {
             out.extend(points.windows(2).map(|w| Shape::Line { a: w[0], b: w[1] }));
             if let [tip, next, ..] = points[..] {
