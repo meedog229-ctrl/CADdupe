@@ -388,6 +388,8 @@ Each new dimension becomes the base for the next.
 - **JOIN** handles three cases: collinear lines become their spanning line; arcs on one circle become the arc that leaves out the largest gap, or the full circle when there is none; anything else is chained end to end into a polyline, which is closed when its ends meet.
 - **LENGTHEN** moves the end nearest the pick: lines along their direction, arcs by the change in angle (delta ÷ r), and polylines through their end segment (moved for a straight one, re-bulged for an arc).
 
+**Autosave and recovery.** Every 5 minutes (`$LINEWORK_SAVETIME` overrides it), a drawing with changes newer than its last autosave is copied and written on a worker thread to the per-user recovery folder as `<name>.<pid>.autosave.lwk`. It is written to a temporary name and then renamed, with a `.txt` beside it naming the original file. Saving the drawing, or exiting cleanly (the app's `Drop`), deletes it. At start-up, autosaves whose process is no longer running are listed in a Drawing Recovery window. Recover opens one as an unsaved drawing pointing at its original file; Discard deletes it.
+
 **MATCHPROP.** Copies layer, color, linetype, linetype scale and lineweight from a source object to the selected objects. Between objects of the same kind it also copies the text style (text and MTEXT), the dimension style, and the hatch pattern, scale and angle.
 
 ## Leaders (implemented)

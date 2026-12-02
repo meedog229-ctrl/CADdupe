@@ -127,8 +127,16 @@ impl Document {
     pub fn index(&self) -> &SpatialIndex {
         &self.index
     }
+    /// Bumped by every committed change, undo or redo.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
     pub fn is_dirty(&self) -> bool {
         self.revision != self.saved_revision
+    }
+    /// Flag the drawing as having unsaved changes (e.g. after recovering an autosave).
+    pub fn mark_modified(&mut self) {
+        self.revision += 1;
     }
     pub fn mark_saved(&mut self) {
         self.saved_revision = self.revision;

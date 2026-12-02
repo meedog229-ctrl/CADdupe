@@ -62,6 +62,11 @@ pub struct LineWorkApp {
     /// Object snap tracking: acquired points, and the snap point being hovered (point,
     /// since when, already toggled).
     acquired: Vec<Vec2>,
+    /// Autosave: when the last one was written (seconds) and at which document revision.
+    autosaved_at: f64,
+    autosaved_revision: u64,
+    /// Drawings recovered from autosaves of earlier sessions that ended abnormally.
+    recoveries: Vec<crate::autosave::Recovery>,
     /// A DWG being converted on a worker thread.
     converting: Option<(PathBuf, std::sync::mpsc::Receiver<ImportResult>)>,
     snap_hover: Option<(Vec2, f64, bool)>,
@@ -99,6 +104,9 @@ impl LineWorkApp {
             window_start: None,
             acquired: vec![],
             converting: None,
+            autosaved_at: 0.0,
+            autosaved_revision: 0,
+            recoveries: crate::autosave::orphans(),
             snap_hover: None,
             snap_cycle: 0,
             cycle_anchor: None,
@@ -178,6 +186,88 @@ impl LineWorkApp {
         }
     }
 
+    /// Write an autosave every few minutes while there are unsaved changes.
+    fn autosave(&mut self, ctx: &egui::Context) {
+        let now = ctx.input(|i| i.time);
+        if self.autosaved_at == 0.0 {
+            self.autosaved_at = now;
+        }
+        if self.doc.is_dirty()
+            && self.doc.revision() != self.autosaved_revision
+            && now - self.autosaved_at >= crate::autosave::interval_min() * 60.0
+        {
+            crate::autosave::save_in_background(self.doc.drawing().clone(), self.doc.settings, self.doc.path.clone());
+            self.autosaved_at = now;
+            self.autosaved_revision = self.doc.revision();
+        }
+    }
+
+    /// Drawing recovery: autosaves left behind by a session that didn't end normally.
+    fn recovery_window(&mut self, ctx: &egui::Context) {
+        if self.recoveries.is_empty() {
+            return;
+        }
+        let mut open = None;
+        let mut discard = None;
+        let mut close = false;
+        egui::Window::new("Drawing Recovery").collapsible(false).resizable(false).show(ctx, |ui| {
+            ui.label("LineWork did not close normally last time. These autosaved drawings can be recovered:");
+            ui.add_space(6.0);
+            egui::Grid::new("recoveries").striped(true).show(ui, |ui| {
+                for (i, r) in self.recoveries.iter().enumerate() {
+                    let name =
+                        r.original.as_ref().map_or_else(|| "Unsaved drawing".to_string(), |p| p.display().to_string());
+                    let age = r
+                        .modified
+                        .and_then(|m| m.elapsed().ok())
+                        .map(|d| format!("autosaved {} min ago", d.as_secs() / 60))
+                        .unwrap_or_default();
+                    ui.label(name);
+                    ui.label(age);
+                    if ui.button("Recover").clicked() {
+                        open = Some(i);
+                    }
+                    if ui.button("Discard").clicked() {
+                        discard = Some(i);
+                    }
+                    ui.end_row();
+                }
+            });
+            ui.add_space(6.0);
+            if ui.button("Close (keep them for later)").clicked() {
+                close = true;
+            }
+        });
+        if let Some(i) = open {
+            let r = self.recoveries.remove(i);
+            match store::load(&r.file) {
+                Ok((d, settings)) => {
+                    self.replace_document(d);
+                    if let Some(s) = settings {
+                        self.doc.settings = s;
+                    }
+                    // Saving writes back to the drawing's own file (if it had one); until
+                    // then the recovered drawing counts as unsaved.
+                    self.doc.path = r.original.clone();
+                    self.doc.mark_modified();
+                    self.log(format!(
+                        "Recovered {} — save it to keep the changes",
+                        r.original.as_ref().map_or("drawing".into(), |p| p.display().to_string())
+                    ));
+                    self.zoom_extents();
+                    crate::autosave::remove(&r);
+                }
+                Err(e) => self.log(format!("Cannot recover {}: {e}", r.file.display())),
+            }
+        }
+        if let Some(i) = discard {
+            crate::autosave::remove(&self.recoveries.remove(i));
+        }
+        if close {
+            self.recoveries.clear();
+        }
+    }
+
     /// A DWG conversion running in the background: open its drawing when it is done.
     fn poll_background_open(&mut self, ctx: &egui::Context) {
         let Some((path, rx)) = &self.converting else { return };
@@ -232,8 +322,11 @@ impl LineWorkApp {
         match result {
             Ok(()) => {
                 if make_current {
+                    // The drawing is safe on disk: its autosave is no longer needed.
+                    crate::autosave::discard(self.doc.path.as_deref());
                     self.doc.path = Some(path.to_path_buf());
                     self.doc.mark_saved();
+                    self.autosaved_revision = self.doc.revision();
                 }
                 self.log(format!("Saved {}", path.display()));
                 true
@@ -1943,6 +2036,13 @@ impl LineWorkApp {
     }
 }
 
+impl Drop for LineWorkApp {
+    /// A clean exit: this session's autosaves aren't needed for recovery.
+    fn drop(&mut self) {
+        crate::autosave::discard_all_of_this_process();
+    }
+}
+
 impl eframe::App for LineWorkApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
@@ -1951,6 +2051,8 @@ impl eframe::App for LineWorkApp {
             self.confirm = Some(PendingAction::Quit);
         }
         self.poll_background_open(&ctx);
+        self.autosave(&ctx);
+        self.recovery_window(&ctx);
         self.handle_global_keys(&ctx);
 
         egui::Panel::top("menu").show(ui, |ui| {

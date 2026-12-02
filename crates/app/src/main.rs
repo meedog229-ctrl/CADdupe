@@ -1,6 +1,7 @@
 //! LineWork — a clean-room 2D CAD application. GPL-3.0-or-later.
 
 mod app;
+mod autosave;
 mod view;
 
 fn main() -> eframe::Result {
