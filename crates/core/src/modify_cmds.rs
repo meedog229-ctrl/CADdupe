@@ -726,47 +726,187 @@ impl Command for FilletCmd {
 
 // ------------------------------------------------------------------- GRIPS
 
-/// Stretch one grip (possibly shared by several selected objects) to a new point.
+/// Grip editing. The hot grip starts in STRETCH mode (the grip, possibly shared by several
+/// selected objects, follows the cursor); Enter/Space cycles to MOVE, ROTATE, SCALE and
+/// MIRROR, which act on the whole selection about the grip. Options: Base point, Copy (keep
+/// the originals and repeat until Enter), eXit.
 pub struct GripCmd {
     targets: Vec<(Handle, usize)>,
     base: Vec2,
+    mode: GripMode,
+    sel: Vec<Handle>,
+    copy: bool,
+    picking_base: bool,
 }
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum GripMode {
+    Stretch,
+    Move,
+    Rotate,
+    Scale,
+    Mirror,
+}
+
+impl GripMode {
+    fn next(self) -> GripMode {
+        match self {
+            GripMode::Stretch => GripMode::Move,
+            GripMode::Move => GripMode::Rotate,
+            GripMode::Rotate => GripMode::Scale,
+            GripMode::Scale => GripMode::Mirror,
+            GripMode::Mirror => GripMode::Stretch,
+        }
+    }
+}
+
+const GRIP_KW: &[&str] = &["Base point", "Copy", "Undo", "eXit"];
 
 impl GripCmd {
     pub fn new(targets: Vec<(Handle, usize)>, base: Vec2) -> GripCmd {
-        GripCmd { targets, base }
+        GripCmd { targets, base, mode: GripMode::Stretch, sel: vec![], copy: false, picking_base: false }
     }
 
-    fn moved(&self, doc: &Document, p: Vec2) -> Vec<(Handle, Entity)> {
+    pub fn mode(&self) -> GripMode {
+        self.mode
+    }
+
+    fn prompt(&self) -> Step {
+        let tag = format!("** {:?}{} **", self.mode, if self.copy { " (multiple)" } else { "" }).to_uppercase();
+        if self.picking_base {
+            return Step::Next(Prompt::point(format!("{tag} Specify base point")));
+        }
+        let p = match self.mode {
+            GripMode::Stretch => Prompt::point(format!("{tag} Specify stretch point")).base(self.base),
+            GripMode::Move => Prompt::point(format!("{tag} Specify move point")).base(self.base),
+            GripMode::Rotate => Prompt::angle(format!("{tag} Specify rotation angle"), self.base),
+            GripMode::Scale => Prompt::distance(format!("{tag} Specify scale factor"), self.base),
+            GripMode::Mirror => Prompt::point(format!("{tag} Specify second point")).base(self.base),
+        };
+        Step::Next(p.keywords(GRIP_KW))
+    }
+
+    /// The edited objects for a cursor point (or typed angle/factor through `m`).
+    fn edited(&self, doc: &Document, m: Option<Affine2>, p: Vec2) -> Vec<(Handle, Entity)> {
+        if let Some(m) = m {
+            return entities(doc, &self.sel)
+                .into_iter()
+                .map(|(h, mut e)| {
+                    e.shape = e.shape.transformed(&m);
+                    doc.drawing().resolve(&mut e.shape);
+                    (h, e)
+                })
+                .collect();
+        }
         self.targets
             .iter()
             .filter_map(|&(h, i)| {
                 let e = doc.drawing().entities.get(&h)?;
                 let mut shape = e.shape.with_grip_moved(i, p)?;
-                doc.drawing().resolve(&mut shape); // regenerate dimension/block graphics for the preview
+                doc.drawing().resolve(&mut shape); // regenerate dimension/block graphics
                 Some((h, Entity { shape, ..e.clone() }))
             })
             .collect()
+    }
+
+    fn matrix_at(&self, p: Vec2) -> Option<Affine2> {
+        let b = self.base;
+        match self.mode {
+            GripMode::Stretch => None,
+            GripMode::Move => Some(Affine2::translate(p - b)),
+            GripMode::Rotate => (p != b).then(|| Affine2::rotate_about(b, (p - b).angle())),
+            GripMode::Scale => (p != b).then(|| Affine2::scale_about(b, p.dist(b))),
+            GripMode::Mirror => (p != b).then(|| Affine2::mirror(b, p)),
+        }
+    }
+
+    fn apply(&mut self, cx: &mut Ctx, m: Option<Affine2>, p: Vec2) -> Step {
+        if self.mode != GripMode::Stretch && m.is_none() {
+            return self.prompt();
+        }
+        for (h, e) in self.edited(cx.doc, m, p) {
+            if self.copy {
+                cx.doc.add_entity(e);
+            } else {
+                cx.doc.replace_entity(h, e);
+            }
+        }
+        if self.copy {
+            self.prompt() // multiple: keep placing copies until Enter
+        } else {
+            Step::Done
+        }
     }
 }
 
 impl Command for GripCmd {
     fn start(&mut self, cx: &mut Ctx) -> Step {
         cx.doc.last_point = Some(self.base);
-        Step::Next(Prompt::point("** STRETCH ** Specify stretch point").base(self.base))
+        self.sel = cx.doc.selection.iter().copied().collect();
+        for (h, _) in &self.targets {
+            if !self.sel.contains(h) {
+                self.sel.push(*h);
+            }
+        }
+        self.prompt()
     }
 
     fn input(&mut self, input: Input, cx: &mut Ctx) -> Step {
-        if let Input::Point(p) = input {
-            for (h, e) in self.moved(cx.doc, p) {
-                cx.doc.replace_entity(h, e);
+        if self.picking_base {
+            if let Input::Point(p) = input {
+                self.base = p;
             }
+            self.picking_base = false;
+            return self.prompt();
         }
-        Step::Done
+        match input {
+            Input::Enter if self.copy => Step::Done,
+            Input::Enter => {
+                self.mode = self.mode.next();
+                self.prompt()
+            }
+            Input::Keyword("eXit") => Step::Done,
+            Input::Keyword("Base point") => {
+                self.picking_base = true;
+                self.prompt()
+            }
+            Input::Keyword("Copy") => {
+                self.copy = true;
+                self.prompt()
+            }
+            Input::Keyword("Undo") => {
+                cx.message("Nothing to undo inside the grip edit; use U afterwards.");
+                self.prompt()
+            }
+            Input::Point(p) => {
+                let m = self.matrix_at(p);
+                self.apply(cx, m, p)
+            }
+            Input::Angle(a) if self.mode == GripMode::Rotate => {
+                let m = Some(Affine2::rotate_about(self.base, a));
+                self.apply(cx, m, self.base)
+            }
+            Input::Distance(f) if self.mode == GripMode::Scale && f > 0.0 => {
+                let m = Some(Affine2::scale_about(self.base, f));
+                self.apply(cx, m, self.base)
+            }
+            _ => self.prompt(),
+        }
     }
 
     fn preview(&self, cursor: Vec2, doc: &Document) -> Vec<Shape> {
-        self.moved(doc, cursor).into_iter().map(|(_, e)| e.shape).collect()
+        if self.picking_base {
+            return vec![];
+        }
+        let m = self.matrix_at(cursor);
+        if self.mode != GripMode::Stretch && m.is_none() {
+            return vec![];
+        }
+        let mut out: Vec<Shape> = self.edited(doc, m, cursor).into_iter().map(|(_, e)| e.shape).collect();
+        if self.mode != GripMode::Stretch {
+            out.push(Shape::Line { a: self.base, b: cursor });
+        }
+        out
     }
 }
 
@@ -1164,5 +1304,33 @@ mod stretch_tests {
         let d = &doc.drawing().entities[&dst];
         assert_eq!((d.color, d.lineweight, d.linetype.as_deref()), (Color::Aci(3), 50, Some("DASHED")));
         assert!(matches!(d.shape, Shape::Circle { .. }), "geometry untouched");
+    }
+
+    #[test]
+    fn grip_modes_cycle_and_copy() {
+        let feed = |doc: &mut Document, p: &mut Processor, inputs: &[&str]| {
+            for t in inputs {
+                p.submit_text(t, doc, None);
+            }
+        };
+        let mut doc = Document::default();
+        let mut p = Processor::default();
+        let h = doc.add_shape(Shape::Line { a: v2(0., 0.), b: v2(10., 0.) });
+        doc.selection.insert(h);
+        // Hot grip at the start point; Enter → MOVE; move by (0,5).
+        p.run_with("GRIP", Box::new(super::GripCmd::new(vec![(h, 0)], v2(0., 0.))), &mut doc);
+        feed(&mut doc, &mut p, &["", "0,5"]);
+        assert_eq!(doc.drawing().entities[&h].shape, Shape::Line { a: v2(0., 5.), b: v2(10., 5.) });
+        // ROTATE (two Enters) about the grip at (0,5) with Copy: 90° and 180° copies.
+        p.run_with("GRIP", Box::new(super::GripCmd::new(vec![(h, 0)], v2(0., 5.))), &mut doc);
+        feed(&mut doc, &mut p, &["", "", "c", "90", "180", ""]);
+        assert_eq!(doc.drawing().entities.len(), 3, "original + two rotated copies");
+        assert!(doc.drawing().entities.values().any(|e| {
+            matches!(e.shape, Shape::Line { a, b } if a.dist(v2(0., 5.)) < 1e-9 && b.dist(v2(0., 15.)) < 1e-9)
+        }));
+        // SCALE by 2 about the start grip; one Enter-cycle per mode.
+        p.run_with("GRIP", Box::new(super::GripCmd::new(vec![(h, 0)], v2(0., 5.))), &mut doc);
+        feed(&mut doc, &mut p, &["", "", "", "2"]);
+        assert_eq!(doc.drawing().entities[&h].shape, Shape::Line { a: v2(0., 5.), b: v2(20., 5.) });
     }
 }

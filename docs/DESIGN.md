@@ -386,7 +386,7 @@ GPU batching (wgpu) would only pay off well past 100k entities: tessellation is 
    - Grips and a properties palette.
    - `Affine2` transforms in the kernel.
    - STRETCH and MATCHPROP were added later (see *Editing additions*).
-   - Deferred: FILLET/CHAMFER on arcs and curves, EXTEND in edge mode, OFFSET self-intersection cleanup for polylines, and grip modes other than stretch.
+   - Deferred: FILLET/CHAMFER on arcs and curves, EXTEND in edge mode, OFFSET self-intersection cleanup for polylines,.
 3. **Phase 3 — Annotation and organization (done):**
    - MTEXT (TrueType via rustybuzz), HATCH, dimensions with DIMSTYLE, blocks and attributes.
    - Linetype patterns and lineweight display.
