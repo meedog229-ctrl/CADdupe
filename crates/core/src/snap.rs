@@ -234,14 +234,20 @@ const MAX_INT_PRIMS: usize = 48;
 /// the curve, since the center itself is often far away), which beats Nearest. Within a rank
 /// the candidate closest to the cursor wins.
 pub fn find_snap(doc: &Document, cursor: Vec2, aperture: f64, modes: SnapModes, base: Option<Vec2>) -> Option<SnapHit> {
+    find_snaps(doc, cursor, aperture, modes, base).into_iter().next()
+}
+
+/// Every object snap near `cursor`, best first (the ranking of `find_snap`), without
+/// duplicates. Tab cycles through these when several overlap.
+pub fn find_snaps(doc: &Document, cursor: Vec2, aperture: f64, modes: SnapModes, base: Option<Vec2>) -> Vec<SnapHit> {
     if modes == SnapModes::NONE {
-        return None;
+        return vec![];
     }
     let d = doc.drawing();
-    let mut best: Option<(u8, f64, SnapHit)> = None;
+    let mut all: Vec<(u8, f64, SnapHit)> = vec![];
     let mut consider = |rank: u8, p: Vec2, kind: SnapKind, dist: f64| {
-        if modes.has(kind) && best.as_ref().is_none_or(|(r, bd, _)| (rank, dist) < (*r, *bd)) {
-            best = Some((rank, dist, SnapHit { kind, point: p }));
+        if modes.has(kind) {
+            all.push((rank, dist, SnapHit { kind, point: p }));
         }
     };
     let mut fixed = Vec::new();
@@ -303,7 +309,18 @@ pub fn find_snap(doc: &Document, cursor: Vec2, aperture: f64, modes: SnapModes, 
             }
         }
     }
-    best.map(|(_, _, h)| h)
+    all.sort_by(|a, b| (a.0, a.1).partial_cmp(&(b.0, b.1)).unwrap_or(std::cmp::Ordering::Equal));
+    let mut out: Vec<SnapHit> = vec![];
+    for (_, _, h) in all {
+        // The same spot found twice (two objects' shared corner) counts once.
+        if !out
+            .iter()
+            .any(|o| o.point.dist(h.point) <= aperture * 1e-6 && (o.kind == h.kind || h.kind == SnapKind::Nearest))
+        {
+            out.push(h);
+        }
+    }
+    out
 }
 
 /// Ortho: constrain `p` to the horizontal or vertical through `base`, whichever is closer.
@@ -328,6 +345,7 @@ fn grid_round(p: Vec2, spacing: f64) -> Vec2 {
 ///
 /// `override_modes` is a one-shot object snap typed at the prompt (e.g. `TAN`): it applies
 /// even when OSNAP is off and replaces the running modes for that pick.
+#[allow(clippy::too_many_arguments)]
 pub fn resolve_cursor(
     doc: &Document,
     raw: Vec2,
@@ -336,9 +354,11 @@ pub fn resolve_cursor(
     s: &DraftSettings,
     override_modes: Option<SnapModes>,
     acquired: &[Vec2],
+    cycle: usize,
 ) -> Resolved {
     let modes = override_modes.unwrap_or(if s.osnap { s.modes } else { SnapModes::NONE });
-    if let Some(hit) = find_snap(doc, raw, aperture, modes, base) {
+    let hits = find_snaps(doc, raw, aperture, modes, base);
+    if let Some(&hit) = hits.get(cycle % hits.len().max(1)) {
         return Resolved { point: hit.point, snap: Some(hit), polar: None, track: None };
     }
     if s.otrack {
@@ -438,22 +458,22 @@ mod tests {
     fn ortho_polar_grid() {
         let doc = Document::default();
         let mut s = DraftSettings { osnap: false, ..Default::default() };
-        let r = resolve_cursor(&doc, v2(10.3, 4.), Some(v2(0., 0.)), 1.0, &s, None, &[]);
+        let r = resolve_cursor(&doc, v2(10.3, 4.), Some(v2(0., 0.)), 1.0, &s, None, &[], 0);
         assert_eq!(r.point, v2(10.3, 4.));
         s.set_ortho(true);
-        assert_eq!(resolve_cursor(&doc, v2(10., 3.), Some(v2(0., 0.)), 1.0, &s, None, &[]).point, v2(10., 0.));
+        assert_eq!(resolve_cursor(&doc, v2(10., 3.), Some(v2(0., 0.)), 1.0, &s, None, &[], 0).point, v2(10., 0.));
         s.set_polar(true);
         assert!(!s.ortho);
-        let r = resolve_cursor(&doc, v2(10., 10.6), Some(v2(0., 0.)), 1.0, &s, None, &[]);
+        let r = resolve_cursor(&doc, v2(10., 10.6), Some(v2(0., 0.)), 1.0, &s, None, &[], 0);
         let track = r.polar.unwrap();
         assert_eq!(track.angle_deg, 45.0);
         assert!((r.point.x - r.point.y).abs() < 1e-12);
-        let r = resolve_cursor(&doc, v2(0.3, -9.), Some(v2(0., 0.)), 1.0, &s, None, &[]);
+        let r = resolve_cursor(&doc, v2(0.3, -9.), Some(v2(0., 0.)), 1.0, &s, None, &[], 0);
         assert_eq!(r.point, v2(0., -9.), "exact 270°");
-        assert!(resolve_cursor(&doc, v2(10., 5.), Some(v2(0., 0.)), 1.0, &s, None, &[]).polar.is_none());
+        assert!(resolve_cursor(&doc, v2(10., 5.), Some(v2(0., 0.)), 1.0, &s, None, &[], 0).polar.is_none());
         s.polar = false;
         s.grid_snap = true;
-        assert_eq!(resolve_cursor(&doc, v2(13., 26.), None, 1.0, &s, None, &[]).point, v2(10., 30.));
+        assert_eq!(resolve_cursor(&doc, v2(13., 26.), None, 1.0, &s, None, &[], 0).point, v2(10., 30.));
     }
 
     #[test]
@@ -462,10 +482,10 @@ mod tests {
         doc.add_shape(Shape::Line { a: v2(10., 4.), b: v2(20., 4.) });
         let mut s = DraftSettings::default();
         s.set_ortho(true);
-        let r = resolve_cursor(&doc, v2(10.2, 4.1), Some(v2(0., 0.)), 1.0, &s, None, &[]);
+        let r = resolve_cursor(&doc, v2(10.2, 4.1), Some(v2(0., 0.)), 1.0, &s, None, &[], 0);
         assert_eq!(r.point, v2(10., 4.));
         s.osnap = false;
-        let r = resolve_cursor(&doc, v2(15.2, 4.1), None, 1.0, &s, Some(SnapModes::only(SnapKind::Midpoint)), &[]);
+        let r = resolve_cursor(&doc, v2(15.2, 4.1), None, 1.0, &s, Some(SnapModes::only(SnapKind::Midpoint)), &[], 0);
         assert_eq!(r.point, v2(15., 4.));
     }
 }
@@ -495,8 +515,24 @@ mod track_tests {
         assert_eq!(t.point, v2(10., 3.));
         // resolve_cursor: object snaps still win; tracking can be switched off.
         let doc = Document::default();
-        assert_eq!(resolve_cursor(&doc, v2(10.4, 7.), None, 1.0, &s, None, &acq).point, v2(10., 7.));
+        assert_eq!(resolve_cursor(&doc, v2(10.4, 7.), None, 1.0, &s, None, &acq, 0).point, v2(10., 7.));
         let off = DraftSettings { otrack: false, ..s };
-        assert_eq!(resolve_cursor(&doc, v2(10.4, 7.), None, 1.0, &off, None, &acq).point, v2(10.4, 7.));
+        assert_eq!(resolve_cursor(&doc, v2(10.4, 7.), None, 1.0, &off, None, &acq, 0).point, v2(10.4, 7.));
+    }
+
+    #[test]
+    fn tab_cycles_overlapping_snaps() {
+        let mut doc = Document::default();
+        // A line's endpoint right next to a circle's quadrant.
+        doc.add_shape(crate::model::Shape::Line { a: v2(0., 0.), b: v2(10., 0.) });
+        doc.add_shape(crate::model::Shape::Circle { center: v2(-5.2, 0.), radius: 5.0 });
+        let s = DraftSettings::default();
+        let hits = find_snaps(&doc, v2(-0.1, 0.05), 1.0, s.modes, None);
+        assert!(hits.len() >= 2, "{hits:?}");
+        let first = resolve_cursor(&doc, v2(-0.1, 0.05), None, 1.0, &s, None, &[], 0).point;
+        let second = resolve_cursor(&doc, v2(-0.1, 0.05), None, 1.0, &s, None, &[], 1).point;
+        assert_ne!(first, second, "Tab reaches the other snap");
+        let wrapped = resolve_cursor(&doc, v2(-0.1, 0.05), None, 1.0, &s, None, &[], hits.len()).point;
+        assert_eq!(wrapped, first, "and wraps around");
     }
 }

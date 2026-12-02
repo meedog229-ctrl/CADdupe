@@ -63,6 +63,9 @@ pub struct LineWorkApp {
     /// A DWG being converted on a worker thread.
     converting: Option<(PathBuf, std::sync::mpsc::Receiver<ImportResult>)>,
     snap_hover: Option<(Vec2, f64, bool)>,
+    /// Tab cycles overlapping object snaps; the cycle resets when the mouse moves away.
+    snap_cycle: usize,
+    cycle_anchor: Option<Pos2>,
     show_layers: bool,
     layer_names: HashMap<Handle, String>,
     confirm: Option<PendingAction>,
@@ -94,6 +97,8 @@ impl LineWorkApp {
             acquired: vec![],
             converting: None,
             snap_hover: None,
+            snap_cycle: 0,
+            cycle_anchor: None,
             show_layers: false,
             layer_names: HashMap::new(),
             confirm: None,
@@ -516,7 +521,12 @@ impl LineWorkApp {
     fn handle_global_keys(&mut self, ctx: &egui::Context) {
         let other_focus = ctx.memory(|m| m.focused().is_some_and(|f| f != cmd_line_id()));
         let mut run: Vec<&str> = vec![];
+        let point_prompt = self.proc.prompt().is_some_and(|p| p.kind == PromptKind::Point);
         ctx.input_mut(|i| {
+            if !other_focus && point_prompt && i.consume_key(Modifiers::NONE, Key::Tab) {
+                self.snap_cycle += 1;
+                self.cycle_anchor = i.pointer.hover_pos();
+            }
             if i.consume_key(Modifiers::COMMAND, Key::Z) {
                 run.push("U");
             }
@@ -1063,7 +1073,12 @@ impl LineWorkApp {
                 &settings,
                 over,
                 &self.acquired,
+                self.snap_cycle,
             ));
+            if self.cycle_anchor.is_none_or(|a| a.distance(h) > 3.0) {
+                self.snap_cycle = 0;
+                self.cycle_anchor = None;
+            }
         }
         self.acquire_tracking_points(ui, resolved, wants_point);
         let point = resolved.map(|r| r.point);

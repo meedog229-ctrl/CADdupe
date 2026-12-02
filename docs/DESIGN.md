@@ -383,7 +383,7 @@ GPU batching (wgpu) would only pay off well past 100k entities: tessellation is 
    - Intersection, perpendicular, tangent, quadrant and nearest snaps; polar tracking.
    - Grid snap (F9).
    - DXF read and write for those entities (writer upgraded to R2000).
-   - Object snap tracking was added later (see *Editing additions*). Deferred: Tab to cycle overlapping snaps.
+   - Object snap tracking was added later (see *Editing additions*). Tab cycles overlapping snaps: `find_snaps` returns every candidate in rank order without duplicates, and the app passes a cycle index that resets when the mouse moves.
 2. **Phase 2 — Editing (done):**
    - MOVE, COPY, ROTATE, SCALE, MIRROR, STRETCH, TRIM, EXTEND, OFFSET, FILLET, CHAMFER, ARRAY.
    - Grips and a properties palette.
