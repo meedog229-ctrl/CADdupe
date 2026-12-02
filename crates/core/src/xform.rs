@@ -122,6 +122,35 @@ impl Shape {
                 Shape::Spline { curve: c, fit: fit.iter().map(|p| m.apply(*p)).collect() }
             }
             Shape::Point { p } => Shape::Point { p: m.apply(*p) },
+            Shape::Insert { block, pos, scale, rotation, attribs, cache } => {
+                // M·R(θ)·S: a rotation adds; a mirror R(2α)·diag(1,−1) gives R(2α−θ)·diag(sx, −sy).
+                let phi = m.rotation();
+                let (rot, sc) = if flip {
+                    (phi - rotation, v2(scale.x * s, -scale.y * s))
+                } else {
+                    (phi + rotation, v2(scale.x * s, scale.y * s))
+                };
+                Shape::Insert {
+                    block: block.clone(),
+                    pos: m.apply(*pos),
+                    scale: sc,
+                    rotation: normalize_angle(rot),
+                    attribs: attribs
+                        .iter()
+                        .map(|a| crate::block::Attrib { text: a.text.transformed(m), ..a.clone() })
+                        .collect(),
+                    cache: cache
+                        .iter()
+                        .map(|e| crate::model::Entity { shape: e.shape.transformed(m), ..e.clone() })
+                        .collect(),
+                }
+            }
+            Shape::AttDef { tag, prompt, text, invisible } => Shape::AttDef {
+                tag: tag.clone(),
+                prompt: prompt.clone(),
+                text: Box::new(text.transformed(m)),
+                invisible: *invisible,
+            },
             Shape::MText { pos, height, width, rotation, attach, contents, style, line_spacing } => {
                 // Same readable-mirror rule as TEXT: flip the column or the row of the attachment.
                 let dir = m.apply_vec(Vec2::from_polar(1.0, *rotation));
@@ -209,7 +238,8 @@ impl Shape {
                 }
             }
             Shape::Point { p } => vec![*p],
-            Shape::Text { pos, .. } | Shape::MText { pos, .. } => vec![*pos],
+            Shape::Text { pos, .. } | Shape::MText { pos, .. } | Shape::Insert { pos, .. } => vec![*pos],
+            Shape::AttDef { text, .. } => text.grips(),
         }
     }
 
@@ -305,7 +335,7 @@ impl Shape {
                 }
             }
             Shape::Point { .. } => Shape::Point { p },
-            Shape::Text { .. } | Shape::MText { .. } => moved(self),
+            Shape::Text { .. } | Shape::MText { .. } | Shape::Insert { .. } | Shape::AttDef { .. } => moved(self),
         };
         out.is_valid().then_some(out)
     }

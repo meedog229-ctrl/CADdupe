@@ -1012,16 +1012,25 @@ impl Command for MTextCmd {
 pub struct TextEditCmd {
     target: Option<Handle>,
     preset: bool,
+    /// For block references: which attribute is being edited.
+    attr: usize,
 }
 
 impl TextEditCmd {
     /// `target`: edit this object directly (e.g. from a double-click), then finish.
     pub fn new(target: Option<Handle>) -> TextEditCmd {
-        TextEditCmd { target, preset: target.is_some() }
+        TextEditCmd { target, preset: target.is_some(), attr: 0 }
     }
 
     fn prompt(&self, doc: &Document) -> Step {
         let Some(h) = self.target else { return Step::Next(Prompt::entity("Select text to edit or <exit>")) };
+        if let Some(Shape::Insert { attribs, .. }) = doc.drawing().entities.get(&h).map(|e| &e.shape) {
+            if let Some(a) = attribs.get(self.attr) {
+                return Step::Next(
+                    Prompt::text(format!("Enter value for {}", a.tag)).default_value(a.value().to_string()),
+                );
+            }
+        }
         let current = match doc.drawing().entities.get(&h).map(|e| &e.shape) {
             Some(Shape::Text { value, .. }) => value.clone(),
             Some(Shape::MText { contents, .. }) => contents.clone(),
@@ -1042,15 +1051,39 @@ impl Command for TextEditCmd {
 
     fn input(&mut self, input: Input, cx: &mut Ctx) -> Step {
         match (self.target, input) {
-            (None, Input::Entity { handle, .. }) => {
-                if matches!(cx.doc.drawing().entities[&handle].shape, Shape::Text { .. } | Shape::MText { .. }) {
+            (None, Input::Entity { handle, .. }) => match &cx.doc.drawing().entities[&handle].shape {
+                Shape::Text { .. } | Shape::MText { .. } => self.target = Some(handle),
+                Shape::Insert { attribs, .. } if !attribs.is_empty() => {
                     self.target = Some(handle);
-                } else {
-                    cx.message("Not a text object.");
+                    self.attr = 0;
                 }
-            }
+                _ => cx.message("Not a text object or a block with attributes."),
+            },
             (None, Input::Enter) => return Step::Done,
             (Some(h), input) => {
+                let attr_count = match cx.doc.drawing().entities.get(&h).map(|e| &e.shape) {
+                    Some(Shape::Insert { attribs, .. }) => attribs.len(),
+                    _ => 0,
+                };
+                if attr_count > 0 {
+                    if let (Input::Text(t), Some(mut e)) = (input, cx.doc.drawing().entities.get(&h).cloned()) {
+                        if let Shape::Insert { attribs, .. } = &mut e.shape {
+                            if let Shape::Text { value, .. } = &mut attribs[self.attr].text {
+                                *value = decode_percent_codes(&t);
+                            }
+                        }
+                        cx.doc.replace_entity(h, e);
+                    }
+                    self.attr += 1;
+                    if self.attr < attr_count {
+                        return self.prompt(cx.doc);
+                    }
+                    if self.preset {
+                        return Step::Done;
+                    }
+                    self.target = None;
+                    return self.prompt(cx.doc);
+                }
                 if let Input::Text(t) = input {
                     if let Some(mut e) = cx.doc.drawing().entities.get(&h).cloned() {
                         match &mut e.shape {

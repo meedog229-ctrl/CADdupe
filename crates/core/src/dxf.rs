@@ -15,6 +15,7 @@
 //! tables, model/paper-space block records and a root dictionary. R2000 is the oldest version
 //! with ELLIPSE, SPLINE, LWPOLYLINE and lineweights, and nearly every DXF consumer reads it.
 
+use crate::block::{Attrib, BlockDef};
 use crate::curve::normalize_angle;
 use crate::draw_cmds::decode_percent_codes;
 use crate::geom::{v2, Vec2};
@@ -220,6 +221,9 @@ pub fn read_dxf(bytes: &[u8]) -> Result<(Drawing, DxfReport), DxfError> {
     let mut section = "";
     let mut current_layer_name: Option<String> = None;
     let mut poly: Option<PendingPoly> = None;
+    let mut block: Option<BlockDef> = None;
+    let mut block_skip = false;
+    let mut pending_insert: Option<Entity> = None;
 
     for r in &records {
         match r.kind {
@@ -261,7 +265,64 @@ pub fn read_dxf(bytes: &[u8]) -> Result<(Drawing, DxfReport), DxfError> {
                     d.linetypes.insert(name.to_ascii_uppercase(), lt);
                 }
             }
-            "ENTITIES" => {
+            "ENTITIES" | "BLOCKS" => {
+                if section == "BLOCKS" {
+                    match r.kind {
+                        "BLOCK" => {
+                            let name = r.str(2).unwrap_or("").to_string();
+                            let up = name.to_ascii_uppercase();
+                            // Layout blocks hold paper space; *D blocks are dimension graphics we
+                            // regenerate from the DIMENSION entities.
+                            block_skip = up.starts_with("*MODEL_SPACE")
+                                || up.starts_with("*PAPER_SPACE")
+                                || up.starts_with("*D");
+                            block = Some(BlockDef { name, base: r.point(10)?, entities: vec![] });
+                            continue;
+                        }
+                        "ENDBLK" => {
+                            if let Some(b) = block.take() {
+                                if !block_skip && !b.name.is_empty() {
+                                    d.blocks.insert(b.name.to_ascii_uppercase(), b);
+                                }
+                            }
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                let sink = if section == "ENTITIES" {
+                    Sink::Model
+                } else if block.is_some() && !block_skip {
+                    Sink::Block
+                } else {
+                    Sink::Drop
+                };
+                // Attributes following an INSERT (66 = 1), ended by SEQEND.
+                if let Some(ins) = pending_insert.as_mut() {
+                    match r.kind {
+                        "ATTRIB" => {
+                            let mirrored = r.f64(230)?.unwrap_or(1.0) < 0.0;
+                            let text = read_text(r, mirrored, &mut rep, 74)?;
+                            if let Shape::Insert { attribs, .. } = &mut ins.shape {
+                                attribs.push(Attrib {
+                                    tag: r.str(2).unwrap_or("").to_string(),
+                                    text,
+                                    invisible: r.int(70)?.unwrap_or(0) & 1 != 0,
+                                });
+                            }
+                            continue;
+                        }
+                        "SEQEND" => {
+                            let e = pending_insert.take().unwrap();
+                            emit(&mut d, &mut rep, &mut block, sink, e);
+                            continue;
+                        }
+                        _ => {
+                            let e = pending_insert.take().unwrap();
+                            emit(&mut d, &mut rep, &mut block, sink, e);
+                        }
+                    }
+                }
                 // Classic polyline sequence.
                 if let Some(pp) = poly.as_mut() {
                     match r.kind {
@@ -287,7 +348,7 @@ pub fn read_dxf(bytes: &[u8]) -> Result<(Drawing, DxfReport), DxfError> {
                             }
                             let mut e = pp.entity;
                             e.shape = Shape::Polyline { vertices: pp.verts, closed: pp.closed, width: 0.0 };
-                            push_entity(&mut d, &mut rep, e);
+                            emit(&mut d, &mut rep, &mut block, sink, e);
                             continue;
                         }
                         _ => {
@@ -326,13 +387,11 @@ pub fn read_dxf(bytes: &[u8]) -> Result<(Drawing, DxfReport), DxfError> {
                     continue;
                 }
                 if let Some(e) = read_entity(r, &mut d, &mut rep)? {
-                    push_entity(&mut d, &mut rep, e);
-                }
-            }
-            "BLOCKS" if r.kind == "BLOCK" => {
-                let name = r.str(2).unwrap_or("");
-                if !name.starts_with('*') {
-                    rep.skip("block definition");
+                    if r.kind == "INSERT" && r.int(66)? == Some(1) {
+                        pending_insert = Some(e);
+                    } else {
+                        emit(&mut d, &mut rep, &mut block, sink, e);
+                    }
                 }
             }
             _ => {}
@@ -344,14 +403,32 @@ pub fn read_dxf(bytes: &[u8]) -> Result<(Drawing, DxfReport), DxfError> {
     Ok((d, rep))
 }
 
-fn push_entity(d: &mut Drawing, rep: &mut DxfReport, e: Entity) {
+/// Where entities being read go: model space, the block being defined, or nowhere.
+#[derive(Clone, Copy, PartialEq)]
+enum Sink {
+    Model,
+    Block,
+    Drop,
+}
+
+fn emit(d: &mut Drawing, rep: &mut DxfReport, block: &mut Option<BlockDef>, sink: Sink, e: Entity) {
     if !e.shape.is_valid() {
         rep.warnings.push(format!("Skipped a degenerate {}", e.shape.kind_name()));
         return;
     }
-    let h = d.alloc_handle();
-    d.entities.insert(h, e);
-    rep.entities_read += 1;
+    match sink {
+        Sink::Model => {
+            let h = d.alloc_handle();
+            d.entities.insert(h, e);
+            rep.entities_read += 1;
+        }
+        Sink::Block => {
+            if let Some(b) = block.as_mut() {
+                b.entities.push(e);
+            }
+        }
+        Sink::Drop => {}
+    }
 }
 
 fn read_layer(r: &Record, d: &mut Drawing) -> Result<(), DxfError> {
@@ -414,7 +491,7 @@ fn read_entity(r: &Record, d: &mut Drawing, rep: &mut DxfReport) -> Result<Optio
     let nxy = v2(r.f64(210)?.unwrap_or(0.0), r.f64(220)?.unwrap_or(0.0));
     let tilted = nxy.len() > 1e-9 || nz.abs() < 1e-9;
     let mirrored = nz < 0.0;
-    let ocs_types = ["CIRCLE", "ARC", "LWPOLYLINE", "TEXT", "MTEXT"];
+    let ocs_types = ["CIRCLE", "ARC", "LWPOLYLINE", "TEXT", "MTEXT", "INSERT", "ATTDEF"];
     if tilted && ocs_types.contains(&r.kind) {
         rep.warnings.push(format!("Skipped a {} that is not parallel to the XY plane", r.kind));
         return Ok(None);
@@ -513,45 +590,33 @@ fn read_entity(r: &Record, d: &mut Drawing, rep: &mut DxfReport) -> Result<Optio
                 line_spacing: r.f64(44)?.unwrap_or(1.0),
             }
         }
-        "TEXT" => {
-            let h72 = r.int(72)?.unwrap_or(0);
-            let v73 = r.int(73)?.unwrap_or(0);
-            let (halign, valign) = match (h72, v73) {
-                (4, _) => (HAlign::Center, VAlign::Middle),
-                (3 | 5, _) => {
-                    rep.warnings.push("Aligned/Fit text imported as left-aligned".into());
-                    (HAlign::Left, VAlign::Baseline)
-                }
-                (h, v) => (
-                    match h {
-                        1 => HAlign::Center,
-                        2 => HAlign::Right,
-                        _ => HAlign::Left,
-                    },
-                    match v {
-                        1 => VAlign::Bottom,
-                        2 => VAlign::Middle,
-                        3 => VAlign::Top,
-                        _ => VAlign::Baseline,
-                    },
-                ),
-            };
-            let justified = (halign, valign) != (HAlign::Left, VAlign::Baseline);
-            let pos = if justified && r.str(11).is_some() { r.point(11)? } else { r.point(10)? };
-            let mut rotation = r.f64(50)?.unwrap_or(0.0).to_radians();
-            let pos = m(pos);
-            if mirrored {
-                rotation = PI - rotation;
+        "TEXT" => read_text(r, mirrored, rep, 73)?,
+        "ATTDEF" => Shape::AttDef {
+            tag: r.str(2).unwrap_or("").to_string(),
+            prompt: decode_text(r.str(3).unwrap_or("")),
+            text: Box::new(read_text(r, mirrored, rep, 74)?),
+            invisible: r.int(70)?.unwrap_or(0) & 1 != 0,
+        },
+        "INSERT" => {
+            if r.int(70)?.unwrap_or(1) > 1 || r.int(71)?.unwrap_or(1) > 1 {
+                rep.warnings.push("MINSERT arrays imported as a single reference".into());
             }
-            Shape::Text {
+            let mut pos = r.point(10)?;
+            let mut scale = v2(r.f64(41)?.unwrap_or(1.0), r.f64(42)?.unwrap_or(1.0));
+            let mut rotation = r.f64(50)?.unwrap_or(0.0).to_radians();
+            if mirrored {
+                // OCS→WCS for N = −Z is x ↦ −x: Mx·R(θ)·S = R(−θ)·S(−sx, sy).
+                pos.x = -pos.x;
+                scale.x = -scale.x;
+                rotation = -rotation;
+            }
+            Shape::Insert {
+                block: r.str(2).unwrap_or("").to_string(),
                 pos,
-                height: r.f64(40)?.unwrap_or(1.0),
+                scale,
                 rotation: normalize_angle(rotation),
-                value: decode_text(r.str(1).unwrap_or("")),
-                style: r.str(7).unwrap_or("Standard").to_string(),
-                width_factor: r.f64(41)?.unwrap_or(1.0),
-                halign,
-                valign,
+                attribs: vec![],
+                cache: vec![],
             }
         }
         other => {
@@ -560,6 +625,49 @@ fn read_entity(r: &Record, d: &mut Drawing, rep: &mut DxfReport) -> Result<Optio
         }
     };
     Ok(Some(common(r, d, shape)?))
+}
+
+/// TEXT-like fields shared by TEXT, ATTRIB and ATTDEF (`vcode`: 73 for TEXT, 74 for attributes).
+fn read_text(r: &Record, mirrored: bool, rep: &mut DxfReport, vcode: i32) -> Result<Shape, DxfError> {
+    let h72 = r.int(72)?.unwrap_or(0);
+    let v = r.int(vcode)?.unwrap_or(0);
+    let (halign, valign) = match (h72, v) {
+        (4, _) => (HAlign::Center, VAlign::Middle),
+        (3 | 5, _) => {
+            rep.warnings.push("Aligned/Fit text imported as left-aligned".into());
+            (HAlign::Left, VAlign::Baseline)
+        }
+        (h, v) => (
+            match h {
+                1 => HAlign::Center,
+                2 => HAlign::Right,
+                _ => HAlign::Left,
+            },
+            match v {
+                1 => VAlign::Bottom,
+                2 => VAlign::Middle,
+                3 => VAlign::Top,
+                _ => VAlign::Baseline,
+            },
+        ),
+    };
+    let justified = (halign, valign) != (HAlign::Left, VAlign::Baseline);
+    let mut pos = if justified && r.str(11).is_some() { r.point(11)? } else { r.point(10)? };
+    let mut rotation = r.f64(50)?.unwrap_or(0.0).to_radians();
+    if mirrored {
+        pos.x = -pos.x;
+        rotation = PI - rotation;
+    }
+    Ok(Shape::Text {
+        pos,
+        height: r.f64(40)?.unwrap_or(1.0),
+        rotation: normalize_angle(rotation),
+        value: decode_text(r.str(1).unwrap_or("")),
+        style: r.str(7).unwrap_or("Standard").to_string(),
+        width_factor: r.f64(41)?.unwrap_or(1.0),
+        halign,
+        valign,
+    })
 }
 
 fn read_spline(r: &Record) -> Result<Option<Shape>, DxfError> {
@@ -661,8 +769,9 @@ pub fn write_dxf(d: &Drawing) -> String {
     // Every loaded linetype, plus placeholders for any name referenced but not loaded.
     let mut ltypes: BTreeMap<String, Linetype> =
         d.linetypes.iter().filter(|(k, _)| k.as_str() != "CONTINUOUS").map(|(k, v)| (k.clone(), v.clone())).collect();
-    let referenced =
-        d.layers.values().map(|l| l.linetype.clone()).chain(d.entities.values().filter_map(|e| e.linetype.clone()));
+    let referenced = d.layers.values().map(|l| l.linetype.clone()).chain(
+        d.entities.values().chain(d.blocks.values().flat_map(|b| b.entities.iter())).filter_map(|e| e.linetype.clone()),
+    );
     for name in referenced {
         let key = name.to_ascii_uppercase();
         if !["BYLAYER", "BYBLOCK", "CONTINUOUS"].contains(&key.as_str()) && !ltypes.contains_key(&key) {
@@ -670,8 +779,20 @@ pub fn write_dxf(d: &Drawing) -> String {
         }
     }
     let mut styles: BTreeSet<String> = BTreeSet::from(["Standard".to_string()]);
-    for e in d.entities.values() {
-        if let Shape::Text { style, .. } | Shape::MText { style, .. } = &e.shape {
+    // Every shape that can carry a text style: model space, block contents, attributes.
+    let mut all: Vec<&Shape> =
+        d.entities.values().chain(d.blocks.values().flat_map(|b| b.entities.iter())).map(|e| &e.shape).collect();
+    let nested: Vec<&Shape> = all
+        .iter()
+        .flat_map(|s| match s {
+            Shape::Insert { attribs, .. } => attribs.iter().map(|a| &a.text).collect::<Vec<_>>(),
+            Shape::AttDef { text, .. } => vec![&**text],
+            _ => vec![],
+        })
+        .collect();
+    all.extend(nested);
+    for shape in all {
+        if let Shape::Text { style, .. } | Shape::MText { style, .. } = shape {
             if !styles.iter().any(|s| s.eq_ignore_ascii_case(style)) {
                 styles.insert(style.clone());
             }
@@ -802,10 +923,17 @@ pub fn write_dxf(d: &Drawing) -> String {
     w.pair(70, 0);
     w.pair(0, "ENDTAB");
 
-    let t = w.table("BLOCK_RECORD", 2);
+    let t = w.table("BLOCK_RECORD", 2 + d.blocks.len());
     for (h, name) in [(ms_record, "*Model_Space"), (ps_record, "*Paper_Space")] {
         w.record("BLOCK_RECORD", h, t, "AcDbBlockTableRecord");
         w.pair(2, name);
+    }
+    let mut block_records = vec![];
+    for b in d.blocks.values() {
+        let h = w.handle();
+        w.record("BLOCK_RECORD", h, t, "AcDbBlockTableRecord");
+        w.pair(2, &b.name);
+        block_records.push((h, b));
     }
     w.pair(0, "ENDTAB");
     w.pair(0, "ENDSEC");
@@ -840,6 +968,31 @@ pub fn write_dxf(d: &Drawing) -> String {
         w.pair(8, "0");
         w.pair(100, "AcDbBlockEnd");
     }
+    for (rec, b) in &block_records {
+        let h = w.handle();
+        w.pair(0, "BLOCK");
+        w.hex(5, h);
+        w.hex(330, *rec);
+        w.pair(100, "AcDbEntity");
+        w.pair(8, "0");
+        w.pair(100, "AcDbBlockBegin");
+        w.pair(2, &b.name);
+        w.pair(70, if b.attdefs().next().is_some() { 2 } else { 0 });
+        w.point(10, b.base);
+        w.pair(3, &b.name);
+        w.pair(1, "");
+        for e in &b.entities {
+            let eh = w.handle();
+            write_entity(&mut w, eh, *rec, layer_name(e.layer), e);
+        }
+        let h = w.handle();
+        w.pair(0, "ENDBLK");
+        w.hex(5, h);
+        w.hex(330, *rec);
+        w.pair(100, "AcDbEntity");
+        w.pair(8, "0");
+        w.pair(100, "AcDbBlockEnd");
+    }
     w.pair(0, "ENDSEC");
 
     // ---- ENTITIES
@@ -871,6 +1024,42 @@ pub fn write_dxf(d: &Drawing) -> String {
     let seed = format!("  5\n{:X}\n", w.next);
     w.out.replace_range(seed_pos..seed_pos + "  5\nFFFFFFFF\n".len(), &seed);
     w.out
+}
+
+/// The AcDbText part of TEXT/ATTRIB/ATTDEF; returns the vertical alignment code, which each
+/// caller writes in its own place (73 for TEXT, 74 for attributes).
+fn write_text_core(w: &mut W, s: &Shape) -> i32 {
+    let Shape::Text { pos, height, rotation, value, style, width_factor, halign, valign } = s else { return 0 };
+    let frame = s.text_frame().unwrap();
+    w.pair(100, "AcDbText");
+    w.point(10, frame.origin);
+    w.real(40, *height);
+    w.pair(1, encode_text(value));
+    if *rotation != 0.0 {
+        w.real(50, rotation.to_degrees());
+    }
+    if *width_factor != 1.0 {
+        w.real(41, *width_factor);
+    }
+    w.pair(7, style);
+    let h72 = match halign {
+        HAlign::Left => 0,
+        HAlign::Center => 1,
+        HAlign::Right => 2,
+    };
+    let v = match valign {
+        VAlign::Baseline => 0,
+        VAlign::Bottom => 1,
+        VAlign::Middle => 2,
+        VAlign::Top => 3,
+    };
+    if h72 != 0 {
+        w.pair(72, h72);
+    }
+    if (h72, v) != (0, 0) {
+        w.point(11, *pos);
+    }
+    v
 }
 
 fn write_entity(w: &mut W, h: Handle, owner: Handle, layer: &str, e: &Entity) {
@@ -989,39 +1178,56 @@ fn write_entity(w: &mut W, h: Handle, owner: Handle, layer: &str, e: &Entity) {
             w.pair(73, 1);
             w.real(44, *line_spacing);
         }
-        Shape::Text { pos, height, rotation, value, style, width_factor, halign, valign } => {
-            let frame = s.text_frame().unwrap();
+        Shape::Text { .. } => {
+            let v = write_text_core(w, s);
             w.pair(100, "AcDbText");
-            w.point(10, frame.origin);
-            w.real(40, *height);
-            w.pair(1, encode_text(value));
-            if *rotation != 0.0 {
-                w.real(50, rotation.to_degrees());
+            if v != 0 {
+                w.pair(73, v);
             }
-            if *width_factor != 1.0 {
-                w.real(41, *width_factor);
+        }
+        Shape::AttDef { tag, prompt, text, invisible } => {
+            let v = write_text_core(w, text);
+            w.pair(100, "AcDbAttributeDefinition");
+            w.pair(3, encode_text(prompt));
+            w.pair(2, tag);
+            w.pair(70, *invisible as i32);
+            if v != 0 {
+                w.pair(74, v);
             }
-            w.pair(7, style);
-            let h72 = match halign {
-                HAlign::Left => 0,
-                HAlign::Center => 1,
-                HAlign::Right => 2,
-            };
-            let v73 = match valign {
-                VAlign::Baseline => 0,
-                VAlign::Bottom => 1,
-                VAlign::Middle => 2,
-                VAlign::Top => 3,
-            };
-            if h72 != 0 {
-                w.pair(72, h72);
+        }
+        Shape::Insert { block, pos, scale, rotation, attribs, .. } => {
+            w.pair(100, "AcDbBlockReference");
+            if !attribs.is_empty() {
+                w.pair(66, 1);
             }
-            if (h72, v73) != (0, 0) {
-                w.point(11, *pos);
+            w.pair(2, block);
+            w.point(10, *pos);
+            w.real(41, scale.x);
+            w.real(42, scale.y);
+            w.real(43, 1.0);
+            w.real(50, rotation.to_degrees());
+            for a in attribs {
+                let ah = w.handle();
+                w.pair(0, "ATTRIB");
+                w.hex(5, ah);
+                w.hex(330, h);
+                w.pair(100, "AcDbEntity");
+                w.pair(8, layer);
+                let v = write_text_core(w, &a.text);
+                w.pair(100, "AcDbAttribute");
+                w.pair(2, &a.tag);
+                w.pair(70, a.invisible as i32);
+                if v != 0 {
+                    w.pair(74, v);
+                }
             }
-            w.pair(100, "AcDbText");
-            if v73 != 0 {
-                w.pair(73, v73);
+            if !attribs.is_empty() {
+                let sh = w.handle();
+                w.pair(0, "SEQEND");
+                w.hex(5, sh);
+                w.hex(330, h);
+                w.pair(100, "AcDbEntity");
+                w.pair(8, layer);
             }
         }
     }
@@ -1037,7 +1243,8 @@ mod tests {
     fn round_trip_every_shape_exactly() {
         let d = sample_drawing();
         let text = write_dxf(&d);
-        let (back, rep) = read_dxf(text.as_bytes()).unwrap();
+        let (mut back, rep) = read_dxf(text.as_bytes()).unwrap();
+        back.resolve_all();
         assert!(rep.skipped.is_empty() && rep.warnings.is_empty(), "{rep:?}");
         assert_eq!(rep.version.as_deref(), Some("AC1015"));
         assert_eq!(rep.entities_read, d.entities.len());
@@ -1057,6 +1264,7 @@ mod tests {
         }
         assert_eq!(back.layers[&back.current_layer].name, d.layers[&d.current_layer].name);
         assert_eq!(back.linetypes, d.linetypes);
+        assert_eq!(back.blocks, d.blocks);
         assert_eq!(back.ltscale, d.ltscale);
         // $HANDSEED is above every handle in the file.
         let seed = text.split("$HANDSEED\n  5\n").nth(1).unwrap().lines().next().unwrap();
@@ -1077,7 +1285,8 @@ mod tests {
     #[ignore]
     fn read_external() {
         let path = std::env::var("LWK_READ").expect("set LWK_READ");
-        let (d, rep) = read_dxf(&std::fs::read(path).unwrap()).unwrap();
+        let (mut d, rep) = read_dxf(&std::fs::read(path).unwrap()).unwrap();
+        d.resolve_all();
         println!("{}\nwarnings: {:?}", rep.summary(), rep.warnings);
         for e in d.entities.values() {
             println!("{} on {} bbox {:?}", e.shape.kind_name(), d.layers[&e.layer].name, e.shape.bbox());

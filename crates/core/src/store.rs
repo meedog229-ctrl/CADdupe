@@ -86,6 +86,9 @@ pub fn save(d: &Drawing, settings: &DraftSettings, path: &Path) -> Result<(), St
             for lt in d.linetypes.values() {
                 ts.execute(params!["linetype", lt.name, json(lt)?])?;
             }
+            for b in d.blocks.values() {
+                ts.execute(params!["block", b.name, json(b)?])?;
+            }
 
             let mut ls = tx.prepare("INSERT INTO layers VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)")?;
             for (h, l) in &d.layers {
@@ -199,6 +202,11 @@ pub fn load(path: &Path) -> Result<(Drawing, Option<DraftSettings>), StoreError>
     }
     if ver >= 2 {
         for (kind, data) in read_tables(&db)? {
+            if kind == "block" {
+                let b: crate::block::BlockDef =
+                    serde_json::from_str(&data).map_err(|e| StoreError::Corrupt(e.to_string()))?;
+                d.blocks.insert(b.name.to_ascii_uppercase(), b);
+            }
             if kind == "linetype" {
                 let lt: crate::model::Linetype =
                     serde_json::from_str(&data).map_err(|e| StoreError::Corrupt(e.to_string()))?;
@@ -310,7 +318,9 @@ mod tests {
         // Every shape type survives the native format bit-for-bit.
         let all = crate::testutil::sample_drawing();
         save(&all, &DraftSettings::default(), &path).unwrap();
-        let (back, _) = load(&path).unwrap();
+        let (mut back, _) = load(&path).unwrap();
+        back.resolve_all();
+        assert_eq!(back.blocks, all.blocks);
         assert_eq!(back.entities, all.entities);
         assert_eq!(back.layers, all.layers);
         assert_eq!(back.linetypes, all.linetypes);

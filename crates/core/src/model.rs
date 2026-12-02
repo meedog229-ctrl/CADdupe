@@ -117,6 +117,8 @@ pub struct Drawing {
     pub current_layer: Handle,
     /// Loaded linetypes by upper-case name.
     pub linetypes: BTreeMap<String, Linetype>,
+    /// Block definitions by upper-case name.
+    pub blocks: BTreeMap<String, crate::block::BlockDef>,
     /// LTSCALE: global linetype scale.
     pub ltscale: f64,
     /// Properties given to new objects (CECOLOR, CELTYPE, CELWEIGHT).
@@ -142,6 +144,7 @@ impl Drawing {
             next_handle: 0x20,
             current_layer: 0x10,
             linetypes: crate::linetype::builtin().into_iter().map(|l| (l.name.to_ascii_uppercase(), l)).collect(),
+            blocks: BTreeMap::new(),
             ltscale: 1.0,
             cecolor: Color::ByLayer,
             celtype: None,

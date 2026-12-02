@@ -4,6 +4,8 @@
 //! `geom` → `nurbs` → `curve` → `shape` → `model` → `spatial` → `document` → `snap`/`coords` → `command`/`commands`,
 //! with `dxf` and `store` as I/O on top of `model`.
 
+pub mod block;
+pub mod block_cmds;
 pub mod command;
 pub mod commands;
 pub mod coords;

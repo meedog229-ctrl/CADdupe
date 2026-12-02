@@ -24,7 +24,77 @@ pub fn sample_drawing() -> Drawing {
         .insert("MYDOTS".into(), crate::model::Linetype::new("MyDots", "Custom °", &[0.0, -1.25, 4.0, -1.25]));
     let hid = doc.add_layer(hidden);
 
+    // Blocks: "Tag" holds a circle and an attribute definition; "Pair" nests two Tags.
+    let l0 = doc.drawing().layer_zero();
+    let attdef = Shape::AttDef {
+        tag: "ID".into(),
+        prompt: "Part number".into(),
+        text: Box::new(Shape::Text {
+            pos: v2(0., -2.),
+            height: 1.0,
+            rotation: 0.0,
+            value: "P-0".into(),
+            style: "Standard".into(),
+            width_factor: 1.0,
+            halign: HAlign::Center,
+            valign: VAlign::Top,
+        }),
+        invisible: false,
+    };
+    let mut ring = crate::model::Entity::new(l0, Shape::Circle { center: v2(0., 0.), radius: 1.5 });
+    ring.color = Color::ByBlock;
+    let tag = crate::block::BlockDef {
+        name: "Tag".into(),
+        base: v2(0., 0.),
+        entities: vec![ring, crate::model::Entity::new(l0, attdef)],
+    };
+    let nested = |x: f64| Shape::Insert {
+        block: "Tag".into(),
+        pos: v2(x, 0.),
+        scale: v2(1., 1.),
+        rotation: 0.0,
+        attribs: vec![],
+        cache: vec![],
+    };
+    let pair = crate::block::BlockDef {
+        name: "Pair".into(),
+        base: v2(2., 0.),
+        entities: vec![crate::model::Entity::new(l0, nested(0.)), crate::model::Entity::new(l0, nested(4.))],
+    };
+    doc.drawing_mut_for_tests().blocks.insert("TAG".into(), tag);
+    doc.drawing_mut_for_tests().blocks.insert("PAIR".into(), pair);
+    let tag_text = |value: &str, pos| Shape::Text {
+        pos,
+        height: 1.0,
+        rotation: 0.0,
+        value: value.into(),
+        style: "Standard".into(),
+        width_factor: 1.0,
+        halign: HAlign::Center,
+        valign: VAlign::Top,
+    };
+
     let shapes = vec![
+        Shape::Insert {
+            block: "Tag".into(),
+            pos: v2(50., 50.),
+            scale: v2(-2., 2.),
+            rotation: 0.5,
+            attribs: vec![crate::block::Attrib {
+                tag: "ID".into(),
+                text: tag_text("P-17", v2(50., 46.)),
+                invisible: false,
+            }],
+            cache: vec![],
+        },
+        Shape::Insert {
+            block: "Pair".into(),
+            pos: v2(60., 50.),
+            scale: v2(1., 3.),
+            rotation: 0.0,
+            attribs: vec![],
+            cache: vec![],
+        },
         Shape::Line { a: v2(0.1, 0.2), b: v2(1e6 + 0.123456789, -3.0) },
         Shape::Circle { center: v2(5., 5.), radius: 2.5 },
         Shape::Arc { center: v2(-3., 1.), radius: 1. / 3., start: 0.25, end: 5.5 },
@@ -157,6 +227,7 @@ fn translate(s: &mut Shape, d: crate::geom::Vec2) {
             fit.iter_mut().for_each(|p| *p += d);
         }
         Shape::Point { p } => *p += d,
-        Shape::Text { pos, .. } | Shape::MText { pos, .. } => *pos += d,
+        Shape::Text { pos, .. } | Shape::MText { pos, .. } | Shape::Insert { pos, .. } => *pos += d,
+        Shape::AttDef { text, .. } => translate(text, d),
     }
 }

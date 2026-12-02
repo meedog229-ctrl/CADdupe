@@ -34,6 +34,8 @@ pub struct Document {
     pub circle_radius: f64,
     /// What the last editing command operated on (`P` at a Select objects prompt).
     pub previous_selection: Vec<Handle>,
+    /// INSNAME: the last block inserted.
+    pub last_block: Option<String>,
     /// OFFSETDIST, FILLETRAD, CHAMFERA/B.
     pub offset_dist: f64,
     pub fillet_radius: f64,
@@ -63,7 +65,8 @@ impl Default for Document {
 }
 
 impl Document {
-    pub fn new(drawing: Drawing) -> Document {
+    pub fn new(mut drawing: Drawing) -> Document {
+        drawing.resolve_all();
         let mut index = SpatialIndex::default();
         index.rebuild(&drawing);
         Document {
@@ -73,6 +76,7 @@ impl Document {
             last_point: None,
             circle_radius: 0.0,
             previous_selection: vec![],
+            last_block: None,
             offset_dist: 1.0,
             fillet_radius: 0.0,
             chamfer: (0.0, 0.0),
@@ -190,6 +194,14 @@ impl Document {
 
     /// The single choke point for edits. Outside a transaction it becomes its own undo step.
     fn record(&mut self, handle: Handle, after: Option<Object>) {
+        // Block references carry their expanded geometry; rebuild it from the current blocks.
+        let after = match after {
+            Some(Object::Entity(mut e)) => {
+                self.drawing.resolve(&mut e.shape);
+                Some(Object::Entity(e))
+            }
+            o => o,
+        };
         let before = self.drawing.object(handle);
         self.apply(handle, after.clone());
         let auto = self.open_tx.is_none();
@@ -274,6 +286,23 @@ impl Document {
         if s > 0.0 && s.is_finite() {
             self.drawing.ltscale = s;
             self.revision += 1;
+        }
+    }
+
+    /// Add or replace a block definition. References to it are rebuilt (as undoable edits).
+    pub fn define_block(&mut self, def: crate::block::BlockDef) {
+        let key = def.name.to_ascii_uppercase();
+        self.drawing.blocks.insert(key.clone(), def);
+        self.revision += 1;
+        let users: Vec<(Handle, Entity)> = self
+            .drawing
+            .entities
+            .iter()
+            .filter(|(_, e)| matches!(&e.shape, Shape::Insert { block, .. } if block.to_ascii_uppercase() == key))
+            .map(|(h, e)| (*h, e.clone()))
+            .collect();
+        for (h, e) in users {
+            self.record(h, Some(Object::Entity(e)));
         }
     }
 

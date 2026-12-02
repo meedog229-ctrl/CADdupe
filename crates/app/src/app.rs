@@ -435,6 +435,18 @@ impl LineWorkApp {
                     }
                 }
             });
+            ui.menu_button("Insert", |ui| {
+                for (label, cmd) in [
+                    ("Block…", "INSERT"),
+                    ("Create Block", "BLOCK"),
+                    ("Attribute Definition", "ATTDEF"),
+                    ("Explode", "EXPLODE"),
+                ] {
+                    if ui.button(label).clicked() {
+                        self.command(cmd);
+                    }
+                }
+            });
             ui.menu_button("Format", |ui| {
                 if ui.button("Layers…").clicked() {
                     self.show_layers = true;
@@ -501,6 +513,9 @@ impl LineWorkApp {
                 ("⇥ Extend", "EXTEND", "EXTEND (EX)"),
                 ("◜ Fillet", "FILLET", "FILLET (F)"),
                 ("◺ Chamfer", "CHAMFER", "CHAMFER (CHA)"),
+                ("⧈ Block", "BLOCK", "BLOCK (B)"),
+                ("⊕ Insert", "INSERT", "INSERT (I)"),
+                ("✸ Explode", "EXPLODE", "EXPLODE (X)"),
                 ("✖ Erase", "ERASE", "ERASE (E)"),
             ] {
                 if ui.button(label).on_hover_text(tip).clicked() {
@@ -661,7 +676,12 @@ impl LineWorkApp {
         if resp.double_clicked_by(PointerButton::Primary) && !self.proc.is_active() {
             if let Some(w) = resp.interact_pointer_pos().map(|p| self.view.to_world(p, rect)) {
                 if let Some(h) = self.doc.pick(w, self.view.px(PICKBOX_PX)) {
-                    if matches!(self.doc.drawing().entities[&h].shape, Shape::Text { .. } | Shape::MText { .. }) {
+                    let editable = match &self.doc.drawing().entities[&h].shape {
+                        Shape::Text { .. } | Shape::MText { .. } => true,
+                        Shape::Insert { attribs, .. } => !attribs.is_empty(),
+                        _ => false,
+                    };
+                    if editable {
                         self.window_start = None;
                         self.doc.selection.clear();
                         self.proc.run_with("TEXTEDIT", Box::new(TextEditCmd::new(Some(h))), &mut self.doc);
@@ -873,11 +893,33 @@ impl LineWorkApp {
             };
             let width = if hovered == Some(h) { lw.max(2.5) } else { lw };
             let stroke = Stroke::new(width, color);
-            if matches!(e.shape, Shape::Text { .. } | Shape::MText { .. } | Shape::Point { .. }) {
+            if let Shape::Insert { cache, attribs, .. } = &e.shape {
+                let version = self.doc.version_of(h);
+                for (i, child) in cache.iter().enumerate() {
+                    let Some(color) = child_color(d, e, child) else { continue };
+                    let st = Stroke::new(width, rgb(aci_rgb(color)));
+                    if matches!(child.shape, Shape::Text { .. } | Shape::MText { .. } | Shape::Point { .. }) {
+                        draw_shape(painter, &self.view, rect, &child.shape, st, selected);
+                    } else {
+                        let pattern = match child.linetype.as_deref() {
+                            Some(n) if n.eq_ignore_ascii_case("ByBlock") => d.effective_pattern(e),
+                            _ => d.effective_pattern(child),
+                        };
+                        let paths = self.tess.get((h, i as u32 + 1), version, &child.shape, &pattern, &self.view);
+                        draw_paths(painter, &self.view, rect, paths, st, selected);
+                    }
+                }
+                for a in attribs.iter().filter(|a| !a.invisible) {
+                    draw_shape(painter, &self.view, rect, &a.text, stroke, selected);
+                }
+            } else if matches!(
+                e.shape,
+                Shape::Text { .. } | Shape::MText { .. } | Shape::Point { .. } | Shape::AttDef { .. }
+            ) {
                 draw_shape(painter, &self.view, rect, &e.shape, stroke, selected);
             } else {
                 let pattern = d.effective_pattern(e);
-                let paths = self.tess.get(h, self.doc.version_of(h), &e.shape, &pattern, &self.view);
+                let paths = self.tess.get((h, 0), self.doc.version_of(h), &e.shape, &pattern, &self.view);
                 draw_paths(painter, &self.view, rect, paths, stroke, selected);
             }
         }
@@ -1314,8 +1356,9 @@ fn snap_mode_checkboxes(ui: &mut egui::Ui, modes: &mut SnapModes) {
 #[derive(Default)]
 struct TessCache {
     bucket: i32,
-    /// handle → (entity version, linetype key, dashed paths)
-    map: HashMap<Handle, (u64, u64, Vec<Vec<Vec2>>)>,
+    /// (handle, child index) → (entity version, linetype key, dashed paths). Child 0 is the
+    /// entity itself; block references cache each nested entity as child 1, 2, …
+    map: HashMap<(Handle, u32), (u64, u64, Vec<Vec<Vec2>>)>,
 }
 
 impl TessCache {
@@ -1323,7 +1366,7 @@ impl TessCache {
     /// under 4 px on screen are drawn continuous, as CAD programs do.
     fn get(
         &mut self,
-        h: Handle,
+        h: (Handle, u32),
         version: u64,
         shape: &Shape,
         pattern: &(Vec<f64>, f64),
@@ -1391,6 +1434,11 @@ fn draw_shape(painter: &egui::Painter, view: &View, rect: Rect, s: &Shape, strok
             }
         }
         Shape::Text { .. } => draw_text(painter, view, rect, s, stroke, dashed),
+        Shape::AttDef { .. } => {
+            if let Some(t) = s.attdef_display() {
+                draw_text(painter, view, rect, &t, stroke, dashed);
+            }
+        }
         Shape::MText { .. } => {
             for line in linework_core::mtext::layout(s) {
                 draw_text(painter, view, rect, &line, stroke, false);
@@ -1688,3 +1736,19 @@ fn geometry_info(s: &Shape) -> Vec<(&'static str, String)> {
 
 /// A property change applied to every selected entity.
 type EntityEdit = Box<dyn Fn(&mut Entity)>;
+
+/// Display color of an entity nested in a block reference, or None if its layer hides it.
+/// Objects on layer 0 take the reference's layer; ByBlock takes the reference's color.
+fn child_color(d: &Drawing, parent: &Entity, child: &Entity) -> Option<u8> {
+    let layer = d.layers.get(&child.layer);
+    let on_zero = layer.is_none_or(|l| l.name == "0");
+    if !on_zero && !layer.is_some_and(|l| l.is_visible()) {
+        return None;
+    }
+    Some(match child.color {
+        Color::Aci(i) => i,
+        Color::ByBlock => d.effective_color(parent),
+        Color::ByLayer if on_zero => d.layers.get(&parent.layer).map_or(7, |l| l.color),
+        Color::ByLayer => layer.map_or(7, |l| l.color),
+    })
+}

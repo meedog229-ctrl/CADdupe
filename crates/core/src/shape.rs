@@ -110,6 +110,26 @@ pub enum Shape {
         /// Multiplier on the standard 5/3 × height line pitch.
         line_spacing: f64,
     },
+    /// A block reference. `cache` holds the block's entities in world space (rebuilt by
+    /// `Drawing::resolve`, never saved).
+    Insert {
+        block: String,
+        pos: Vec2,
+        scale: Vec2,
+        rotation: f64,
+        #[serde(default)]
+        attribs: Vec<crate::block::Attrib>,
+        #[serde(skip)]
+        cache: Vec<crate::model::Entity>,
+    },
+    /// Attribute definition (inside blocks). `text` is a `Text` whose value is the default.
+    AttDef {
+        tag: String,
+        prompt: String,
+        text: Box<Shape>,
+        #[serde(default)]
+        invisible: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -206,12 +226,16 @@ impl Shape {
             Shape::Point { .. } => "POINT",
             Shape::Text { .. } => "TEXT",
             Shape::MText { .. } => "MTEXT",
+            Shape::Insert { .. } => "INSERT",
+            Shape::AttDef { .. } => "ATTDEF",
         }
     }
 
     /// Kernel primitives making up the curve(s). Points and text have none.
     pub fn prims(&self) -> Vec<Prim<'_>> {
         match self {
+            Shape::Insert { cache, .. } => cache.iter().flat_map(|e| e.shape.prims()).collect(),
+            Shape::AttDef { .. } => vec![],
             Shape::Line { a, b } => vec![Prim::Seg(*a, *b)],
             Shape::Circle { center, radius } => vec![Prim::Arc { c: *center, r: *radius, start: 0.0, sweep: TAU }],
             Shape::Arc { center, radius, start, end } => {
@@ -245,6 +269,26 @@ impl Shape {
             Shape::Spline { curve, .. } => vec![Prim::Spline(curve)],
             Shape::Point { .. } | Shape::Text { .. } | Shape::MText { .. } => vec![],
         }
+    }
+
+    /// Shapes nested in a block reference (its expanded geometry and visible attributes).
+    pub fn children(&self) -> Box<dyn Iterator<Item = &Shape> + '_> {
+        match self {
+            Shape::Insert { cache, attribs, .. } => {
+                Box::new(cache.iter().map(|e| &e.shape).chain(attribs.iter().filter(|a| !a.invisible).map(|a| &a.text)))
+            }
+            _ => Box::new(std::iter::empty()),
+        }
+    }
+
+    /// How an attribute definition looks in a drawing: its tag, in its text style.
+    pub fn attdef_display(&self) -> Option<Shape> {
+        let Shape::AttDef { tag, text, .. } = self else { return None };
+        let mut t = (**text).clone();
+        if let Shape::Text { value, .. } = &mut t {
+            *value = tag.clone();
+        }
+        Some(t)
     }
 
     /// The box text occupies: one line for TEXT, all lines for MTEXT.
@@ -293,6 +337,12 @@ impl Shape {
 
     pub fn bbox(&self) -> Aabb {
         match self {
+            Shape::Insert { pos, .. } => {
+                self.children().map(Shape::bbox).reduce(Aabb::union).unwrap_or(Aabb::from_points(*pos, *pos))
+            }
+            Shape::AttDef { .. } => {
+                self.attdef_display().map_or(Aabb::from_points(v2(0., 0.), v2(0., 0.)), |t| t.bbox())
+            }
             Shape::Point { p } => Aabb::from_points(*p, *p),
             Shape::Text { .. } | Shape::MText { .. } => {
                 let Some(f) = self.box_frame() else { return Aabb::from_points(v2(0., 0.), v2(0., 0.)) };
@@ -317,6 +367,8 @@ impl Shape {
     /// Distance from `p` to the curve itself (text: 0 inside its box).
     pub fn distance_to(&self, p: Vec2) -> f64 {
         match self {
+            Shape::Insert { pos, .. } => self.children().map(|c| c.distance_to(p)).fold(pos.dist(p), f64::min),
+            Shape::AttDef { .. } => self.attdef_display().map_or(f64::MAX, |t| t.distance_to(p)),
             Shape::Point { p: q } => q.dist(p),
             Shape::Text { .. } | Shape::MText { .. } => {
                 let Some(f) = self.box_frame() else { return f64::MAX };
@@ -339,6 +391,8 @@ impl Shape {
             return false;
         }
         match self {
+            Shape::Insert { pos, .. } => r.contains_point(*pos) || self.children().any(|c| c.touches_rect(r)),
+            Shape::AttDef { .. } => self.attdef_display().is_some_and(|t| t.touches_rect(r)),
             Shape::Point { p } => r.contains_point(*p),
             Shape::Text { .. } | Shape::MText { .. } => {
                 let Some(f) = self.box_frame() else { return false };
@@ -366,6 +420,13 @@ impl Shape {
         match self {
             Shape::Point { p } => out.push((Node, *p)),
             Shape::Text { pos, .. } | Shape::MText { pos, .. } => out.push((Insertion, *pos)),
+            Shape::Insert { pos, .. } => {
+                out.push((Insertion, *pos));
+                for c in self.children() {
+                    c.snap_points(out);
+                }
+            }
+            Shape::AttDef { text, .. } => text.snap_points(out),
             Shape::Polyline { vertices, .. } => {
                 out.extend(vertices.iter().map(|v| (Endpoint, v.p)));
                 for pr in self.prims() {
@@ -411,7 +472,8 @@ impl Shape {
     /// Polylines to draw, with chord error ≤ `tol` (world units).
     pub fn flatten(&self, tol: f64) -> Vec<Vec<Vec2>> {
         match self {
-            Shape::Point { .. } | Shape::Text { .. } | Shape::MText { .. } => vec![],
+            Shape::Point { .. } | Shape::Text { .. } | Shape::MText { .. } | Shape::AttDef { .. } => vec![],
+            Shape::Insert { .. } => self.children().flat_map(|c| c.flatten(tol)).collect(),
             Shape::Polyline { closed, .. } => {
                 let mut path: Vec<Vec2> = vec![];
                 for pr in self.prims() {
@@ -460,6 +522,10 @@ impl Shape {
             Shape::Text { pos, height, rotation, width_factor, .. } => {
                 fin(pos) && *height > 0.0 && rotation.is_finite() && *width_factor > 0.0
             }
+            Shape::Insert { pos, scale, rotation, .. } => {
+                fin(pos) && fin(scale) && scale.x != 0.0 && scale.y != 0.0 && rotation.is_finite()
+            }
+            Shape::AttDef { tag, text, .. } => !tag.is_empty() && !tag.contains(' ') && text.is_valid(),
             Shape::MText { pos, height, width, rotation, line_spacing, .. } => {
                 fin(pos) && *height > 0.0 && *width >= 0.0 && rotation.is_finite() && *line_spacing > 0.0
             }
